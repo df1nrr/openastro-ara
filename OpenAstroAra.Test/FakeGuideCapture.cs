@@ -50,6 +50,8 @@ namespace OpenAstroAra.Test {
         private readonly TaskCompletionSource _leaseReleased = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Port _port;
         private string? _host = "192.0.2.10";
+        private readonly List<string> _leaseAtMoves = new();
+        private string? _cameraLost;
         private int _idleWaits;
         private int _loopStopCalls;
         private int _frameSizeReads;
@@ -176,6 +178,27 @@ namespace OpenAstroAra.Test {
         IGuideCaptureLink IGuideCapture.ConnectedLink() =>
             Connected ? this : throw new InvalidOperationException("guider is not connected");
 
+        /// <summary>#1871 — why the guider has no guide camera; null while it is there.</summary>
+        public string? CameraLost {
+            get => Volatile.Read(ref _cameraLost);
+            set => Volatile.Write(ref _cameraLost, value);
+        }
+
+        /// <summary>The last lease call at each move of the link to the guider connected now.</summary>
+        public IReadOnlyList<string> LeaseAtMoves {
+            get {
+                lock (_gate) {
+                    return _leaseAtMoves.ToArray();
+                }
+            }
+        }
+
+        public void MoveToConnectedGuider() {
+            lock (_gate) {
+                _leaseAtMoves.Add(_leaseCalls[^1]);
+            }
+        }
+
         string? IGuideCapture.OutOfStepReason => OutOfStep;
 
         void IGuideCapture.ThrowIfOutOfStep(string operation) {
@@ -187,6 +210,9 @@ namespace OpenAstroAra.Test {
         Task<GuideCameraCustody.Claim> IGuideCapture.TakeCameraAsync(CameraUse use, Func<CameraUse, Task> stop, CancellationToken ct) =>
             Custody.TakeAsync(use, _port, stop, ct);
 
+        Task<GuideCameraCustody.Claim> IGuideCapture.TakeCameraIfFreeAsync(CameraUse use, Func<CameraUse, Task> stop, CancellationToken ct) =>
+            Custody.TakeIfFreeAsync(use, _port, stop, ct);
+
         /// <summary>Guide pressed while a setup activity holds the camera: what GuiderService does before it guides.</summary>
         public Task TakeForGuidingAsync() => Custody.TakeForGuidingAsync(_port, CancellationToken.None);
 
@@ -195,8 +221,12 @@ namespace OpenAstroAra.Test {
             return CaptureBusy is { } message ? Task.FromException(new InvalidOperationException(message)) : Task.CompletedTask;
         }
 
+        /// <summary>Called when a capture asks for the loop to stop: a start that has its checks behind it takes the camera here.</summary>
+        public Action? OnStopLoop { get; set; }
+
         public Task<bool> StopLoopForCaptureAsync(TimeSpan timeout, CancellationToken ct) {
             Interlocked.Increment(ref _loopStopCalls);
+            OnStopLoop?.Invoke();
             return Task.FromResult(LoopStops);
         }
 

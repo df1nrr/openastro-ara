@@ -17,6 +17,7 @@ using ASCOM.Common.DeviceInterfaces;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
@@ -30,9 +31,10 @@ namespace OpenAstroAra.Server.Services;
 /// the §6 REST surface, and drives the cover + calibrator light via <see cref="ApplyFlatPanelAsync"/> (a
 /// §60.5 202-Accepted background op). Its lifecycle (generation supersede, §32.4 background-refresh cache,
 /// the §42.3 probe and read health) is the shared <see cref="DeviceLifecycle{TDevice}"/> (ADR 0011).
-/// REST-only — the mediator unification is a follow-up.
+/// The flat-panel instructions go through <c>IFlatCaptureExecutor</c>, so this service has no Sequencer
+/// role (#1545).
 /// </summary>
-public sealed partial class FlatDeviceService : IFlatDeviceService, IRetainedDeviceSource, IRecoverableDevice, IDisposable {
+public sealed partial class FlatDeviceService : IFlatDeviceService, IRetainedDeviceSource, IRecoverableDevice, IBootConnectSource, IDisposable {
 
     // ~40s of cover travel at SettlePollInterval — real motorised covers take 10-30s end to end.
     internal const int MaxSettlePolls = 200;
@@ -76,6 +78,8 @@ public sealed partial class FlatDeviceService : IFlatDeviceService, IRetainedDev
 
     public bool TryRecover(DiscoveredDeviceDto device) => _lifecycle.TryRecover(device);
 
+    IBootConnect? IBootConnectSource.BootConnectFor(DiscoveredDeviceDto device) => _lifecycle;
+
     public Task<FlatDeviceDto?> GetAsync(CancellationToken ct) {
         lock (_gate) {
             ObjectDisposedException.ThrowIf(_lifecycle.IsDisposed, this);
@@ -87,7 +91,7 @@ public sealed partial class FlatDeviceService : IFlatDeviceService, IRetainedDev
             }
             var state = _lifecycle.State;
             var runtime = state == EquipmentConnectionState.Connected ? _runtime : IdleRuntime;
-            return Task.FromResult<FlatDeviceDto?>(new FlatDeviceDto(device.UniqueId, device.Name, state, runtime));
+            return Task.FromResult<FlatDeviceDto?>(new FlatDeviceDto(device.UniqueId, device.Name, state, runtime, WaitingForDevice: _lifecycle.IsWaitingForDevice));
         }
     }
 
@@ -122,7 +126,7 @@ public sealed partial class FlatDeviceService : IFlatDeviceService, IRetainedDev
                 $"Brightness is out of range (0..{(maxBrightness ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture)}).");
         }
         if (client is null) {
-            throw new InvalidOperationException("flat device is not connected");
+            throw new RefusalException(RefusalCatalog.FlatPanelNotConnected, "flat panel is not connected");
         }
         _ = Task.Run(() => ApplyInBackground(client, request, maxBrightness), CancellationToken.None);
         return Task.FromResult(Accepted("flat-device.apply", idempotencyKey));
@@ -178,7 +182,7 @@ public sealed partial class FlatDeviceService : IFlatDeviceService, IRetainedDev
                     client.CalibratorOff();
                 }
             }
-            _lifecycle.Refresh();
+            _lifecycle.RequestRefresh();
         } catch (Exception ex) {
             LogApplyFailed(ex);
         }

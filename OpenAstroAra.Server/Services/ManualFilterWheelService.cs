@@ -20,10 +20,9 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Model.Equipment;
-using OpenAstroAra.Equipment.Equipment.MyFilterWheel;
-using OpenAstroAra.Equipment.Interfaces;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 using DeviceType = OpenAstroAra.Server.Contracts.DeviceType;
 using System;
 using System.Collections.Generic;
@@ -53,7 +52,7 @@ namespace OpenAstroAra.Server.Services;
 /// <para>The installed filter persists in <c>{profileDir}/manual-filter-wheel.json</c>, so a daemon
 /// restart does not forget what is in the train.</para>
 /// </summary>
-public sealed partial class ManualFilterWheelService : IFilterWheelService, IFilterWheelMediator, IRetainedDeviceSource, IDisposable {
+public sealed partial class ManualFilterWheelService : IFilterWheelService, IFilterWheelPort, IRetainedDeviceSource, IDisposable {
 
     public const string DeviceUniqueId = "ara-manual-filter-wheel";
     public const string DeviceName = "Manual filter wheel";
@@ -204,7 +203,7 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
         ArgumentNullException.ThrowIfNull(request);
         var slots = RefreshSlots();
         ValidatePosition(slots, request.Position);
-        RequestSwap(slots, request.Position);
+        RequestSwap(slots, request.Position, notifyAgain: false);
         return Task.FromResult(Accepted("filter-wheel.change", idempotencyKey));
     }
 
@@ -262,11 +261,11 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
         lock (_gate) {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_state != EquipmentConnectionState.Connected) {
-                throw new InvalidOperationException("filter wheel is not connected");
+                throw new RefusalException(RefusalCatalog.FilterWheelNotConnected, "filter wheel is not connected");
             }
         }
         if (slots.Count == 0) {
-            throw new InvalidOperationException(
+            throw new RefusalException(RefusalCatalog.ManualWheelNoFilters,
                 "the manual filter wheel has no filters — add them under Settings → Equipment → Filter wheel");
         }
         if (position < 0 || position >= slots.Count) {
@@ -291,9 +290,10 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
         _events?.ManualFilterSwap(null, null, current, current is int c ? NameAt(slots, c) : null);
     }
 
-    private bool RequestSwap(List<FilterSlotDto> slots, int position) {
+    private bool RequestSwap(List<FilterSlotDto> slots, int position, bool notifyAgain) {
         int? current;
         var withdrawn = false;
+        var askedAgain = false;
         lock (_gate) {
             if (_current == position) {
                 if (_pending is null) {
@@ -305,13 +305,10 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
                 withdrawn = true;
                 current = _current;
             } else {
-                var unchanged = _pending == position;
+                askedAgain = _pending == position;
                 _pending = position;
                 current = _current;
                 SignalLocked();
-                if (unchanged) {
-                    return true; // same prompt already standing: no second notification
-                }
             }
         }
         if (withdrawn) {
@@ -322,52 +319,58 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
         var targetName = NameAt(slots, position);
         var currentName = current is int c ? NameAt(slots, c) : null;
         LogSwapRequested(targetName, position, currentName ?? "unknown");
-        _events?.ManualFilterSwap(position, targetName, current, currentName);
-        _ = NotifyQuietlyAsync(targetName, currentName);
+        // Asked for again: somebody may have put the question away with Later, so the apps hear of it once more.
+        _events?.ManualFilterSwap(position, targetName, current, currentName, askedAgain);
+        if (!askedAgain || notifyAgain) {
+            _ = NotifyQuietlyAsync(targetName, currentName);
+        }
         return true;
     }
 
-    // ─── Sequencer surface (IFilterWheelMediator) ────────────────────────────────────────────
+    // ─── Sequencer surface (IFilterWheelRole) and the daemon's own (IFilterWheelPort) ───────────
 
-    public FilterWheelInfo GetInfo() {
+    public FilterWheelReading GetReading() => Read(out _);
+
+    // While a person is asked to change the filter nobody knows which one is in: the train is about to change, or just did.
+    public string? GetInstalledFilter() {
+        var reading = Read(out var swapAsked);
+        return swapAsked ? null : reading.Filter?.Name;
+    }
+
+    // Both from one look, so a swap that ends meanwhile cannot leave the name of the filter that is out.
+    private FilterWheelReading Read(out bool swapAsked) {
         var slots = RefreshSlots();
         var profile = SnapshotProfileFilters();
         lock (_gate) {
-            var connected = !_disposed && _state == EquipmentConnectionState.Connected;
-            var info = new FilterWheelInfo {
-                Connected = connected,
-                Name = _device?.Name ?? string.Empty,
-                DeviceId = _device?.UniqueId ?? string.Empty,
-                // A standing prompt is the manual wheel's "moving": the train is about to change.
-                IsMoving = connected && _pending is not null,
-            };
-            if (connected && _current is int position
-                    && FilterWheelService.ResolveFilter(profile, slots, position) is { } resolved) {
-                info.SelectedFilter = resolved;
-            }
-            return info;
+            swapAsked = _pending is not null;
+            return _disposed || _state != EquipmentConnectionState.Connected
+                ? default
+                : new FilterWheelReading(Connected: true,
+                    _current is int position ? FilterWheelService.ResolveFilter(profile, slots, position) : null);
         }
     }
 
-    /// <summary>Raise the hand-swap prompt for <paramref name="inputFilter"/> and wait — without a
+    /// <summary>Raise the hand-swap prompt for <paramref name="filter"/> and wait — without a
     /// time limit — until the user reports it installed. Fails the instruction
     /// (<see cref="SequenceEntityFailedException"/>, §42.2) if the prompt is cancelled or replaced
-    /// by a different filter, or the wheel is disconnected. Not connected / out of range is a
-    /// logged no-op, as for the Alpaca wheel. Sequencer cancellation propagates.</summary>
-    public async Task<FilterInfo> ChangeFilter(FilterInfo inputFilter, IProgress<ApplicationStatus>? progress = null, CancellationToken token = default) {
-        ArgumentNullException.ThrowIfNull(inputFilter);
+    /// by a different filter, or the wheel is disconnected. Not connected / out of range is refused,
+    /// as for the Alpaca wheel. Sequencer cancellation propagates.</summary>
+    public async Task ChangeFilter(FilterInfo filter, IProgress<ApplicationStatus>? progress = null, CancellationToken token = default) {
+        ArgumentNullException.ThrowIfNull(filter);
         var slots = RefreshSlots();
-        var target = (int)inputFilter.Position;
+        var target = (int)filter.Position;
         bool connected;
         lock (_gate) {
             connected = !_disposed && _state == EquipmentConnectionState.Connected;
         }
-        if (!connected || target < 0 || target >= slots.Count) {
-            LogFilterChangeSkipped(inputFilter.Name, target);
-            return inputFilter;
+        if (!connected) {
+            throw FilterWheelService.NoFilterChange(filter, EquipmentRefusalCause.NotConnected, "the filter wheel is not connected");
+        }
+        if (target < 0 || target >= slots.Count) {
+            throw FilterWheelService.NoSuchFilter(filter, slots.Count);
         }
         var name = NameAt(slots, target);
-        RequestSwap(slots, target);
+        RequestSwap(slots, target, notifyAgain: true); // a run stands still until it is answered
         while (true) {
             Task changed;
             lock (_gate) {
@@ -376,7 +379,7 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
                         $"the manual filter wheel was disconnected while waiting for the {name} filter");
                 }
                 if (_current == target && _pending is null) {
-                    break;
+                    return;
                 }
                 if (_pending != target) {
                     throw new SequenceEntityFailedException(
@@ -394,27 +397,7 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
                 throw;
             }
         }
-        return FilterWheelService.ResolveFilter(SnapshotProfileFilters(), slots, target) ?? inputFilter;
     }
-
-    // Connection lifecycle is REST-driven; the instruction never calls these.
-    public Task<bool> Connect() => Task.FromResult(false);
-    public Task Disconnect() => Task.CompletedTask;
-    public Task<IList<string>> Rescan() => Task.FromResult<IList<string>>(new List<string>());
-    public void RegisterHandler(object handler) { }
-    public void RegisterConsumer(IFilterWheelConsumer consumer) { }
-    public void RemoveConsumer(IFilterWheelConsumer consumer) { }
-    public void Broadcast(FilterWheelInfo deviceInfo) { }
-    public string Action(string actionName, string actionParameters) => string.Empty;
-    public string SendCommandString(string command, bool raw = true) => string.Empty;
-    public bool SendCommandBool(string command, bool raw = true) => false;
-    public void SendCommandBlind(string command, bool raw = true) { }
-    public IDevice GetDevice() =>
-        throw new NotSupportedException("The manual filter wheel has no device driver.");
-
-    public event Func<object, EventArgs, Task>? Connected;
-    public event Func<object, EventArgs, Task>? Disconnected;
-    public event Func<object, FilterChangedEventArgs, Task>? FilterChanged;
 
     // ─── Slots: the profile's labels, synced into the NINA filter list ──────────────────────
 
@@ -569,8 +552,8 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
                 Dismissed: false,
                 DismissedUtc: null,
                 Payload: null,
-                RelatedEntityType: null,
-                RelatedEntityId: null), CancellationToken.None).ConfigureAwait(false);
+                RelatedEntityType: NotificationConditions.RelatedEntityType,
+                RelatedEntityId: NotificationConditions.ManualFilterSwap), CancellationToken.None).ConfigureAwait(false);
         } catch (Exception ex) {
             LogNotifyFailed(ex);
         }
@@ -621,9 +604,6 @@ public sealed partial class ManualFilterWheelService : IFilterWheelService, IFil
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Manual filter wheel: the user reports '{Name}' (slot {Position}) installed")]
     private partial void LogInstalled(string name, int position);
-
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Filter change to '{Name}' (position {Position}) skipped on the manual filter wheel (not connected or position out of range)")]
-    private partial void LogFilterChangeSkipped(string? name, int position);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Manual filter wheel: reading the filter labels failed; no slots this read")]
     private partial void LogLabelsReadFailed(Exception ex);

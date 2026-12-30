@@ -21,9 +21,9 @@ ensures alignment with the design docs under `design/` and avoids duplicate work
 
 ## Reporting bugs
 
-Use the **Bug report** issue template. The fastest way to a fix is attaching the in-app bundle:
-**Help → Report a bug** (in the app) packages the daemon logs, your profile (with secrets redacted on
-export), and recent diagnostics into one zip. Strip anything you consider private before uploading.
+Use the **Bug report** form. The fastest way to a fix is the file that Ara makes: Settings → **Logs & bug report**
+(Settings → Rig → **Logs & bug report** in Simple) → **Prepare & download**. The ZIP holds the server logs and your profile. It leaves
+your private details out unless you choose "Include everything". Look through it before you add it: issues are public.
 
 ## Repository layout
 
@@ -77,6 +77,10 @@ Every PR must pass the same gates the maintainers' own PRs pass:
    strip it before committing).
 5. **Full code review** — every PR gets one, no mechanical-change exemptions. Address findings with
    new commits (never force-push over review history) and reply to each finding.
+6. **Both looks** — Ara is one app with two looks, Simple and Full. A feature you add or change works
+   in Simple, in Simple on a phone and in Full, in the same PR ([record 0027](docs/adr/0027-one-app-two-looks.md)).
+   Its way into each look is a line in `client/openastroara_client/lib/features/feature_list.dart`.
+   `flutter test test/both_looks` presses through them, and `scripts/check-feature-gaps.py` fails on a new gap.
 
 Two hard-won conventions worth knowing before a reviewer tells you:
 

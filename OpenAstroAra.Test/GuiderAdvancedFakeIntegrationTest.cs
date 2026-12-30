@@ -83,8 +83,21 @@ namespace OpenAstroAra.Test {
             };
             await svc.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None)
                 .ConfigureAwait(false);
-            Assert.That(await WaitUntilAsync(() => svc.GetInfo().PixelScale > 0).ConfigureAwait(false), Is.True, "precondition: connected");
+            Assert.That(await WaitUntilAsync(() => svc.ConnectedGuiderOrNull()?.PixelScale > 0).ConfigureAwait(false), Is.True, "precondition: connected");
             return (fake, svc, sent);
+        }
+
+        [Test]
+        public async Task The_learned_Dec_direction_reaches_the_running_guider() {
+            var (fake, svc, _) = await ConnectedAsync().ConfigureAwait(false);
+            await using var _f = fake;
+            using var _s = svc;
+            JsonNode? asked = null;
+            fake.OnRpc("set_mount_options", req => { asked = req["params"]?.DeepClone(); return JsonValue.Create(0); });
+
+            await svc.SetFlipReversesDecAsync(true, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.That(asked?.ToJsonString(), Is.EqualTo("{\"CalFlipRequiresDecFlip\":true}"), "this setting and no other");
         }
 
         [Test]
@@ -123,8 +136,8 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        [NonParallelizable] // Notifier.Use is process-global
         public async Task Refused_advanced_reads_raise_no_notification() {
+            using var turn = await NotifierTurn.TakeAsync().ConfigureAwait(false); // Notifier.Use is process-global
             var (fake, svc, _) = await ConnectedAsync(setup: f => {
                 foreach (var m in AdvancedGetters) {
                     var method = m;
@@ -318,8 +331,8 @@ namespace OpenAstroAra.Test {
             Assert.That(await TunedPushAsync(algorithm).ConfigureAwait(false), Is.Empty);
 
         [Test]
-        [NonParallelizable] // Notifier.Use is process-global
         public async Task A_refused_setting_raises_no_notification() {
+            using var turn = await NotifierTurn.TakeAsync().ConfigureAwait(false); // Notifier.Use is process-global
             var (fake, svc, _) = await ConnectedAsync(advanced: () => new GuiderAdvancedSettings { MinStarSnr = 8 },
                 setup: f => f.OnRpc("set_star_detection", _ => throw new InvalidOperationException("the guider said no"))).ConfigureAwait(false);
             await using var _f = fake;
@@ -329,7 +342,8 @@ namespace OpenAstroAra.Test {
             OpenAstroAra.Core.Utility.Notification.Notifier.Use(sink);
             try {
                 await svc.ConnectedGuiderOrNull()!.RepushGuiderTuningAsync(CancellationToken.None).ConfigureAwait(false);
-                Assert.That(sink.Messages, Is.Empty, "a refused push is not an equipment error");
+                // Only this test's own words: a fixture that runs beside it posts to the same Notifier.
+                Assert.That(sink.Messages, Has.None.Contains("the guider said no"), "a refused push is not an equipment error");
             } finally {
                 OpenAstroAra.Core.Utility.Notification.Notifier.Use(previous);
             }

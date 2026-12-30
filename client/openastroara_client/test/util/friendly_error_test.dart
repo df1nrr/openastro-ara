@@ -1,6 +1,8 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/services/guide_darks_api.dart' show GuideDarksUnsupported;
 import 'package:openastroara/services/guider_api.dart' show GuideStartFailed;
+import 'package:openastroara/services/guider_logs_api.dart' show GuideLogsUnreadable;
 import 'package:openastroara/util/friendly_error.dart';
 import 'package:flutter/widgets.dart' show Locale;
 import 'package:openastroara/l10n/l10n.dart';
@@ -18,6 +20,38 @@ void main() {
         "Guiding didn't start: Stopped capturing.");
     expect(friendlyError(_en, const GuideStartFailed(null), action: 'start guiding'),
         "Guiding didn't start. See the Guider log for why.");
+  });
+
+  test('guide logs that the rig may not read say so (#1874)', () {
+    expect(friendlyError(_en, const GuideLogsUnreadable(), action: 'read the guide logs'),
+        "Ara on your rig is not allowed to read the guider's logs.");
+  });
+
+  test('a Resume behind a dome that is not open says what to do, in both languages', () {
+    for (final (dome, en, pt) in [
+      ('closed', 'The dome is closed. Open it, then press Resume.',
+          'A cúpula está fechada. Abra-a e toque em Retomar.'),
+      ('not_fully_open', 'The dome is not fully open. Open it fully, then press Resume.',
+          'A cúpula não está totalmente aberta. Abra-a por completo e toque em Retomar.'),
+      ('not_seen', 'Ara cannot see whether the dome is open. Open it fully and connect it again, then press Resume.',
+          'O Ara não consegue ver se a cúpula está aberta. Abra-a por completo, conecte-a de novo e toque em Retomar.'),
+      ('still_unsafe', 'It is still unsafe. When it is safe again, open the dome and press Resume.',
+          'Ainda está inseguro. Quando ficar seguro de novo, abra a cúpula e toque em Retomar.'),
+    ]) {
+      final request = RequestOptions(path: '/api/v1/sequences/s/resume');
+      final e = DioException(
+        requestOptions: request,
+        type: DioExceptionType.badResponse,
+        response: Response(requestOptions: request, statusCode: 409, data: {
+          'title': 'The dome is not open',
+          'reason': 'dome-not-open',
+          'detail': 'THE DAEMON SENTENCE',
+          'dome': dome,
+        }),
+      );
+      expect(friendlyError(_en, e, action: 'resume'), en);
+      expect(friendlyError(lookupAppLocalizations(const Locale('pt', 'BR')), e, action: 'resume'), pt);
+    }
   });
 
   test('connection timeout reads as an actionable sentence, not raw Dio text',
@@ -78,6 +112,10 @@ void main() {
     final msg = friendlyError(_en, bad(404), action: 'load the library');
     expect(msg, contains("Couldn't load the library"));
     expect(msg, contains(_en.errorNotFound));
+  });
+
+  test('a server from before guide darks reads as an older rig', () {
+    expect(failureReason(_en, const GuideDarksUnsupported()), contains('It may be running an older version of Ara.'));
   });
 
   test('the 400, 409, 422 and 507 details are unchanged, and a 500 detail is not shown (#1764)', () {

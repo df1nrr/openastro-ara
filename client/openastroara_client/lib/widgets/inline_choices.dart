@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart';
 
 import '../theme/ara_colors.dart';
@@ -14,7 +14,9 @@ class InlineChoices<T> extends StatelessWidget {
     required this.options,
     required this.onChanged,
     this.detail,
+    this.enabled,
     this.style,
+    this.blue = false,
   });
 
   /// Keys the rows: `<id>-0`, `<id>-1`...
@@ -27,7 +29,17 @@ class InlineChoices<T> extends StatelessWidget {
 
   /// A line under an option's label.
   final String? Function(T)? detail;
+
+  /// False greys one option out; [detail] then says why.
+  final bool Function(T)? enabled;
   final TextStyle? style;
+
+  /// Simple's: the chosen one white on blue and the others grey, as the
+  /// segments of a choice.
+  final bool blue;
+
+  bool _on(T option) => blue && option == value;
+  bool _able(T option) => onChanged != null && (enabled?.call(option) ?? true);
 
   @override
   Widget build(BuildContext context) => Material(
@@ -45,12 +57,38 @@ class InlineChoices<T> extends StatelessWidget {
             RadioListTile<T>(
               key: Key('$id-$i'),
               value: o.$1,
-              enabled: onChanged != null,
+              enabled: _able(o.$1),
+              // The theme's blue is nearly black in Night mode.
+              activeColor: _on(o.$1) ? AraColors.selectionFg : AraColors.linkText,
+              tileColor: _on(o.$1) ? AraColors.selectionBg : null,
+              shape: blue
+                  ? RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AraRadius.container),
+                    )
+                  : null,
               dense: true,
-              contentPadding: EdgeInsets.zero,
-              title: Text(o.$2, style: style),
+              contentPadding: blue
+                  ? const EdgeInsets.symmetric(horizontal: AraSpace.s4)
+                  : EdgeInsets.zero,
+              title: Text(
+                o.$2,
+                style: !blue
+                    ? style
+                    : (style ?? const TextStyle()).copyWith(
+                        color: _on(o.$1)
+                            ? AraColors.selectionFg
+                            : _able(o.$1)
+                            ? AraColors.textSecondary
+                            : AraColors.textDisabled,
+                      ),
+              ),
               subtitle: switch (detail?.call(o.$1)) {
-                final d? => Text(d, style: AraText.caption),
+                final d? => Text(
+                  d,
+                  style: _on(o.$1)
+                      ? AraText.caption.copyWith(color: AraColors.selectionFg)
+                      : AraText.caption,
+                ),
                 null => null,
               },
             ),
@@ -129,6 +167,7 @@ class InlineConfirm extends StatelessWidget {
     required this.cancelLabel,
     required this.onConfirm,
     required this.onCancel,
+    this.deletes = false,
     this.style,
   });
 
@@ -139,6 +178,9 @@ class InlineConfirm extends StatelessWidget {
   final String cancelLabel;
   final VoidCallback onConfirm;
   final VoidCallback onCancel;
+
+  /// Confirm deletes something stored: in red.
+  final bool deletes;
   final TextStyle? style;
 
   @override
@@ -174,7 +216,11 @@ class InlineConfirm extends StatelessWidget {
               ),
               FilledButton(
                 key: Key('$id-confirm'),
-                style: FilledButton.styleFrom(minimumSize: const Size(0, 44)),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                  backgroundColor: deletes ? AraColors.emergencyStop : null,
+                  foregroundColor: deletes ? AraColors.onEmergencyStop : null,
+                ),
                 onPressed: onConfirm,
                 child: Text(confirmLabel),
               ),

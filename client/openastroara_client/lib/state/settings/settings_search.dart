@@ -1,4 +1,8 @@
+import 'dart:ui' show Locale;
+
+import '../../help/help_words.dart';
 import '../../help/registry.dart';
+import '../../l10n/l10n.dart';
 import '../../settings/registry.dart';
 import 'settings_nav.dart';
 
@@ -84,6 +88,10 @@ const Map<String, List<String>> _panelKeywords = {
     'limit',
     'sidereal',
     'stop mount',
+    'check pointing',
+    'centre',
+    'center',
+    'sync',
     'safety',
     'slew safety',
   ],
@@ -211,6 +219,9 @@ const Map<String, List<String>> _panelKeywords = {
     'unsafe',
     'session',
     'end',
+    'clearance',
+    'zenith',
+    'pier',
   ],
   'safety.diagnostics': [
     'diagnostics',
@@ -259,20 +270,33 @@ const Map<String, List<String>> _panelKeywords = {
     'nina profile',
   ],
   'profile.wizard': ['wizard', 'rerun', 'setup', 'walkthrough'],
-  'app.experimental': [
-    'experimental',
-    'simple mode',
-    'feature',
-    'preview features',
-    'labs',
-    'beta',
+  'profile.rig': [
+    'settle',
+    'slew',
+    'rotator',
+    'limit',
+    'cable wrap',
+    'alpacabridge',
+    'bridge address',
   ],
+  'app.updates': [
+    'update',
+    'upgrade',
+    'version',
+    'install',
+    'ara server',
+    'ara solver',
+    'guider version',
+    'alpacabridge',
+    'atualizar',
+    'atualização',
+  ],
+  'app.language': ['language', 'idioma', 'english', 'portuguese', 'português', 'translation'],
   'app.changelog': [
     'changelog',
     'release notes',
     'what\'s new',
     'version history',
-    'updates',
     'what changed',
   ],
 };
@@ -324,6 +348,12 @@ const List<SettingsSearchEntry> _actionEntries = <SettingsSearchEntry>[
     keywords: ['image library', 'library', 'photos', 'frames', 'gallery', 'fits', 'catalog'],
   ),
   SettingsSearchEntry(
+    actionId: 'action.monitor',
+    label: 'Monitor', // l10n-ok
+    groupLabel: 'Actions',
+    keywords: ['monitor', 'night', 'overview', 'charts', 'awake', 'trends', 'countdown'],
+  ),
+  SettingsSearchEntry(
     actionId: 'action.calibration',
     label: 'Open Calibration',
     groupLabel: 'Actions',
@@ -367,7 +397,7 @@ const List<SettingsSearchEntry> _actionEntries = <SettingsSearchEntry>[
     actionId: 'action.run.pause',
     label: 'Pause or resume the sequence (Space)',
     groupLabel: 'Actions',
-    description: 'Pauses a running sequence (a frame or flat set in progress finishes first), or resumes a paused one.',
+    description: 'Pauses now: the frame in progress is stopped and taken again on Resume (a flat set or meridian flip finishes first; Pause after this frame on the toolbar keeps the frame), or resumes a paused one.',
     keywords: ['pause', 'resume', 'hold', 'space', 'sequence', 'running', 'shortcut'],
   ),
   // #1154 item 11 — the session planner, from anywhere.
@@ -448,45 +478,83 @@ List<SettingsSearchEntry> targetEntries(Iterable<(String id, String name, String
     ),
 ];
 
-/// #1774 — the action hits that open a full-UI screen or dialog.
-const Set<String> _fullUiActions = {
+/// The Sky Album, [label] being its title.
+SettingsSearchEntry albumEntry(String label) => SettingsSearchEntry(
+  actionId: 'action.album',
+  label: label,
+  groupLabel: 'Actions',
+  keywords: const ['sky album', 'collection', 'cards', 'messier', 'caldwell', 'collected'],
+);
+
+/// The other look, [label] being the button's own words (switch_look.dart).
+SettingsSearchEntry switchLookEntry(String label) => SettingsSearchEntry(
+  actionId: 'action.look',
+  label: label,
+  groupLabel: 'Actions',
+  keywords: const ['simple mode', 'full ui', 'advanced', 'design', 'layout', 'experimental'],
+);
+
+/// The action hits for a page that both looks have, each in its own place. In
+/// Simple Mode its shell opens them. A phone's deck has them, so its search
+/// does not (#1774).
+const Set<String> sharedPageActions = {
+  'action.monitor',
   'action.library',
+  'action.album',
   'action.calibration',
   'action.stats',
+};
+
+/// The action hits that only the full UI has. Simple Mode plans, starts and
+/// pauses on its own Plan.
+const Set<String> _fullUiActions = {
   'action.plan.tonight',
+  'action.run.start',
+  'action.run.pause',
 };
 
 List<SettingsSearchEntry> buildSearchIndex({
   Iterable<String> templateNames = const [],
   Iterable<(String id, String name, String type)> targets = const [],
   bool companion = false,
-  bool simple = true,
+  bool simple = false,
+  // The button's words; null on a phone, which has one look.
+  String? switchLook,
+  // The Sky Album's title; null on a phone, whose menu has it.
+  String? skyAlbum,
+  // The names of the pages; English without it.
+  AppLocalizations? l10n,
 }) {
+  final words = l10n ?? lookupAppLocalizations(const Locale('en'));
   final entries = <SettingsSearchEntry>[];
   // 0. §61.10 — tab navigation ("go to run", "planning", …) + actions.
-  // #1774 — Companion Mode drops the hits that open a full-UI tab or screen.
-  if (!companion) entries.addAll(_navEntries);
+  // Simple Mode drops the hits that open a full-UI tab or dialog, so that only
+  // Switch look leaves it.
+  final full = !companion && !simple;
+  if (full) entries.addAll(_navEntries);
   entries.addAll(
-    companion
-        ? _actionEntries.where((e) => !_fullUiActions.contains(e.actionId))
-        : _actionEntries,
+    _actionEntries.where(
+      (e) =>
+          (full || !_fullUiActions.contains(e.actionId)) &&
+          (!companion || !sharedPageActions.contains(e.actionId)),
+    ),
   );
+  if (skyAlbum != null) entries.add(albumEntry(skyAlbum));
+  if (switchLook != null) entries.add(switchLookEntry(switchLook));
   entries.addAll(_equipmentActionEntries);
   // #1170 — what the daemon offers right now: templates and tonight's targets.
-  // #1774 — Companion Mode drops both: a template opens the Run tab and a
-  // goto only reaches the full UI's Planning tab sky view.
-  if (!companion) {
+  // Simple Mode drops both: a template opens the Sequence tab and a goto only
+  // reaches the full UI's Planning tab sky view.
+  if (full) {
     entries.addAll(templateEntries(templateNames));
     entries.addAll(targetEntries(targets));
   }
   // 1. Index panels.
   for (final group in settingsTree) {
     for (final panel in group.panels) {
-      // Companion Mode has no Experimental toggle to find.
-      if (companion && panel.id == 'app.experimental') continue;
       entries.add(SettingsSearchEntry(
         panelId: panel.id,
-        label: panel.label,
+        label: panel.name(words),
         groupLabel: group.label,
         keywords: _panelKeywords[panel.id] ?? const <String>[],
       ));
@@ -510,11 +578,12 @@ List<SettingsSearchEntry> buildSearchIndex({
   // 3. §68.4 — index help entries as informational hits. The body doubles as
   // the description so a phrase from the help text itself still matches (the
   // lowest-score tier, same as setting descriptions).
-  for (final h in helpRegistry.values) {
+  for (final help in helpRegistry.values) {
+    final h = help.inLanguage(words);
     entries.add(SettingsSearchEntry(
       helpKey: h.key,
       label: h.title,
-      groupLabel: 'Help',
+      groupLabel: words.helpGroup,
       keywords: h.keywords,
       description: h.body,
     ));
@@ -542,6 +611,7 @@ String? _mapSettingToPanel(Setting s) {
   if (s.id.startsWith('diagnostics.')) return 'safety.diagnostics';
   if (s.id.startsWith('guider.')) return 'eq.guider';
   if (s.id.startsWith('camera.')) return 'eq.camera';
+  if (s.id.startsWith('app.updates.')) return 'app.updates';
   if (s.id.startsWith('storage.')) return 'session.storage';
   if (s.id.startsWith('filenames.')) return 'session.filenames';
   return null;

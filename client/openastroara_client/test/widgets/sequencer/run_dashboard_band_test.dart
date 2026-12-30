@@ -1,14 +1,20 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/models/camera_status.dart';
 import 'package:openastroara/models/equipment_device_status.dart';
 import 'package:openastroara/models/filter_wheel_status.dart';
+import 'package:openastroara/models/sequence/imaging_run_body.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
+import 'package:openastroara/state/equipment/camera_state.dart';
 import 'package:openastroara/state/equipment/filter_wheel_state.dart';
+import 'package:openastroara/state/sequencer/run_event_ticker.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
+import 'package:openastroara/state/simple_run_state.dart';
 import 'package:openastroara/models/tracking_calibration.dart';
 import 'package:openastroara/state/tracking/tracking_probe_live_state.dart';
 import 'package:openastroara/widgets/sequencer/run_dashboard_band.dart';
+import 'package:openastroara/widgets/status_indicator.dart';
 
 class _FakeRunNotifier extends SequenceRunStateNotifier {
   _FakeRunNotifier(this._v);
@@ -43,14 +49,38 @@ class _FakeWheel extends FilterWheelNotifier {
   Future<FilterWheelStatus?> build() async => _v;
 }
 
+class _FakePlan extends SimpleRunNotifier {
+  _FakePlan(this._v);
+  final SimpleRun _v;
+  @override
+  SimpleRun build() => _v;
+}
+
+class _FakeCamera extends CameraStatusNotifier {
+  _FakeCamera(this._v);
+  final CameraStatus? _v;
+  @override
+  Future<CameraStatus?> build() async => _v;
+}
+
+class _FixedTicker extends RunEventTickerNotifier {
+  _FixedTicker(this._v);
+  final List<RunTickerEvent> _v;
+  @override
+  List<RunTickerEvent> build() => _v;
+}
+
 Future<void> _pump(WidgetTester tester, SequenceRunStateInfo? run,
-    {FilterWheelStatus? wheel, TrackingProbeLive? probe}) async {
+    {FilterWheelStatus? wheel, TrackingProbeLive? probe, SimpleRun plan = const SimpleRun(), CameraStatus? camera, List<RunTickerEvent>? events}) async {
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
         sequenceRunStateProvider.overrideWith(() => _FakeRunNotifier(run)),
         filterWheelProvider.overrideWith(() => _FakeWheel(wheel)),
         trackingProbeLiveProvider.overrideWith(() => _FixedProbe(probe)),
+        simpleRunProvider.overrideWith(() => _FakePlan(plan)),
+        cameraStatusProvider.overrideWith(() => _FakeCamera(camera)),
+        if (events != null) runEventTickerProvider.overrideWith(() => _FixedTicker(events)),
       ],
       child: const MaterialApp(home: Scaffold(body: RunDashboardBand())),
     ),
@@ -126,6 +156,50 @@ void main() {
     );
     expect(bar.value, closeTo(0.25, 0.001));
   });
+
+  // #1911 — the same words as Plan's line in Simple's status card.
+  for (final (what, planOf, line) in const [
+    ("a light frame of the app's own plan, by its number, target and time left", 's1',
+        '▶ Frame 4 of 30 · M 31 · 42 s left'),
+    ("the rig's own text for a run the app has no plan of", 'other', '▶ Exposure 120 s LIGHT — 4/30'),
+  ]) {
+    testWidgets('the instruction line says $what', (tester) async {
+      await _pump(
+        tester,
+        const SequenceRunStateInfo(
+          sequenceId: 's1',
+          state: SequenceRunState.running,
+          currentInstructionDescription: 'Exposure 120 s LIGHT — 4/30',
+          framesCaptured: 3,
+        ),
+        plan: SimpleRun(
+          sequenceId: planOf,
+          started: true,
+          targets: const [
+            SimpleTarget(
+              name: 'M 31',
+              steps: [
+                FilterPlanStep(
+                  filterName: 'L',
+                  exposureSeconds: 120,
+                  frameCount: 30,
+                ),
+              ],
+            ),
+          ],
+        ),
+        camera: CameraStatus.fromJson(const {
+          'device_id': 'cam',
+          'name': 'ASI2600MM',
+          'state': 'connected',
+          'runtime': {'state': 'exposing', 'exposure_progress_pct': 65},
+        }),
+      );
+      // The camera is asked once the frame is known.
+      await tester.pump();
+      expect(find.text(line), findsOneWidget);
+    });
+  }
 
   testWidgets(
     'early in a run the header shows the daemon\'s remaining estimate '
@@ -279,5 +353,15 @@ void main() {
     expect(tester.takeException(), isNull, reason: 'the ticker is subscribed a second time');
     expect(find.byKey(const Key('run-dashboard-band')), findsOneWidget);
     expect(find.textContaining('Cooling camera to -10 °C'), findsWidgets);
+  });
+
+  testWidgets('a run event that needs you has the exclamation mark of a fault, a run that started does not', (tester) async {
+    for (final (kind, marks) in [(RunTickerKind.lifecycle, findsNothing), (RunTickerKind.attention, findsOneWidget)]) {
+      await tester.pumpWidget(const SizedBox());
+      await _pump(tester, const SequenceRunStateInfo(state: SequenceRunState.running),
+          events: [RunTickerEvent(at: DateTime.utc(2026, 10, 4, 21), kind: kind, label: 'The event')]);
+      final line = find.ancestor(of: find.text('The event'), matching: find.byType(Row)).first;
+      expect(find.descendant(of: line, matching: find.byKey(StatusDot.faultMarkKey)), marks, reason: '$kind');
+    }
   });
 }

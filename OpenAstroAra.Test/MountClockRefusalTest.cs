@@ -180,7 +180,7 @@ namespace OpenAstroAra.Test {
             // #2087 review: a §42.3 reconnect just before a sequencer slew starts a clock push; the slew must wait
             // for it, not fail the step.
             using var rig = await HeldPushAsync();
-            var slew = ((ITelescopeMediator)rig.Svc).SlewToCoordinatesAsync(Target(5), CancellationToken.None);
+            var slew = ((ITelescopeMediator)rig.Svc).SlewToCoordinatesAsync(Target(5), MoveAsker.Session, CancellationToken.None);
             await Task.Delay(100);
             Assert.That(slew.IsCompleted, Is.False, "the slew waits for the push in flight instead of failing the step");
             Assert.That(rig.Device.Slews, Is.Zero);
@@ -226,7 +226,7 @@ namespace OpenAstroAra.Test {
             // window it must re-read it and send the goto to the new device.
             using var rig = await HeldPushAsync();
             var old = rig.Device;
-            var slew = ((ITelescopeMediator)rig.Svc).SlewToCoordinatesAsync(Target(5), CancellationToken.None);
+            var slew = ((ITelescopeMediator)rig.Svc).SlewToCoordinatesAsync(Target(5), MoveAsker.Session, CancellationToken.None);
 
             await ReconnectThenReleaseAsync(rig, slew);
             Assert.That(await slew, Is.True);
@@ -247,7 +247,7 @@ namespace OpenAstroAra.Test {
                 }
             });
             var old = rig.Device;
-            var slew = ((ITelescopeMediator)rig.Svc).SlewToCoordinatesAsync(Target(5), CancellationToken.None);
+            var slew = ((ITelescopeMediator)rig.Svc).SlewToCoordinatesAsync(Target(5), MoveAsker.Session, CancellationToken.None);
 
             await rig.Svc.DisconnectAsync(null, CancellationToken.None);
             await rig.Svc.ConnectAsync(new ConnectRequestDto(Mount), null, CancellationToken.None);
@@ -322,12 +322,13 @@ namespace OpenAstroAra.Test {
             var step = TimeSpan.Zero;
             var time = new TimeSyncService(NullLogger<TimeSyncService>.Instance, Mock.Of<ISystemClockSetter>());
             var clock = new FollowingMountClock();
+            var pushes = new System.Collections.Concurrent.ConcurrentQueue<Task>();
             using var device = new FakeTelescopeDevice();
             using var svc = new TelescopeService(timeSyncResolver: () => time) {
                 RefreshPeriod = TimeSpan.FromHours(1),
                 DeviceFactory = _ => device,
                 MountClockSource = () => clock,
-                RunSitePush = push => push(),
+                RunSitePush = push => { var run = push(); pushes.Enqueue(run); return run; },
                 UtcNow = () => DateTimeOffset.UtcNow + step,
                 MountClockPushWait = TimeSpan.FromSeconds(10),
             };
@@ -336,6 +337,9 @@ namespace OpenAstroAra.Test {
             await WaitForAsync(() => svc.MountClockMotionRefusal()?.Contains("not been synced", StringComparison.Ordinal) == true,
                 "the connect's clock check never ran");
             await time.PushAsync(new TimeSyncPushRequestDto("client", DateTimeOffset.UtcNow), CancellationToken.None);
+            // The verdict of the connect's push shows before that push is over, and the sync's push waits for its end.
+            await WaitForAsync(() => pushes.Count == 2, "the sync never started its clock push");
+            await Task.WhenAll(pushes).WaitAsync(TimeSpan.FromSeconds(10));
             Assert.That(svc.MountClockMotionRefusal(), Is.Null, "precondition: the sync set and verified the mount's clock");
 
             step = TimeSpan.FromMinutes(1); // the wall clock jumps; the monotonic clock does not
@@ -379,8 +383,9 @@ namespace OpenAstroAra.Test {
             var (svc, device) = await UnverifiedAsync();
             using var _ = svc;
             device.ReportsArrival = true;
-            Assert.That(await svc.ParkTelescope(new Progress<ApplicationStatus>(), CancellationToken.None), Is.True);
-            Assert.That(await svc.FindHome(new Progress<ApplicationStatus>(), CancellationToken.None), Is.True);
+            // Home first: a home from a parked mount is refused (#2140).
+            Assert.That(await svc.FindHome(new Progress<ApplicationStatus>(), MoveAsker.Session, CancellationToken.None), Is.True);
+            Assert.That(await svc.ParkTelescope(new Progress<ApplicationStatus>(), MoveAsker.Session, CancellationToken.None), Is.True);
             Assert.That((device.Parks, device.Homes), Is.EqualTo((1, 1)));
         }
 
@@ -388,7 +393,7 @@ namespace OpenAstroAra.Test {
         public async Task A_sequencer_GoTo_fails_its_step_and_sends_nothing() {
             var (svc, device) = await UnverifiedAsync();
             using var _ = svc;
-            var failed = await Assert.ThrowsAsync<SequenceEntityFailedException>(() => ((ITelescopeMediator)svc).SlewToCoordinatesAsync(Target(5), CancellationToken.None));
+            var failed = await Assert.ThrowsAsync<SequenceEntityFailedException>(() => ((ITelescopeMediator)svc).SlewToCoordinatesAsync(Target(5), MoveAsker.Session, CancellationToken.None));
             Assert.That(failed!.Message, Does.Contain("Mount clock not verified"));
             Assert.That(device.Slews, Is.Zero);
         }
@@ -540,9 +545,9 @@ namespace OpenAstroAra.Test {
         [Test]
         public async Task The_polar_align_start_endpoint_answers_the_refusal_with_its_cause() {
             var pa = new Mock<IPolarAlignService>();
-            pa.Setup(p => p.StartAsync(It.IsAny<string?>(), It.IsAny<PolarAlignStartConfirmation?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            pa.Setup(p => p.StartAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new RefusalException(RefusalCatalog.MountClockNotVerified, "Mount clock not verified."));
-            var refusal = await Assert.ThrowsAsync<RefusalException>(() => EquipmentEndpoints.PolarAlignStartAsync(pa.Object, null, null, CancellationToken.None),
+            var refusal = await Assert.ThrowsAsync<RefusalException>(() => EquipmentEndpoints.PolarAlignStartAsync(pa.Object, null, CancellationToken.None),
                 "RefusalHandler answers it with reason mount-clock-not-verified, not the guider's generic 409");
             Assert.That(refusal!.Cause, Is.EqualTo(RefusalCatalog.MountClockNotVerified));
         }

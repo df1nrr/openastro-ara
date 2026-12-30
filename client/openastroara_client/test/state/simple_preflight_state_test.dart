@@ -1,9 +1,7 @@
 import 'package:openastroara/models/polar_align.dart'
     show
-        PolarAlignDirections,
         PolarAlignLastResult,
         PolarAlignStages,
-        PolarAlignStartPlan,
         PolarAlignStates,
         PolarAlignStatus;
 import 'package:flutter/foundation.dart' show TargetPlatform;
@@ -15,7 +13,6 @@ import 'package:openastroara/state/focus/autofocus_live_state.dart';
 import 'package:openastroara/models/mount_status.dart';
 import 'package:openastroara/state/equipment/mount_state.dart';
 import 'package:openastroara/state/guider/guider_state.dart';
-import 'package:openastroara/state/simple_messages_state.dart';
 import 'package:openastroara/state/simple_run_state.dart';
 import 'package:openastroara/services/polar_align_api.dart';
 import 'package:openastroara/services/simple_mode_prefs_service.dart';
@@ -48,11 +45,10 @@ final _side = NotifierProvider<_Side, double>(_Side.new);
 
 class _PolarApi implements PolarAlignClient {
   @override
-  Future<PolarAlignStartPlan> startPlan({String? stage}) async =>
-      PolarAlignStartPlan(stage: stage, direction: PolarAlignDirections.east);
+  Future<void> measurePrecision({int count = 3}) async => calls.add('precision:$count');
   final calls = <String>[];
   @override
-  Future<void> start(PolarAlignStartPlan plan) async => calls.add('start');
+  Future<void> start({String? mode}) async => calls.add(mode == null ? 'start' : 'start:$mode');
   @override
   Future<void> stop() async => calls.add('stop');
   @override
@@ -86,10 +82,10 @@ class _Live extends PolarAlignLiveNotifier {
   @override
   PolarAlignLive build() => const PolarAlignLive();
   void running() => state = PolarAlignLive(phase: PolarAlignStates.adjusting);
-  void checked() => state = const PolarAlignLive(phase: PolarAlignStates.checked, stage: PolarAlignStages.check);
+  void checked() => state = const PolarAlignLive(phase: PolarAlignStates.checked, stage: PolarAlignStages.verify);
   void stopped({String? zone}) => state = PolarAlignLive(
     phase: PolarAlignStates.stopped,
-    stage: PolarAlignStages.fine,
+    stage: PolarAlignStages.align,
     zone: zone,
   );
 }
@@ -116,8 +112,7 @@ AutofocusLive _focusRun(String state, {bool manual = false}) => AutofocusLive(
 /// The rig's status: only its last polar-align result, which the test moves.
 class _StatusApi implements PolarAlignClient {
   @override
-  Future<PolarAlignStartPlan> startPlan({String? stage}) async =>
-      PolarAlignStartPlan(stage: stage, direction: PolarAlignDirections.east);
+  Future<void> measurePrecision({int count = 3}) async {}
   PolarAlignLastResult? last;
   String state = PolarAlignStates.idle;
   @override
@@ -161,7 +156,7 @@ class _Guider extends GuiderStatusNotifier {
   Future<void> startGuiding() async => _asks.add('startGuiding');
 }
 
-Future<ProviderContainer> _container({bool prefs = true, bool refuseTracking = false}) async {
+Future<ProviderContainer> _container({bool prefs = true}) async {
   _asks.clear();
   final c = ProviderContainer(
     overrides: [
@@ -169,7 +164,7 @@ Future<ProviderContainer> _container({bool prefs = true, bool refuseTracking = f
       nightFocusStateProvider.overrideWith((ref) => ref.watch(_focus)),
       nightPolarAlignStateProvider.overrideWith((ref) => ref.watch(_aligned)),
       polarAlignApiProvider.overrideWithValue(_PolarApi()),
-      mountProvider.overrideWith(() => _Mount()..refuse = refuseTracking),
+      mountProvider.overrideWith(_Mount.new),
       guiderStatusProvider.overrideWith(_Guider.new),
       simplePermanentPierPrefsProvider.overrideWithValue(_Prefs(false)),
       simpleModePrefsProvider.overrideWithValue(_Prefs(prefs)),
@@ -197,12 +192,10 @@ void main() {
   // Falsified by: simple_preflight_state.dart SimpleShowingNotifier.build, drop the simpleModeProvider listen.
   for (final (name, toggle) in [
     ('the mode', (ProviderContainer c, bool on) => c.read(simpleModeProvider.notifier).set(on)),
-    ('the feature', (ProviderContainer c, bool on) => c.read(simpleModeFeatureProvider.notifier).set(on)),
   ]) {
     test('Simple Mode opening again ($name toggled) shows Preview and ends a Preflight left running', () async {
       final c = await _container();
       await c.read(simpleModeProvider.future);
-      await c.read(simpleModeFeatureProvider.future);
       expect(c.read(simpleModeActiveProvider), isTrue);
       c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preflight);
       await toggle(c, false);
@@ -256,12 +249,10 @@ void main() {
   // Falsified by: simple_preflight_state.dart SimplePreflightNotifier.build, drop the close listens (#1513).
   for (final (name, toggle) in [
     ('the mode', (ProviderContainer c) => c.read(simpleModeProvider.notifier).set(false)),
-    ('the feature', (ProviderContainer c) => c.read(simpleModeFeatureProvider.notifier).set(false)),
   ]) {
     test('Simple Mode closing ($name off) ends Preflight: a focus finished in Advanced starts no polar routine', () async {
       final c = await _container();
       await c.read(simpleModeProvider.future);
-      await c.read(simpleModeFeatureProvider.future);
       c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preflight);
       c.read(simplePreflightProvider.notifier).next();
       expect(c.read(simplePreflightProvider), SimplePreflightStep.focus);
@@ -277,7 +268,6 @@ void main() {
   test('#1774 Companion Mode ending (a split-screen tablet widened past 600) ends Preflight: a focus finished in the full UI starts no polar routine', () async {
     final c = await _container(prefs: false);
     await c.read(simpleModeProvider.future);
-    await c.read(simpleModeFeatureProvider.future);
     c.read(_side.notifier).set(390);
     expect(c.read(simpleModeActiveProvider), isTrue);
     c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preflight);
@@ -295,7 +285,6 @@ void main() {
   test('#1774 Companion Mode starting with both prefs off opens Simple Mode on Preview', () async {
     final c = await _container(prefs: false);
     await c.read(simpleModeProvider.future);
-    await c.read(simpleModeFeatureProvider.future);
     expect(c.read(simpleModeActiveProvider), isFalse);
     c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.focus);
     c.read(_side.notifier).set(390);
@@ -306,7 +295,6 @@ void main() {
   Future<ProviderContainer> onPolar() async {
     final c = await _container();
     await c.read(simpleModeProvider.future);
-    await c.read(simpleModeFeatureProvider.future);
     c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preflight);
     c.read(_focus.notifier).set(SetupStepState.done);
     c.read(simplePreflightProvider.notifier).next();
@@ -319,7 +307,6 @@ void main() {
   test('entering Polar over a finished check keeps the verdict: no start, so no Home and no wiped readout', () async {
     final c = await _container();
     await c.read(simpleModeProvider.future);
-    await c.read(simpleModeFeatureProvider.future);
     (c.read(polarAlignLiveProvider.notifier) as _Live).checked();
     c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preflight);
     c.read(_focus.notifier).set(SetupStepState.done);
@@ -346,7 +333,6 @@ void main() {
   test('a queue Preflight started keeps running after Simple Mode closes', () async {
     final c = await _container();
     await c.read(simpleModeProvider.future);
-    await c.read(simpleModeFeatureProvider.future);
     c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preflight);
     (c.read(simpleRunProvider.notifier) as _Plan).queued();
     c.read(_focus.notifier).set(SetupStepState.done);
@@ -458,7 +444,7 @@ void main() {
       polar.state = const PolarAlignLive(
         phase: PolarAlignStates.checked,
         zone: 'green',
-        stage: PolarAlignStages.fine,
+        stage: PolarAlignStages.align,
       );
       expect(
         c.read(doneTonightProvider),
@@ -467,7 +453,7 @@ void main() {
       polar.state = const PolarAlignLive(
         phase: PolarAlignStates.failed,
         zone: 'green',
-        stage: PolarAlignStages.fine,
+        stage: PolarAlignStages.align,
       );
       expect(
         c.read(doneTonightProvider),
@@ -501,7 +487,7 @@ void main() {
           const PolarAlignLive(
             phase: PolarAlignStates.checked,
             zone: 'green',
-            stage: PolarAlignStages.fine,
+            stage: PolarAlignStages.align,
           );
       expect(
         c.read(doneTonightProvider),
@@ -510,8 +496,7 @@ void main() {
     });
   });
 
-  // Falsified by: simple_preflight_state.dart _go, call startGuiding instead of startGuidingTracked.
-  test('2026-11-14: the Guide step turns tracking on before it starts the guider', () async {
+  test('the Guide step asks the rig for nothing: no tracking, no guiding', () async {
     final c = await _container();
     await c.read(simpleModeProvider.future);
     await c.read(guiderStatusProvider.future);
@@ -522,22 +507,6 @@ void main() {
     c.read(simplePreflightProvider.notifier).next();
     await Future<void>.delayed(Duration.zero);
     expect(c.read(simplePreflightProvider), SimplePreflightStep.guide);
-    expect(_asks, ['tracking:true', 'startGuiding']);
-  });
-
-  // Falsified by: mount_state.dart ensureTracking, return true after the last refused try.
-  test('a mount that refuses tracking every time: no guiding, an error pill', () async {
-    final c = await _container(refuseTracking: true);
-    await c.read(simpleModeProvider.future);
-    await c.read(guiderStatusProvider.future);
-    c.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preflight);
-    c.read(_focus.notifier).set(SetupStepState.done);
-    c.read(_aligned.notifier).set(SetupStepState.done);
-    c.read(simplePreflightProvider.notifier).start();
-    c.read(simplePreflightProvider.notifier).next();
-    await Future<void>.delayed(const Duration(seconds: 6));
-    expect(_asks.where((a) => a == 'tracking:true').length, 5);
-    expect(_asks, isNot(contains('startGuiding')));
-    expect(c.read(simpleMessagesProvider), isNotEmpty);
+    expect(_asks, isEmpty);
   });
 }

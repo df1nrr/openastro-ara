@@ -1,16 +1,20 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/sequence/imaging_run_body.dart';
 import 'package:openastroara/models/sequence/nina_dom.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
 import 'package:openastroara/state/sequencer/sequence_editor_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
+import 'package:openastroara/theme/ara_theme.dart';
 import 'package:openastroara/widgets/sequencer/sequence_editor_tree.dart';
 import 'package:openastroara/widgets/sequencer/sequence_field_editor.dart';
 import 'package:openastroara/widgets/sequencer/sequencer_toolbar.dart';
 
+import '../../screens/simple/selection_tint_contrast.dart' show contrastRatio;
 import 'toolbar_surface.dart';
 
 /// The planner's "Narrowband · Ha / OIII" run for one target.
@@ -50,6 +54,7 @@ Future<ProviderContainer> _pump(
   WidgetTester tester,
   Widget child, {
   NodePath? select,
+  Locale? locale,
 }) async {
   await wideSurface(tester);
   final container = ProviderContainer(
@@ -62,7 +67,13 @@ Future<ProviderContainer> _pump(
   await tester.pumpWidget(
     UncontrolledProviderScope(
       container: container,
-      child: MaterialApp(home: Scaffold(body: child)),
+      child: MaterialApp(
+        locale: locale,
+        localizationsDelegates: appLocalizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        theme: araTheme,
+        home: Scaffold(body: child),
+      ),
     ),
   );
   await tester.pump();
@@ -79,7 +90,12 @@ void main() {
       findsNWidgets(2),
       reason: 'one per filter loop',
     );
-    expect(find.text('AF every 23 · dither every 1 · meridian flip if Auto flip is on'), findsNWidgets(2));
+    expect(find.text('AF every 23 · dither every 1'), findsNWidgets(2));
+    expect(
+      find.text('meridian flip if Auto flip is on'),
+      findsOneWidget,
+      reason: 'one flip trigger for the target, on the group that holds both loops',
+    );
     expect(
       find.text('while above horizon'),
       findsOneWidget,
@@ -89,7 +105,8 @@ void main() {
     // layout cut them to "× 34 · 5.2 mi…".
     for (final t in [
       '× 56 · 5.2 min · ≈ 4.8 h',
-      'AF every 23 · dither every 1 · meridian flip if Auto flip is on',
+      'AF every 23 · dither every 1',
+      'meridian flip if Auto flip is on',
     ]) {
       final p = tester.renderObject<RenderParagraph>(find.text(t).first);
       expect(p.didExceedMaxLines, isFalse, reason: '"$t" is ellipsized');
@@ -146,12 +163,41 @@ void main() {
         reason: 'the rest of the run is untouched',
       );
       expect(find.text('Deleted OIII Imaging'), findsOneWidget);
+      final undo = tester.widget<TextButton>(
+        find.widgetWithText(TextButton, 'Undo'),
+      );
+      final under = Color.alphaBlend(
+        undo.style!.backgroundColor!.resolve({})!,
+        Theme.of(tester.element(find.byType(SnackBar))).colorScheme.inverseSurface,
+      );
+      expect(
+        contrastRatio(undo.style!.foregroundColor!.resolve({})!, under),
+        greaterThanOrEqualTo(4.5),
+      );
 
       await tester.tap(find.text('Undo'));
       await tester.pumpAndSettle();
       expect(blockChildren(), before);
     },
   );
+
+  testWidgets('the message about a deleted item is Brazilian Portuguese, with Undo, and ends by itself (#1751)', (
+    tester,
+  ) async {
+    await _pump(
+      tester,
+      const SequencerToolbar(),
+      select: _pathTo(_run(), 'OIII Imaging'),
+      locale: const Locale('pt', 'BR'),
+    );
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.text('OIII Imaging: excluído'), findsOneWidget);
+    expect(find.text('Desfazer'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing, reason: 'nobody has to press Undo to be rid of it');
+  });
 
   testWidgets('with nothing highlighted Delete offers the whole sequence', (
     tester,

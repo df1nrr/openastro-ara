@@ -1,11 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../models/equipment_device_status.dart';
 import '../../../models/filter_offset_calibration.dart';
 import '../../../models/filter_wheel_status.dart';
+import '../../../state/equipment/filter_wheel_command_state.dart';
 import '../../../state/equipment/filter_wheel_state.dart';
 import '../../../state/focus/filter_offset_calibration_state.dart';
 import '../../../state/profile_management_state.dart';
@@ -16,6 +17,7 @@ import '../../../state/settings/filter_wheel_policy_state.dart';
 import '../../../state/settings/loaded_section.dart';
 import '../../../theme/ara_colors.dart';
 import '../../../theme/ara_metrics.dart';
+import '../../../widgets/equipment/ask_before_gear_moves.dart';
 import '../../../widgets/equipment/equipment_connection_card.dart';
 import '../../../widgets/equipment/manual_filter_wheel_body.dart';
 import '../../../widgets/settings/auto_connect_row.dart';
@@ -63,12 +65,12 @@ class EquipmentFilterWheelPanel extends ConsumerWidget {
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const SettingsSectionHeader('Connection'),
+        SettingsSectionHeader(context.l10n.wizardReviewSecConnection),
         EquipmentConnectionCard<FilterWheelStatus>(
           status: status,
           deviceType: EquipmentDeviceType.filterWheel,
-          deviceTypeLabel: 'filter wheel',
-          emptyLabel: 'No filter wheel connected.',
+          deviceTypeLabel: context.l10n.equipmentTypeWord('filterWheel'),
+          emptyLabel: context.l10n.equipmentNone('filterWheel'),
           onConnect: notifier.connect,
           onDisconnect: notifier.disconnect,
           onReconnect: notifier.reconnect,
@@ -94,14 +96,14 @@ class EquipmentFilterWheelPanel extends ConsumerWidget {
           // Nothing to park on a wheel you turn by hand.
           if (!manual)
             SettingsSwitchRow(
-              label: 'Park on slot 0 on first connect',
+              label: context.l10n.wheelPanelHomeOnConnect,
               helpKey: 'eq.filterwheel.home_on_first_connect',
               value: policy.homeOnFirstConnect,
               onChanged: (v) =>
                   _autoSave(context, () => policyN.setHomeOnFirstConnect(v)),
             ),
           SettingsSwitchRow(
-            label: 'Move the focuser by each filter\'s offset',
+            label: context.l10n.wheelPanelUseOffsets,
             helpKey: 'eq.filterwheel.use_focus_offsets',
             value: policy.useFilterWheelOffsets,
             onChanged: (v) =>
@@ -119,8 +121,8 @@ class EquipmentFilterWheelPanel extends ConsumerWidget {
         if (showSlotLabels) ...[
           SettingsSectionHeader(
             manual
-                ? 'Filters (manual filter wheel)'
-                : 'Slot labels (for sequences)',
+                ? context.l10n.wheelPanelManualFilters
+                : context.l10n.wheelPanelSlotLabels,
           ),
           if (labels == null)
             SectionNotLoaded(
@@ -136,7 +138,7 @@ class EquipmentFilterWheelPanel extends ConsumerWidget {
               ),
             for (var slot = 1; slot <= labels.slotCount; slot++)
               EditableTextRow(
-                label: 'Slot $slot',
+                label: context.l10n.deviceSlot(slot),
                 helpKey: slot == 1
                     ? (manual
                           ? 'eq.filterwheel.manual_filters'
@@ -152,7 +154,7 @@ class EquipmentFilterWheelPanel extends ConsumerWidget {
                   labelsN.setLabel(slot, s);
                   unawaited(_persistLabels(context, ref));
                 },
-                hint: 'Empty = unused',
+                hint: context.l10n.wheelPanelEmptyUnused,
               ),
           ],
         ],
@@ -176,140 +178,85 @@ class _FilterWheelBody extends ConsumerStatefulWidget {
 }
 
 class _FilterWheelBodyState extends ConsumerState<_FilterWheelBody> {
-  /// The slot this panel commanded, while awaiting the landing — instant
-  /// feedback without waiting for the 15 s live poll.
-  int? _pendingTarget;
-  bool _sawMove = false;
-  Timer? _reconcileTimer;
-  int _reconcileTicks = 0;
-  Timer? _stallTimer;
-
-  @override
-  void dispose() {
-    _reconcileTimer?.cancel();
-    _stallTimer?.cancel();
-    super.dispose();
+  /// The change, its timers and the question while a plan runs are the shared
+  /// command's (record 0013); this list draws them for the changes it asked
+  /// for.
+  void _onCommand(DeviceCommand<int>? prev, DeviceCommand<int> next) {
+    if (next.by != this) return;
+    if (next.phase == DeviceCommandPhase.asking &&
+        prev?.phase != DeviceCommandPhase.asking) {
+      unawaited(_ask());
+    }
+    if (next.outcomes == prev?.outcomes) return;
+    final l10n = context.l10n;
+    final said = switch (next.refusal) {
+      DeviceCommandRefusal.busy => l10n.filterDropdownBusy,
+      DeviceCommandRefusal.failed =>
+        '${l10n.deviceCouldntChangeFilter}: ${failureReason(l10n, next.error!)}',
+      DeviceCommandRefusal.didntMove => l10n.filterDropdownDidntMove,
+      null => null,
+    };
+    if (said == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(said),
+        backgroundColor: next.refusal == DeviceCommandRefusal.busy
+            ? null
+            : AraColors.accentError,
+      ),
+    );
   }
 
-  void _clearPending() {
-    _reconcileTimer?.cancel();
-    _stallTimer?.cancel();
-    _pendingTarget = null;
-    _sawMove = false;
-  }
-
-  /// Fast re-reads (1.5 s cadence, bounded) while a landing is pending, so
-  /// the check/spinner moves within a couple of seconds instead of at the
-  /// next 15 s live poll.
-  void _startReconcile() {
-    _reconcileTimer?.cancel();
-    _reconcileTicks = 0;
-    _reconcileTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
-      if (!mounted || _pendingTarget == null) {
-        _reconcileTimer?.cancel();
-        return;
-      }
-      if (_reconcileTicks >= 40 || !ref.read(filterWheelProvider).maybeWhen(
-          data: (w) => w != null && w.isConnected, orElse: () => false)) {
-        _reconcileTimer?.cancel();
-        return;
-      }
-      _reconcileTicks++;
-      ref.read(filterWheelProvider.notifier).refresh();
-    });
-  }
-
-  /// Backstop: a command that never starts the wheel errors at 10 s; a
-  /// started-but-unreported landing gets a hard cap before the spinner
-  /// clears. Re-checks [_sawMove] at the 10 s mark — a slow driver may not
-  /// have reported `moving` yet (the 1.5 s reconcile + the daemon's own poll
-  /// cadence gate that transition), so only a genuinely-never-started move
-  /// errors; a started one re-arms the long cap.
-  void _startStall() {
-    _stallTimer?.cancel();
-    // All paths clear via setState so the row spinner + disabled list actually
-    // rebuild — clearing the fields alone would leave the busy UI frozen until
-    // some unrelated provider update happens.
-    _stallTimer = Timer(const Duration(seconds: 10), () {
-      if (!mounted || _pendingTarget == null) return;
-      if (_sawMove) {
-        _stallTimer = Timer(const Duration(seconds: 45), _clearPendingUi);
-      } else {
-        // Maybe it started but we haven't SEEN it yet — one more fast look
-        // before declaring the command dead.
-        ref.read(filterWheelProvider.notifier).refresh().then((_) {
-          if (!mounted || _pendingTarget == null) return;
-          if (_sawMove) {
-            _stallTimer = Timer(const Duration(seconds: 45), _clearPendingUi);
-          } else {
-            _clearPendingUi();
-          }
-        });
-      }
-    });
-  }
-
-  /// [_clearPending] + a rebuild — see [_startStall].
-  void _clearPendingUi() {
+  Future<void> _ask() async {
+    final go = await askToMoveGear(context, GearMove.changeFilter);
     if (!mounted) return;
-    setState(_clearPending);
+    final now = ref.read(filterWheelCommandProvider);
+    if (now.phase != DeviceCommandPhase.asking || now.by != this) return;
+    final command = ref.read(filterWheelCommandProvider.notifier);
+    go ? command.confirm() : command.cancel();
   }
 
   @override
   Widget build(BuildContext context) {
-    // Reconcile the commanded landing, and pick up moves from other sources.
-    ref.listen(filterWheelProvider, (prev, next) {
-      final w = next.maybeWhen(data: (s) => s, orElse: () => null);
-      final pending = _pendingTarget;
-      if (w != null && w.isMoving) {
-        _sawMove = true;
-      } else if (pending != null && w != null && !w.isMoving) {
-        // Parked: landed on the target, or settled elsewhere after moving.
-        if (w.currentSlot == pending || _sawMove) {
-          if (mounted) {
-            setState(_clearPending);
-          } else {
-            _clearPending();
-          }
-        }
-      } else if (w == null || !w.isConnected) {
-        if (mounted) {
-          setState(_clearPending);
-        } else {
-          _clearPending();
-        }
-      }
-    });
+    ref.listen(filterWheelCommandProvider, _onCommand);
+    final command = ref.watch(filterWheelCommandProvider);
+    final l10n = context.l10n;
 
     final status = widget.status;
-    if (status.isConnecting) return const Text('Reading…');
+    if (status.isConnecting) return Text(context.l10n.domePanelReadingSettings);
     if (status.manual && status.isConnected) {
       return ManualFilterWheelBody(status: status);
     }
     if (status.connectionState == EquipmentConnectionState.error) {
-      return const Row(
+      return Row(
         children: [
-          Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
-          SizedBox(width: 8),
-          Expanded(child: Text('Filter wheel read failed — check the device.')),
+          const Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
+          const SizedBox(width: 8),
+          Expanded(child: Text(context.l10n.equipmentReadFailed('filterWheel'))),
         ],
       );
     }
     final current = status.current;
-    final pending = _pendingTarget;
+    final pending = command.phase == DeviceCommandPhase.moving
+        ? command.target
+        : null;
     final busy = status.isMoving || pending != null;
     final currentText = pending != null
-        ? 'Changing…'
+        ? l10n.wheelPanelChanging
         : (current != null
-            ? '${current.name.isEmpty ? 'Slot ${current.position}' : current.name} '
-                  '(slot ${current.position})'
-            : (status.isMoving ? 'Changing…' : '—'));
+            ? l10n.wheelPanelCurrentSlot(
+                current.name.isEmpty
+                    ? l10n.deviceSlot(current.position)
+                    : current.name,
+                current.position,
+              )
+            : (status.isMoving ? l10n.wheelPanelChanging : '—'));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            const Expanded(child: Text('Current filter')),
+            Expanded(child: Text(l10n.wheelPanelCurrentFilter)),
             if (pending != null || status.isMoving)
               const Padding(
                 padding: EdgeInsets.only(right: 6),
@@ -324,7 +271,7 @@ class _FilterWheelBodyState extends ConsumerState<_FilterWheelBody> {
         ),
         const Divider(height: 20, color: AraColors.border),
         if (status.slots.isEmpty)
-          const Text('This filter wheel reports no slots.')
+          Text(l10n.wheelPanelNoSlots)
         else
           // Focus offsets are only meaningful when the driver actually reports
           // them; most wheels (e.g. ZWO EFW) report 0 for every slot, so hide the
@@ -336,43 +283,12 @@ class _FilterWheelBodyState extends ConsumerState<_FilterWheelBody> {
               busy: busy,
               pending: slot.position == pending,
               showOffset: status.slots.any((s) => s.focusOffset != 0),
-              onSelect: () => _select(context, slot),
+              onSelect: () => ref
+                  .read(filterWheelCommandProvider.notifier)
+                  .request(slot.position, by: this),
             ),
       ],
     );
-  }
-
-  Future<void> _select(BuildContext context, FilterSlot slot) async {
-    final messenger = ScaffoldMessenger.of(context);
-    // INSTANT busy feedback — the pending row spins and the rest disable
-    // immediately, not when the first poll reports the wheel turning.
-    setState(() {
-      _pendingTarget = slot.position;
-      _sawMove = false;
-    });
-    _startReconcile();
-    _startStall();
-    final l10n = context.l10n;
-    try {
-      final performed = await ref
-          .read(filterWheelProvider.notifier)
-          .changeFilter(slot.position);
-      if (!performed) {
-        if (mounted) setState(_clearPending);
-        messenger.showSnackBar(
-          const SnackBar(content: Text('Another action is still in progress.')),
-        );
-        return;
-      }
-    } catch (e) {
-      if (mounted) setState(_clearPending);
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text("Couldn't change filter: ${failureReason(l10n, e)}"),
-          backgroundColor: AraColors.accentError,
-        ),
-      );
-    }
   }
 }
 
@@ -403,7 +319,9 @@ class _SlotRow extends StatelessWidget {
     ).textTheme.bodySmall?.copyWith(color: AraColors.textSecondary);
     // Same empty-name fallback the "Current filter" header uses, so an unnamed
     // slot reads consistently in both places.
-    final name = slot.name.isEmpty ? 'Slot ${slot.position}' : slot.name;
+    final name = slot.name.isEmpty
+        ? context.l10n.deviceSlot(slot.position)
+        : slot.name;
     final selectable = !busy && !isCurrent;
     // transparent (not null): Material's canvas default would paint the
     // theme's canvasColor (#1A1A1A) instead of blending into the card's
@@ -438,7 +356,7 @@ class _SlotRow extends StatelessWidget {
               if (showOffset)
                 Padding(
                   padding: const EdgeInsets.only(right: 12),
-                  child: Text('focus offset ${slot.focusOffset}',
+                  child: Text(context.l10n.wheelPanelFocusOffset(slot.focusOffset),
                       style: secondary),
                 ),
               // Trailing affordance: spinner on the pending row, green check
@@ -552,7 +470,7 @@ class _FocusOffsetsSection extends ConsumerWidget {
     final theme = Theme.of(context).textTheme;
     final dim = theme.bodySmall?.copyWith(color: AraColors.textSecondary);
     String rowValue(FilterOffsetRow r) => r.isMeasured
-        ? '${simpleSigned(r.offset!)} · ${l.focusFitR2} ${r.rSquared?.toStringAsFixed(2) ?? '–'}'
+        ? '${simpleSigned(r.offset!)} · ${l.focusFitR2} ${r.rSquared == null ? '–' : l.decimal(r.rSquared!, 2)}'
             ' · ${l.focusOffsetsColPrevious} ${simpleSigned(r.previousOffset)}'
         : r.isFailed
             ? '${l.focusOffsetsRowFailed}${r.failureReason == null ? '' : ': ${r.failureReason}'}'

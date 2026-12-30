@@ -141,6 +141,7 @@ const sequenceV2Kinds = <SequenceV2Kind>[
   SequenceV2Kind('switch-filter', 'SwitchFilter', _i, ['filter']),
   SequenceV2Kind('run-autofocus', 'RunAutofocus', _i),
   SequenceV2Kind('center-and-rotate', 'CenterAndRotate', _i, [
+    'angleChosen',
     'coordinates',
     'inherited',
     'positionAngle',
@@ -216,6 +217,8 @@ const sequenceV2Kinds = <SequenceV2Kind>[
     'provider',
     'seconds',
   ]),
+  SequenceV2Kind('loop-while-safe', 'SafetyMonitorCondition', _k),
+  SequenceV2Kind('loop-while-unsafe', 'LoopWhileUnsafe', _k),
   SequenceV2Kind('meridian-flip', 'MeridianFlipTrigger', _t, [
     'recalibrateGuider',
     'run',

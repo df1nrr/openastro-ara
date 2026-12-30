@@ -17,6 +17,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 using OpenAstroAra.Server.Services;
 using System;
 using System.Threading;
@@ -73,6 +74,11 @@ public static class SequenceEndpoints {
             title: "Item has already started",
             statusCode: StatusCodes.Status409Conflict,
             detail: $"Sequence {id}: {result.Reason}"),
+        SequenceLiveEditOutcome.PlanChanged => Results.Problem(
+            type: "https://openastro.net/errors/sequence-plan-changed",
+            title: "The plan changed",
+            statusCode: StatusCodes.Status409Conflict,
+            detail: $"Sequence {id}: {result.Reason}"),
         SequenceLiveEditOutcome.InvalidPath or SequenceLiveEditOutcome.InvalidItem =>
             Results.UnprocessableEntity(new { error = result.Reason }),
         _ => Results.Problem(
@@ -95,26 +101,40 @@ public static class SequenceEndpoints {
         return result;
     }
 
-    /// <summary>Problem title (the wire token) of a run refused for want of a storage disk.</summary>
-    internal const string NoStoreProblemTitle = "store_unavailable";
-
-    /// <summary>The body of <c>POST /sequences/{id}/start</c>: 409 while the Bahtinov readout runs (#1299 — never
-    /// image through the mask), 409 when there is nowhere to save the frames (the store drive is not
+    /// <summary>The body of <c>POST /sequences/{id}/start</c>: refused (ADR 0022) as <c>bahtinov-focus-active</c> while the
+    /// Bahtinov readout runs (#1299 — never image through the mask), as <c>another-routine-running</c> while guide darks are
+    /// built (#2321 — a plan never waits for a build), as <c>storage-unavailable</c> or <c>storage-full</c>
+    /// when there is nowhere to save the frames (the store drive is not
     /// mounted, or the disk is full under an abort/pause policy — 2026-10-16 a run started without its
-    /// drive and failed every frame), else the run starts (202).</summary>
+    /// drive and failed every frame), as <c>mount-position-unverified</c> when the plan moves the mount
+    /// and the mount's position is unverified and no run of it is under way (2026-12-03 a run started, its go-to was refused, the only target
+    /// was skipped and the run read "Completed"; the refusal says to press Home), as <c>another-plan-running</c> while the
+    /// run of another plan is not over (#1185, decided by <c>StartAsync</c> itself), else the run starts (202).</summary>
     internal static async Task<IResult> StartSequenceAsync(Guid id, SequenceStartRequestDto request, string? key,
             ISequencerService svc, IBahtinovFocusService bahtinov, ICameraService camera, CancellationToken ct,
-            IEquipmentIdentityReconciler? identity = null) {
-        if (BahtinovFocusEndpoints.MaskOnConflict(bahtinov, "starting a sequence") is { } refused) {
-            return refused;
-        }
+            IEquipmentIdentityReconciler? identity = null, ITelescopeService? telescope = null, GuideDarksService? darks = null) {
+        BahtinovFocusEndpoints.ThrowIfMaskOn(bahtinov, "starting a sequence");
+        darks?.ThrowIfBuilding("A plan can't start");
         if (camera.StoreRefusal() is { } noStore) {
-            return Results.Problem(title: NoStoreProblemTitle, detail: noStore, statusCode: StatusCodes.Status409Conflict);
+            throw noStore;
         }
         // #1362 — a swap made since the devices connected is caught before the first frame: the profile's
-        // driver-reported facts and the derived calibrations are current when the run reads them.
+        // driver-reported facts and the derived calibrations are current when the run reads them. It can take
+        // seconds, so it comes before the checks: another plan's run may end meanwhile (#1185).
         if (identity is not null) {
             await identity.ReconcileConnectedAsync(ct).ConfigureAwait(false);
+        }
+        // A Start on a run that is already under way (a second press, or a retry with the same Idempotency-Key whose
+        // first reply was lost) gets StartAsync's 202 replay: the pose check below is for a run that would begin now.
+        // While another plan's run is, StartAsync refuses by that plan's name: "press Home" would move the mount under it.
+        // Flats that Ara started by itself hold nothing back: this run would end them and begin, so the pose is checked.
+        // Then the pose: a trusted or disconnected mount never loads the plan. NINA asks "start anyway?" over its
+        // validation issues; here every go-to, park and Find Home of the run would be refused, so Start refuses
+        // instead, with the go-to's own answer (as the no-disk check above and Polar Align's start do).
+        if (telescope is not null && !svc.StartBeginsNothing(id)
+                && await telescope.PositionUnverifiedRefusalAsync(ct).ConfigureAwait(false) is { } unverified
+                && await svc.PlanMovesMountAsync(id, ct).ConfigureAwait(false)) {
+            throw unverified;
         }
         return Results.Accepted(value: await svc.StartAsync(id, request, key, ct));
     }
@@ -212,16 +232,20 @@ public static class SequenceEndpoints {
            .WithName("GetSequencePlan");
 
         seq.MapPost("/{id:guid}/start",
-                (Guid id, [FromBody] SequenceStartRequestDto request, [FromHeader(Name = "Idempotency-Key")] string? key, ISequencerService svc, IBahtinovFocusService bahtinov, ICameraService camera, IEquipmentIdentityReconciler identity, CancellationToken ct) =>
-                    StartSequenceAsync(id, request, key, svc, bahtinov, camera, ct, identity))
+                (Guid id, [FromBody] SequenceStartRequestDto request, [FromHeader(Name = "Idempotency-Key")] string? key, ISequencerService svc, IBahtinovFocusService bahtinov, ICameraService camera, IEquipmentIdentityReconciler identity, ITelescopeService telescope, GuideDarksService darks, CancellationToken ct) =>
+                    StartSequenceAsync(id, request, key, svc, bahtinov, camera, ct, identity, telescope, darks))
            .Accepts<SequenceStartRequestDto>("application/json")
            .Produces<OperationAcceptedDto>(StatusCodes.Status202Accepted)
            .ProducesProblem(StatusCodes.Status409Conflict)
+           .WithDescription("A 409 problem carries a stable `reason` (ADR 0022): `bahtinov-focus-active`, `another-routine-running` (with `routine` `guide_darks`, or `guide_darks_put_back` while Ara puts back what a build changed), `storage-unavailable`, `storage-full` (with `free_gb`), `mount-position-unverified` or `another-plan-running` (with `running_sequence_id`, `running_sequence_name` and `running_state`). One plan runs at a time: a run counts until it is over, also while it is paused, waits for the person or is stopping. Flats that the rig started by itself after a night (`gives_way`) do not count: the plan ends them and then begins. A start of the plan that runs is accepted and starts nothing.")
            .WithName("StartSequence");
 
+        // #2172 — the body is optional: absent = pause now (the exposure in progress stops and is taken
+        // again on Resume); after_frame = true lets that exposure finish and be filed first.
         seq.MapPost("/{id:guid}/pause",
-                async (Guid id, [FromHeader(Name = "Idempotency-Key")] string? key, ISequencerService svc, CancellationToken ct) =>
-                    Results.Accepted(value: await svc.PauseAsync(id, key, ct)))
+                async (Guid id, [FromBody] SequencePauseRequestDto? request, [FromHeader(Name = "Idempotency-Key")] string? key, ISequencerService svc, CancellationToken ct) =>
+                    Results.Accepted(value: await svc.PauseAsync(id, request?.AfterFrame == true, key, ct)))
+           .Accepts<SequencePauseRequestDto>("application/json")
            .Produces<OperationAcceptedDto>(StatusCodes.Status202Accepted)
            .ProducesProblem(StatusCodes.Status409Conflict)
            .WithName("PauseSequence");
@@ -235,6 +259,7 @@ public static class SequenceEndpoints {
            .Accepts<SequenceResumeRequestDto>("application/json")
            .Produces<OperationAcceptedDto>(StatusCodes.Status202Accepted)
            .ProducesProblem(StatusCodes.Status409Conflict)
+           .WithDescription("The 409 problem carries the `reason` `dome-not-open` (ADR 0022): the bad weather paused the run, and the dome does not read fully open. `dome` is what it reads: `closed`, `not_fully_open` or `not_seen`, or `still_unsafe` while the conditions read unsafe. `camera-turn-not-asked`: `keep_camera_angle` for a run that has no `camera_turn`.")
            .WithName("ResumeSequence");
 
         // §38 — skip whatever the run is currently executing (e.g. a target that's no longer
@@ -245,6 +270,17 @@ public static class SequenceEndpoints {
            .Produces<OperationAcceptedDto>(StatusCodes.Status202Accepted)
            .ProducesProblem(StatusCodes.Status409Conflict)
            .WithName("SkipCurrentSequence");
+
+        // "Skip this target": the whole target ends (a cloud, a tree), not only the frame in hand.
+        seq.MapPost("/{id:guid}/skip-target",
+                async (Guid id, [FromHeader(Name = "Idempotency-Key")] string? key, ISequencerService svc, CancellationToken ct) =>
+                    Results.Accepted(value: await svc.SkipTargetAsync(id, key, ct)
+                        ?? throw new RefusalException(RefusalCatalog.NoTargetInHand,
+                            "The plan is not on a target right now, so there is none to skip.")))
+           .Produces<OperationAcceptedDto>(StatusCodes.Status202Accepted)
+           .ProducesProblem(StatusCodes.Status409Conflict)
+           .WithDescription("The 409 problem carries the `reason` `no-target-in-hand` (ADR 0022).")
+           .WithName("SkipTarget");
 
         // §38.9 — live mid-run editing: add / remove / reorder PENDING items while
         // the run executes. Positions at/above the running item are locked; the
@@ -282,6 +318,16 @@ public static class SequenceEndpoints {
            .ProducesProblem(StatusCodes.Status409Conflict)
            .ProducesProblem(StatusCodes.Status422UnprocessableEntity)
            .WithName("MoveRunItem");
+
+        // #2168 — change settings on the live run (NINA: later steps use the new values).
+        seq.MapPost("/{id:guid}/run/fields",
+                async (Guid id, [FromBody] SequenceRunFieldsRequestDto request, [FromHeader(Name = "Idempotency-Key")] string? key, ISequencerService svc, CancellationToken ct) =>
+                    LiveEditResultToHttp(id, await svc.SetRunFieldsAsync(id, request, key, ct)))
+           .Accepts<SequenceRunFieldsRequestDto>("application/json")
+           .Produces<SequenceDto>(StatusCodes.Status200OK)
+           .ProducesProblem(StatusCodes.Status409Conflict)
+           .ProducesProblem(StatusCodes.Status422UnprocessableEntity)
+           .WithName("SetRunFields");
 
         seq.MapPost("/{id:guid}/abort",
                 async (Guid id, [FromHeader(Name = "Idempotency-Key")] string? key, ISequencerService svc, CancellationToken ct) =>

@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
@@ -80,8 +80,8 @@ String _sourceLabel(AppLocalizations l, String source) => switch (source) {
 
 class _BugReportCardState extends ConsumerState<BugReportCard> {
   bool _busy = false;
-  // §54.3 — the spec's default is "Include everything"; the user picks before preparing.
-  String _mode = 'full';
+  // Reports go to a public place, so the exact site and the like go in only when the user picks that.
+  String _mode = 'redacted';
 
   /// Simple Mode's extra Sharing choice: only this device's log, no rig needed.
   static const _clientLogOnly = 'client_log';
@@ -116,11 +116,12 @@ class _BugReportCardState extends ConsumerState<BugReportCard> {
     final api = ref.read(bugReportApiProvider);
     if (api == null) return;
     final l = context.l10n;
+    final mode = _mode;
     setState(() => _busy = true);
     try {
       final range = _ranges(l)[_rangeIndex].$1;
       var prep = await api.prepare(
-          mode: _mode,
+          mode: mode,
           since: range == null ? null : DateTime.now().toUtc().subtract(range));
       // A whole-rig bundle packs in the background on the daemon: poll it.
       final deadline = DateTime.now().add(widget.packingTimeout);
@@ -152,7 +153,8 @@ class _BugReportCardState extends ConsumerState<BugReportCard> {
       final name = await api.downloadTo(savePath, prep.preparationId);
       // #1111 — the client's own error log goes beside the ZIP. The bundle
       // is built on the daemon, which has never seen this app's failures.
-      final clientLogName = await _saveClientLogBeside(savePath);
+      final clientLogName =
+          await _saveClientLogBeside(savePath, redactEverything: mode == 'redacted');
       if (!mounted) return;
       userNotifier(context)(
         clientLogName == null ? l.bugSaved(name) : l.bugSavedBoth(name, clientLogName),
@@ -174,15 +176,16 @@ class _BugReportCardState extends ConsumerState<BugReportCard> {
     }
   }
 
-  /// Exports the client log next to the bundle at [zipPath]; returns the
+  /// Exports the client log next to the bundle at [zipPath], scrubbed like the
+  /// bundle when the user chose to redact ([redactEverything]); returns the
   /// file name written, or null when the export failed (the ZIP is the
   /// deliverable — a client-log hiccup must not turn its success into an
   /// error).
-  Future<String?> _saveClientLogBeside(String zipPath) async {
+  Future<String?> _saveClientLogBeside(String zipPath, {required bool redactEverything}) async {
     try {
       final dir = File(zipPath).parent.path;
       final path = uniquePathIn(dir, ClientLogCard.suggestedFileName);
-      await ref.read(clientErrorLogProvider).exportTo(path);
+      await ref.read(clientErrorLogProvider).exportTo(path, redactEverything: redactEverything);
       return File(path).uri.pathSegments.last;
     } catch (_) {
       return null;
@@ -240,7 +243,7 @@ class _BugReportCardState extends ConsumerState<BugReportCard> {
             : l.bugReviewSystemFull),
         Text(l.bugReviewClientLog),
         const SizedBox(height: 12),
-        Text(l.bugReviewSize(_humanSize(prep.estimatedSizeBytes))),
+        Text(l.bugReviewSize(_humanSize(l, prep.estimatedSizeBytes))),
         const SizedBox(height: 8),
         Text(l.bugReviewTrust),
       ],
@@ -297,7 +300,7 @@ class _BugReportCardState extends ConsumerState<BugReportCard> {
                     style: theme.textTheme.bodySmall,
                   ),
                   if (_packed != null)
-                    Text(l.bugCardPacking(_humanSize(_packed!)),
+                    Text(l.bugCardPacking(_humanSize(l, _packed!)),
                         style: theme.textTheme.bodySmall),
                   if (!logOnly) ...[
                   const SizedBox(height: 4),
@@ -330,7 +333,7 @@ class _BugReportCardState extends ConsumerState<BugReportCard> {
                       isDense: !simple,
                       isExpanded: true,
                       style: theme.textTheme.bodySmall,
-                      onChanged: _busy ? null : (v) => setState(() => _mode = v ?? 'full'),
+                      onChanged: _busy ? null : (v) => setState(() => _mode = v ?? 'redacted'),
                       items: [
                         for (final m in _sharingModes(l))
                           DropdownMenuItem(
@@ -406,14 +409,14 @@ class _BugReportCardState extends ConsumerState<BugReportCard> {
     final files = s.files == 1 ? l.bugReviewOneFile : l.bugReviewFiles('${s.files}');
     final cut = s.truncated ? l.bugReviewCut : '';
     final note = s.note == null ? '' : ' (${s.note})';
-    return '• $label: $files, ${_humanSize(s.bytes)}$cut$note';
+    return '• $label: $files, ${_humanSize(l, s.bytes)}$cut$note';
   }
 
-  static String _humanSize(int bytes) {
+  static String _humanSize(AppLocalizations l, int bytes) {
     if (bytes < 1024) return '$bytes B';
     final kb = bytes / 1024;
     if (kb < 1024) return '${kb.toStringAsFixed(0)} KB';
-    return '${(kb / 1024).toStringAsFixed(1)} MB';
+    return '${l.decimal(kb / 1024, 1)} MB';
   }
 }
 

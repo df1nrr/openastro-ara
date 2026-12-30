@@ -156,6 +156,40 @@ class ClassifyTest(unittest.TestCase):
         self.assertFalse(self.c(p)["docs_only"])
         self.assertTrue(self.c("docs/specs/sky-album-v1.md")["docs_only"])
 
+    def test_what_the_linux_smoke_reads_runs_the_client_jobs(self):
+        # client-build's Linux leg runs these scripts, and makes and installs the
+        # app's packages, which ask for what the table in docs/RUNNING.md names
+        # (#1202, #1203).
+        for p in (
+            "docs/RUNNING.md",
+            "scripts/linux-smoke.sh",
+            "scripts/linux-smoke-all.sh",
+            "scripts/linux-smoke-container.sh",
+            "scripts/linux-smoke-gbm.c",
+            "scripts/linux-smoke-close.py",
+            "scripts/linux-smoke-exit.c",
+            "scripts/linux-runtime-packages.py",
+            "scripts/check-linux-smoke.py",
+            "scripts/version.py",
+            "packaging/client/build.sh",
+            "packaging/client/check-bundle.sh",
+            "packaging/client/install-build-deps.sh",
+            "packaging/client/nfpm.yaml",
+            "packaging/client/aur/PKGBUILD",
+        ):
+            with self.subTest(path=p):
+                self.assertTrue((REPO_ROOT / p).is_file())
+                self.assertEqual(self.c(p), {"docs_only": False, "dotnet": False, "client": True})
+
+    def test_the_uploads_both_sides_are_tested_with_run_both_sets_of_jobs(self):
+        # nina_import_upload_test.dart (client) and NinaImportUploadTest (daemon).
+        folder = REPO_ROOT / self.m.SHARED_FIXTURES
+        self.assertTrue(any(folder.glob("*.json")))
+        r = self.c(f"{self.m.SHARED_FIXTURES}area_containers.json")
+        self.assertTrue(r["dotnet"])
+        self.assertTrue(r["client"])
+        self.assertFalse(r["docs_only"])
+
     # --- the closed bucket -------------------------------------------------
 
     def test_only_client_paths_reach_the_client_jobs(self):
@@ -284,6 +318,7 @@ class ClassifyTest(unittest.TestCase):
             ".github/workflows/auto-queue.yml",
             ".github/workflows/release.yml",
             ".github/workflows/issue-labels.yml",
+            ".github/workflows/stale.yml",
             ".github/workflows/close-linked-issues.yml",
             ".github/dependabot.yml",
             ".github/FUNDING.yml",
@@ -295,6 +330,7 @@ class ClassifyTest(unittest.TestCase):
             "scripts/check-adr-shape.py",
             "scripts/changelog-fragments.py",
             "scripts/check-falsified-by.py",
+            "scripts/check-feature-gaps.py",
             "scripts/check-pr-template.py",
             "scripts/check-flutter-release.py",
             "scripts/check-settings-registry.mjs",
@@ -303,7 +339,6 @@ class ClassifyTest(unittest.TestCase):
             "scripts/merge-gate.sh",
             "scripts/auto-queue.sh",
             # #2093 release tooling: no job gated on dotnet or client reads it.
-            "scripts/version.py",
             "scripts/release-tag.py",
             "scripts/release-tag-cases.txt",
             "scripts/changelog-section.py",
@@ -311,6 +346,7 @@ class ClassifyTest(unittest.TestCase):
             "scripts/merge-down.py",
             "scripts/close-linked-issues.py",
             "scripts/check-issue-labels.py",
+            "scripts/stale-issues.py",
             "scripts/source-archive.sh",
             "scripts/tests/<anything>",
         }

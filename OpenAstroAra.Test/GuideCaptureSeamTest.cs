@@ -32,6 +32,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using OpenAstroAra.Test.PolarAlign;
 
 namespace OpenAstroAra.Test {
 
@@ -93,17 +94,11 @@ namespace OpenAstroAra.Test {
             mount.Setup(m => m.GetInfo()).Returns(new TelescopeInfo { Connected = true, SiderealTime = 20.0, TrackingEnabled = true });
             var position = new Coordinates(0.0, 85.0, Epoch.JNOW, Coordinates.RAType.Degrees);
             mount.Setup(m => m.GetCurrentPosition()).Returns(() => position);
-            mount.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()))
-                .Callback<Coordinates, CancellationToken>((target, _) => position = target)
+            mount.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
+                .Callback<Coordinates, MoveAsker, CancellationToken>((target, _, _) => position = target)
                 .ReturnsAsync(true);
-            // Polar alignment turns with the RA motor: each command steps the reported RA 0.25°.
-            mount.Setup(m => m.MoveAxis(It.IsAny<OpenAstroAra.Core.Enums.TelescopeAxes>(), It.IsAny<double>()))
-                .Callback<OpenAstroAra.Core.Enums.TelescopeAxes, double>((_, rate) => {
-                    if (rate != 0) {
-                        position = new Coordinates((position.RADegrees + Math.Sign(rate) * 0.25 + 360.0) % 360.0, position.Dec,
-                            Epoch.JNOW, Coordinates.RAType.Degrees);
-                    }
-                });
+            // Polar alignment turns with the RA motor, by time; the scripted solver says where the frames land.
+            mount.Setup(m => m.MoveAxis(It.IsAny<OpenAstroAra.Core.Enums.TelescopeAxes>(), It.IsAny<double>()));
             mount.Setup(m => m.WaitForSlew(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
             mount.Setup(m => m.SetTrackingEnabled(It.IsAny<bool>())).Returns(true);
             return mount;
@@ -114,30 +109,34 @@ namespace OpenAstroAra.Test {
             var store = new InMemoryProfileStore();
             store.PutSiteSettings(store.GetSiteSettings() with { LatitudeDeg = -33.856784, LongitudeDeg = 151.215297 });
             store.PutPolarAlignSettings(new PolarAlignSettingsDto(
-                ExposureSeconds: 0.05, LoopCadenceMs: 20, SettleSeconds: 0, SeedRotationDeg: 30.0, FramesPerPoint: 1));
+                ExposureSeconds: 0.05, LoopCadenceMs: 20, SettleSeconds: 0, TurnSpreadDeg: 60.0, FramesPerPoint: 1));
             var mount = NewMount().Object;
+            // The routine times its turns on this clock, which jumps through each wait: a turn takes no real time.
+            var clock = new OpenAstroAra.Test.PolarAlign.ManualMountClock { AutoAdvance = true };
             return new PolarAlignService(guider, NullLogger<PolarAlignService>.Instance, solver ?? new ScriptedSolver(SolveA, SolveB),
-                mount, OpenAstroAra.Test.PolarAlign.MediatorMotionControl.For(mount), store, ws, log: null, fetcher ?? new FileFetcher()) {
+                mount, OpenAstroAra.Test.PolarAlign.MediatorMotionControl.For(mount, clock), store, ws, log: null, fetcher ?? new FileFetcher()) {
+                Clock = clock,
                 PausedRetryDelay = TimeSpan.Zero,
                 TrackingConfirmTimeout = TimeSpan.FromMilliseconds(200),
                 TrackingConfirmPoll = TimeSpan.Zero,
-                AxisMovePoll = TimeSpan.FromMilliseconds(1),
                 AxisSettle = TimeSpan.Zero,
                 StopVerifyPoll = TimeSpan.FromMilliseconds(1),
                 StopVerifyStillFor = TimeSpan.Zero,
                 StopVerifyNotBefore = TimeSpan.Zero,
-                StopVerifyWindow = TimeSpan.FromMilliseconds(500),
+                StopReachWindow = TimeSpan.FromMilliseconds(500),
+                StopVerifyWindow = TimeSpan.FromSeconds(10), // a confirmed stop never waits for it
             };
         }
 
         [Test]
         [Category("IO")] // the run's work directory is on disk
         public async Task Polar_align_takes_the_lease_through_custody_captures_through_the_seam_and_stop_gives_both_back() {
-            var guider = new FakeGuideCapture();
+            // The second capture stays out until the stop: the run holds the camera then, however slow this thread is.
+            var guider = new FakeGuideCapture { Script = n => n == 1 ? FakeCaptureOutcome.Saved : FakeCaptureOutcome.NeverCompletes };
             var fetcher = new FileFetcher();
             using var svc = NewPolarAlign(guider, fetcher: fetcher);
 
-            await svc.StartConfirmedAsync(PolarAlignStages.Fine, null, CancellationToken.None).ConfigureAwait(false);
+            await svc.StartAsync(null, CancellationToken.None).ConfigureAwait(false);
             await guider.WhenCapturedAsync(2).WaitAsync(Timeout).ConfigureAwait(false);
 
             Assert.That(guider.Custody.Holder, Is.EqualTo(CameraUse.PolarAlign));
@@ -162,8 +161,8 @@ namespace OpenAstroAra.Test {
             var guider = new FakeGuideCapture { AppState = state };
             using var svc = NewPolarAlign(guider);
 
-            // #2066 (ARA-2) — refused at the start's plan with the mount-busy cause, before the custody module is asked.
-            var ex = await Assert.ThrowsAsync<RefusalException>(() => svc.StartConfirmedAsync(PolarAlignStages.Fine, null, CancellationToken.None)).ConfigureAwait(false);
+            // Refused by the start's own checks with the mount-busy cause, before the custody module is asked.
+            var ex = await Assert.ThrowsAsync<RefusalException>(() => svc.StartAsync(null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.That(ex!.Cause, Is.EqualTo(RefusalCatalog.PolarAlignMountBusy));
             // The sentence's fixed part says "stop guiding" whatever the state: the reason must name the state itself.
@@ -181,7 +180,7 @@ namespace OpenAstroAra.Test {
             var ws = new WsRecorder();
             using var svc = NewPolarAlign(guider, ws: ws);
 
-            await svc.StartConfirmedAsync(PolarAlignStages.Fine, null, CancellationToken.None).ConfigureAwait(false);
+            await svc.StartAsync(null, CancellationToken.None).ConfigureAwait(false);
             var error = await ws.WhenAsync(WsEventCatalog.PolarAlignError).WaitAsync(Timeout).ConfigureAwait(false);
             await guider.WhenLeaseReleasedAsync().WaitAsync(Timeout).ConfigureAwait(false);
 
@@ -199,7 +198,7 @@ namespace OpenAstroAra.Test {
             var ws = new WsRecorder();
             using var svc = NewPolarAlign(guider, ws: ws);
 
-            await svc.StartConfirmedAsync(PolarAlignStages.Fine, null, CancellationToken.None).ConfigureAwait(false);
+            await svc.StartAsync(null, CancellationToken.None).ConfigureAwait(false);
             var error = await ws.WhenAsync(WsEventCatalog.PolarAlignError).WaitAsync(Timeout).ConfigureAwait(false);
 
             Assert.That(error.GetProperty("reason").GetString(), Is.EqualTo("capture_rejected"));
@@ -213,7 +212,7 @@ namespace OpenAstroAra.Test {
             var guider = new FakeGuideCapture { Script = _ => FakeCaptureOutcome.NeverCompletes };
             using var svc = NewPolarAlign(guider);
 
-            await svc.StartConfirmedAsync(PolarAlignStages.Fine, null, CancellationToken.None).ConfigureAwait(false);
+            await svc.StartAsync(null, CancellationToken.None).ConfigureAwait(false);
             await guider.WhenCapturedAsync(1).WaitAsync(Timeout).ConfigureAwait(false);
             Assert.That(guider.Subscribers, Is.EqualTo(1), "the run listens while the capture is out");
 
@@ -316,6 +315,52 @@ namespace OpenAstroAra.Test {
             Assert.That(status.Error, Does.Contain(FakeGuideCapture.FailedCaptureError));
             Assert.That(guider.Captures, Has.Count.EqualTo(GuideFocusService.MaxConsecutiveFailures));
             Assert.That(guider.Subscribers, Is.Zero);
+        }
+
+        [Test]
+        public async Task Guide_focus_waits_for_a_lost_guide_camera_and_goes_on_by_itself() {
+            // #1871 — the guider lost its camera: no count of failed frames, and the lease goes back meanwhile, because the
+            // guider does not look for its camera while the lease is held.
+            FakeGuideCapture guider = null!;
+            guider = new FakeGuideCapture {
+                Script = n => {
+                    if (n == 2) {
+                        guider.CameraLost = "not_connected";
+                    }
+                    return guider.CameraLost is null ? FakeCaptureOutcome.Saved : FakeCaptureOutcome.Refused;
+                },
+                RefusalMessage = "cannot capture single frame when camera is not connected",
+            };
+            using var svc = NewGuideFocus(guider);
+
+            await svc.StartAsync(new GuideFocusStartRequestDto(GuideFocusService.MinExposureSec), CancellationToken.None).ConfigureAwait(false);
+            await guider.WhenLeaseReleasedAsync().WaitAsync(Timeout).ConfigureAwait(false);
+            Assert.That(svc.GetStatus().State, Is.EqualTo("running"));
+            Assert.That(guider.Captures, Has.Count.EqualTo(2), "no picture is asked for while the camera is gone");
+            Assert.That(guider.Custody.Holder, Is.EqualTo(CameraUse.GuideFocus));
+            guider.CameraLost = null;
+
+            await guider.WhenCapturedAsync(4).WaitAsync(Timeout).ConfigureAwait(false);
+            var status = svc.GetStatus();
+            Assert.That((status.State, status.ConsecutiveFailures), Is.EqualTo(("running", 0)));
+            Assert.That(guider.LeaseCalls.Select(c => c != "off"), Is.EqualTo(OnOffOn), "the lease is taken again for the pictures");
+            Assert.That(guider.LeaseAtMoves, Is.EqualTo(new[] { guider.LeaseCalls[0] }), "on with the guider connected now, once its lease is back");
+            await svc.StopAsync().ConfigureAwait(false);
+        }
+
+        private static readonly bool[] OnOffOn = [true, false, true];
+
+        [Test]
+        public async Task Guide_focus_can_be_stopped_while_the_guide_camera_is_gone() {
+            var guider = new FakeGuideCapture { CameraLost = "not_connected", Script = _ => FakeCaptureOutcome.Refused };
+            using var svc = NewGuideFocus(guider);
+            await svc.StartAsync(new GuideFocusStartRequestDto(GuideFocusService.MinExposureSec), CancellationToken.None).ConfigureAwait(false);
+            await guider.WhenLeaseReleasedAsync().WaitAsync(Timeout).ConfigureAwait(false);
+
+            await svc.StopAsync().WaitAsync(Timeout).ConfigureAwait(false);
+
+            Assert.That(svc.GetStatus().State, Is.EqualTo("stopped"));
+            Assert.That(guider.Custody.Holder, Is.Null);
         }
 
         // ── rules 4 and 5, structurally ───────────────────────────────────────────────────────

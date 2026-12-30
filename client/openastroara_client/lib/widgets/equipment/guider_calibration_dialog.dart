@@ -2,14 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../l10n/l10n.dart';
 import '../../models/calibration_status.dart';
+import '../../services/refusal.dart';
+import '../../state/guider/guide_darks_state.dart';
 import '../../state/guider/guider_build_activity_state.dart';
 import '../../state/guider/guider_calibration_state.dart';
 import '../../theme/ara_colors.dart';
+import '../../util/friendly_error.dart';
 import '../adaptive_controls.dart';
+import '../guider/guide_darks_view.dart';
 
 /// Problem-detail `type` tokens the daemon puts on calibration-build 409s so
 /// the two user situations read differently (mirrors EquipmentEndpoints).
@@ -17,12 +22,18 @@ const kBuildInProgressProblemType =
     'https://openastro.net/errors/calibration-build-in-progress';
 const kGuiderNotConnectedProblemType =
     'https://openastro.net/errors/guider-not-connected';
+const kGuiderOutOfStepProblemType =
+    'https://openastro.net/errors/guider-out-of-step';
 
-/// A user-actionable message for a failed calibration action. The daemon's
-/// build 409s carry a problem `type` distinguishing "another build is running"
-/// (wait) from "guider not connected" (connect it); anything else stays the
-/// neutral refresh hint — hasError also covers plain transport failures.
-String describeCalibrationActionError(Object? error) {
+/// A user-actionable message for a failed calibration action, in [l]'s language.
+/// A refusal with a `reason` (ADR 0022) has the words that Simple shows for it.
+/// The daemon's other build 409s carry a problem `type` distinguishing "another
+/// build is running" (wait) from "guider not connected" (connect it) and "the
+/// guider does not hold this profile's settings" (apply them); anything else
+/// stays the neutral refresh hint: hasError also covers plain transport failures.
+String describeCalibrationActionError(AppLocalizations l, Object? error) {
+  final refusal = Refusal.of(error);
+  if (refusal?.reason != null) return failureReason(l, refusal!);
   if (error is DioException) {
     Object? data = error.response?.data;
     // The daemon serves problem details as application/problem+json, which
@@ -38,10 +49,13 @@ String describeCalibrationActionError(Object? error) {
     }
     final type = data is Map ? data['type'] : null;
     if (type == kBuildInProgressProblemType) {
-      return 'Another calibration build is already running — wait for it to finish.';
+      return l.guiderCalBuildRunning;
     }
     if (type == kGuiderNotConnectedProblemType) {
-      return 'The guider is not connected — connect it and try again.';
+      return l.guiderCalNotConnected;
+    }
+    if (type == kGuiderOutOfStepProblemType) {
+      return l.guiderCalOutOfStep;
     }
     // §63.17: a 422 is the daemon itself refusing the request (e.g. a capture
     // is active during a delete). Its problem `detail` is written for humans —
@@ -49,10 +63,10 @@ String describeCalibrationActionError(Object? error) {
     if (error.response?.statusCode == 422) {
       final detail = data is Map ? data['detail'] : null;
       if (detail is String && detail.isNotEmpty) return detail;
-      return 'The guider server rejected the request — stop any active capture and try again.';
+      return l.guiderCalRefused;
     }
   }
-  return 'The last guider request failed. Tap Refresh to recheck.';
+  return l.guiderCalFailed;
 }
 
 /// The §63.6 guider calibration controls (dark-library / defect-map build +
@@ -89,6 +103,7 @@ class _GuiderCalibrationSectionState extends ConsumerState<GuiderCalibrationSect
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     final async = ref.watch(guiderCalibrationProvider);
     final builds = ref.watch(guiderBuildActivityProvider);
     final invalidated = ref.watch(guiderDarkLibraryInvalidatedProvider);
@@ -122,20 +137,21 @@ class _GuiderCalibrationSectionState extends ConsumerState<GuiderCalibrationSect
           // The describe helper upgrades the daemon's typed 409s (build busy /
           // not connected) to actionable text; everything else stays neutral.
           Text(
-            describeCalibrationActionError(async.error),
+            describeCalibrationActionError(l10n, async.error),
             style: TextStyle(color: Theme.of(context).colorScheme.error),
           )
         else if (response == null || !response.connected)
-          const Text('Connect the guider to manage calibration.')
+          Text(l10n.guiderCalConnectFirst)
         else if (status == null)
           // Connected, but the daemon returned no/malformed calibration status.
-          const Text('Calibration status unavailable — tap Refresh.')
+          Text(l10n.guiderCalUnavailable)
         else
           _CalibrationBody(
             status: status,
             locked: locked,
             builds: builds,
             notifier: ref.read(guiderCalibrationProvider.notifier),
+            darks: ref.watch(guideDarksProvider),
           ),
         const SizedBox(height: 8),
         Align(
@@ -144,7 +160,7 @@ class _GuiderCalibrationSectionState extends ConsumerState<GuiderCalibrationSect
             onPressed: locked ? null : _refresh,
             child: _refreshingUi
                 ? const SizedBox(width: 16, height: 16, child: AdaptiveProgressIndicator(strokeWidth: 2))
-                : const Text('Refresh'),
+                : Text(l10n.preSleepRefresh),
           ),
         ),
       ],
@@ -160,15 +176,25 @@ class _CalibrationBody extends StatelessWidget {
   // reference, so this widget needn't read any provider in build() (reading
   // provider *state* in build is the footgun; the notifier itself is stable).
   final GuiderCalibrationNotifier notifier;
+  final GuideDarksState darks;
   const _CalibrationBody({
     required this.status,
     required this.locked,
     required this.builds,
     required this.notifier,
+    required this.darks,
   });
+
+  /// The one guide dark build (#2321). A build may have started elsewhere, so
+  /// the files are read again after it.
+  Future<void> _buildDarks(BuildContext context) async {
+    await showGuideDarksDialog(context);
+    if (context.mounted) await notifier.refresh();
+  }
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     // onBuild/onToggle fire-and-forget via unawaited(). This is safe because
     // GuiderCalibrationNotifier._run wraps every action in try/catch and routes
     // failures to `state = AsyncValue.error(...)` — the returned future never
@@ -178,17 +204,21 @@ class _CalibrationBody extends StatelessWidget {
     final defectActivity = builds[CalibrationArtifact.defectMap];
     // One camera, one build at a time (the daemon's shared gate): while EITHER
     // artifact is building, both Build buttons stay disabled.
+    final defectBuilding = defectActivity?.phase == CalibrationBuildPhase.building;
     final anyBuilding = darkActivity?.phase == CalibrationBuildPhase.building ||
-        defectActivity?.phase == CalibrationBuildPhase.building;
+        darks.darks.isRunning ||
+        defectBuilding;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _Artifact(
-          label: 'Dark library',
+          what: 'darks',
+          label: l10n.calibrationGuideDarks,
           exists: status.darkLibraryExists,
           loaded: status.darkLibraryLoaded,
-          detail: _darkDetail(status),
+          detail: _darkDetail(l10n, status),
+          record: darks.loaded && !darks.unsupported ? const GuideDarksLine(offerBuild: false) : null,
           activity: darkActivity,
           // The switch is the auto-load/enable flag, NOT the transient
           // "loaded in memory right now" state (which can stay true after
@@ -196,10 +226,15 @@ class _CalibrationBody extends StatelessWidget {
           // reporting auto-load=on for a not-built artifact doesn't show an
           // interactive-looking-but-frozen ON switch.
           switchValue: status.darkLibraryExists && status.autoLoadDarks,
-          onBuild: (locked || anyBuilding)
-              ? null
-              : () => unawaited(_confirmCoverThenBuild(
-                  context, 'dark library', () => notifier.buildDarkLibrary())),
+          // Open while it builds: its progress and Stop are there.
+          onBuild: darks.unsupported
+              ? (locked || anyBuilding)
+                  ? null
+                  : () => unawaited(_confirmCoverThenBuild(
+                      context, 'darks', () => notifier.buildDarkLibrary()))
+              : darks.darks.isRunning || !(locked || defectBuilding)
+                  ? () => unawaited(_buildDarks(context))
+                  : null,
           onToggle: (locked || !status.darkLibraryExists)
               ? null
               : (v) => unawaited(notifier.setDarkLibraryEnabled(v)),
@@ -208,12 +243,13 @@ class _CalibrationBody extends StatelessWidget {
           onDelete: (locked || anyBuilding || !status.darkLibraryExists)
               ? null
               : () => unawaited(_confirmThenDelete(
-                  context, 'dark library',
+                  context, 'darks',
                   () => notifier.deleteCalibrationFiles(defectmap: false))),
         ),
         const SizedBox(height: 12),
         _Artifact(
-          label: 'Defect map',
+          what: 'defects',
+          label: l10n.guiderCalDefectMap,
           exists: status.defectMapExists,
           loaded: status.defectMapLoaded,
           detail: null,
@@ -222,14 +258,14 @@ class _CalibrationBody extends StatelessWidget {
           onBuild: (locked || anyBuilding)
               ? null
               : () => unawaited(_confirmCoverThenBuild(
-                  context, 'defect map', () => notifier.buildDefectMap())),
+                  context, 'defects', () => notifier.buildDefectMap())),
           onToggle: (locked || !status.defectMapExists)
               ? null
               : (v) => unawaited(notifier.setDefectMapEnabled(v)),
           onDelete: (locked || anyBuilding || !status.defectMapExists)
               ? null
               : () => unawaited(_confirmThenDelete(
-                  context, 'defect map',
+                  context, 'defects',
                   () => notifier.deleteCalibrationFiles(darks: false))),
         ),
       ],
@@ -243,17 +279,13 @@ class _CalibrationBody extends StatelessWidget {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Cover the scope'),
-        content: Text(
-          'Building the $what captures dark frames — cap the guide scope '
-          '(or close the flip-flat) first. Any light reaching the sensor '
-          'silently corrupts every frame in the build.',
-        ),
+        title: Text(ctx.l10n.guiderCalCoverTitle),
+        content: Text(ctx.l10n.guiderCalCoverBody(what)),
         actions: [
-          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text(ctx.l10n.deviceCancel)),
           FilledButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text("It's covered — build"),
+            child: Text(ctx.l10n.guiderCalCovered),
           ),
         ],
       ),
@@ -268,16 +300,14 @@ class _CalibrationBody extends StatelessWidget {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Delete the $what?'),
-        content: Text(
-          'This removes the stored $what from the guider profile. '
-          'Rebuilding it needs a covered scope and several minutes of capture.',
-        ),
+        title: Text(ctx.l10n.guiderCalDeleteTitle(what)),
+        content: Text(ctx.l10n.guiderCalDeleteBody(what)),
         actions: [
-          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text(ctx.l10n.deviceCancel)),
           FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AraColors.accentError),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Delete'),
+            child: Text(ctx.l10n.calibrationGuideDelete),
           ),
         ],
       ),
@@ -285,7 +315,7 @@ class _CalibrationBody extends StatelessWidget {
     if (confirmed == true) await delete();
   }
 
-  String? _darkDetail(CalibrationStatus s) {
+  String? _darkDetail(AppLocalizations l, CalibrationStatus s) {
     if (!s.darkLibraryLoaded || s.darkCountLoaded == null) return null;
     final n = s.darkCountLoaded!;
     final lo = s.darkMinExposureSecondsLoaded;
@@ -296,11 +326,11 @@ class _CalibrationBody extends StatelessWidget {
       final low = lo <= hi ? lo : hi;
       final high = lo <= hi ? hi : lo;
       final range = low == high
-          ? '${low.toStringAsFixed(1)} s'
-          : '${low.toStringAsFixed(1)}–${high.toStringAsFixed(1)} s';
-      return '$n darks · $range';
+          ? '${l.decimal(low, 1)} s'
+          : '${l.decimal(low, 1)}–${l.decimal(high, 1)} s';
+      return '${l.guiderCalDarks(n)} · $range';
     }
-    return '$n darks';
+    return l.guiderCalDarks(n);
   }
 }
 
@@ -326,8 +356,7 @@ class _InvalidatedBanner extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Guide camera changed — the dark library may be stale. '
-              'Rebuild recommended.',
+              context.l10n.guiderCalCameraChanged,
               style: Theme.of(context)
                   .textTheme
                   .bodySmall
@@ -335,7 +364,7 @@ class _InvalidatedBanner extends StatelessWidget {
             ),
           ),
           IconButton(
-            tooltip: 'Dismiss',
+            tooltip: context.l10n.pillsDismiss,
             iconSize: 16,
             visualDensity: VisualDensity.compact,
             color: scheme.onErrorContainer,
@@ -349,10 +378,15 @@ class _InvalidatedBanner extends StatelessWidget {
 }
 
 class _Artifact extends StatelessWidget {
+  /// `darks` or `defects`: which one a sentence names.
+  final String what;
   final String label;
   final bool exists;
   final bool loaded;
   final String? detail;
+  // What Ara's record says of it: binnings, exposures and date, and what is
+  // wrong with them (the darks only).
+  final Widget? record;
   // Live build activity from the WS stream (null before any build this session).
   final CalibrationBuildActivity? activity;
   // The on/off value shown by the auto-load Switch — NOT whether the Switch is
@@ -364,10 +398,12 @@ class _Artifact extends StatelessWidget {
   final VoidCallback? onDelete;
 
   const _Artifact({
+    required this.what,
     required this.label,
     required this.exists,
     required this.loaded,
     required this.detail,
+    this.record,
     required this.activity,
     required this.switchValue,
     required this.onBuild,
@@ -378,12 +414,13 @@ class _Artifact extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final l10n = context.l10n;
     final building = activity?.phase == CalibrationBuildPhase.building;
     final state = !exists
-        ? 'Not built'
+        ? l10n.guiderCalNotBuilt
         : loaded
-            ? 'Loaded'
-            : 'Built (not loaded)';
+            ? l10n.guiderCalLoaded
+            : l10n.guiderCalBuiltNotLoaded;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -397,23 +434,24 @@ class _Artifact extends StatelessWidget {
                   style: theme.textTheme.bodyMedium?.copyWith(color: AraColors.textSecondary)),
             ),
             Semantics(
-              label: '$label auto-load',
+              label: l10n.guiderCalAutoLoad(label),
               child: Switch(value: switchValue, onChanged: onToggle),
             ),
           ],
         ),
         Text(state, style: theme.textTheme.bodySmall),
         if (detail != null) Text(detail!, style: theme.textTheme.labelSmall),
+        ?record,
         if (building) ...[
           const SizedBox(height: 4),
           // Indeterminate on purpose: the daemon's build is one blocking RPC
           // with started/complete/failed events only — no percentage exists.
           const LinearProgressIndicator(),
           const SizedBox(height: 4),
-          Text('Building — keep the scope covered.', style: theme.textTheme.bodySmall),
+          Text(l10n.guiderCalKeepCovered, style: theme.textTheme.bodySmall),
         ] else if (activity?.phase == CalibrationBuildPhase.failed)
           Text(
-            'Build failed${activity?.error is String ? ': ${activity!.error}' : ''}',
+            '${l10n.guiderCalBuildFailed}${activity?.error is String ? ': ${activity!.error}' : ''}',
             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
           ),
         // Wrap, not Row: two labeled buttons can exceed the 360-wide dialog —
@@ -428,14 +466,14 @@ class _Artifact extends StatelessWidget {
                   ? const SizedBox(
                       width: 16, height: 16, child: AdaptiveProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.build, size: 16),
-              label: Text(building ? 'Building…' : (exists ? 'Rebuild' : 'Build')),
+              label: Text(building ? l10n.calibrationGuideBuilding : (exists ? l10n.calibrationGuideRebuild : l10n.guiderCalBuild)),
             ),
             Semantics(
-              label: 'Delete ${label.toLowerCase()}',
+              label: l10n.guiderCalDeleteLabel(what),
               child: TextButton.icon(
                 onPressed: onDelete,
                 icon: const Icon(Icons.delete_outline, size: 16),
-                label: const Text('Delete'),
+                label: Text(l10n.calibrationGuideDelete),
               ),
             ),
           ],

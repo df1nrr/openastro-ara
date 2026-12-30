@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:collection/collection.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -66,6 +67,15 @@ class SectionConflictException implements Exception {
       'These settings changed on the rig since you loaded them; nothing was saved.';
 }
 
+/// Save refused by the rig (428): the write carried no version of a loaded
+/// copy. Nothing was written; a reload brings the copy and its tag.
+class SectionReloadRequiredException extends SectionConflictException {
+  const SectionReloadRequiredException();
+  @override
+  String toString() =>
+      'Reload these settings from the rig before saving; nothing was saved.';
+}
+
 typedef Tagged<T> = ({T value, String? etag});
 
 /// Load-before-save for one profile section. A subclass says how to fetch and
@@ -73,6 +83,11 @@ typedef Tagged<T> = ({T value, String? etag});
 abstract class SectionNotifier<T> extends Notifier<LoadedSection<T>> {
   Future<Tagged<T>> fetch(ProfileApi api);
   Future<Tagged<T>> send(ProfileApi api, T value, String? etag);
+
+  /// What [send] writes for [value], to tell an edit from the rig's copy: a
+  /// field left as it was makes a new object with the same content. Override it
+  /// in a section whose value has no `==` of its own.
+  Object? wire(T value) => value;
 
   @override
   LoadedSection<T> build() => const LoadedSection();
@@ -86,8 +101,21 @@ abstract class SectionNotifier<T> extends Notifier<LoadedSection<T>> {
   /// Replace the section with the rig's copy (also discards edits and a
   /// conflict). A failure is kept in [LoadedSection.lastFailure]; a section
   /// that was loaded stays as it was. Returns whether the load succeeded.
-  Future<bool> load(ProfileApi api) async {
-    final gen = ++_generation;
+  ///
+  /// A load that a newer one overtook ends with that one, so whoever waited
+  /// for it finds the copy. (The first read of a section starts a load of its
+  /// own, see [SelfLoadingSection].)
+  Future<bool> load(ProfileApi api) {
+    final gen = _loadGeneration = ++_generation;
+    return _newestLoad = _load(api, gen).then(
+      (ok) => gen == _loadGeneration ? ok : _newestLoad!,
+    );
+  }
+
+  int _loadGeneration = 0;
+  Future<bool>? _newestLoad;
+
+  Future<bool> _load(ProfileApi api, int gen) async {
     try {
       final r = await fetch(api);
       if (ref.mounted && gen == _generation) {
@@ -107,8 +135,38 @@ abstract class SectionNotifier<T> extends Notifier<LoadedSection<T>> {
     }
   }
 
-  /// Same as [load], for a screen that reads the rig's copy again.
-  Future<void> hydrateFromServer(ProfileApi api) => load(api);
+  /// The shown value differs from the rig's copy: edits nobody saved yet.
+  bool get hasUnsavedEdits {
+    final shown = state.value, held = _held;
+    if (!state.canSave || shown == null || held == null) return false;
+    return !identical(shown, held) &&
+        !const DeepCollectionEquality().equals(wire(shown), wire(held));
+  }
+
+  /// What a plan is built from: the rig's copy, or the offline cache's. Edits
+  /// not saved yet are on their page only.
+  T? get saved => _held ?? state.value;
+
+  /// [saved], or [SectionNotLoadedException]: never a client default.
+  T get savedOrThrow =>
+      saved ?? (throw SectionNotLoadedException(state.lastFailure));
+
+  /// Put the rig's copy back in place of the edits. After a refused save the
+  /// copy held here is the older one, so the section is loaded again.
+  void dropEdits() {
+    final held = _held;
+    if (state.conflict || held == null) {
+      reset();
+    } else {
+      edit((_) => held);
+    }
+  }
+
+  /// Same as [load], for a screen that reads the rig's copy again as it opens:
+  /// edits not saved yet stay ([load] is the Reload that drops them).
+  Future<void> hydrateFromServer(ProfileApi api) async {
+    if (!hasUnsavedEdits) await load(api);
+  }
 
   /// Live sync (`profile.updated`): after any save in flight lands, fetch the
   /// rig's copy and take it only when its tag differs from the one held here.
@@ -197,12 +255,15 @@ abstract class SectionNotifier<T> extends Notifier<LoadedSection<T>> {
   /// copy (loaded once more first when it isn't in) and saved whole, so a
   /// failed save puts the rig's copy back. A 412 reloads the rig's copy: the
   /// row has no edits worth keeping, and the newer copy shows at once.
+  /// While a settings page holds edits nobody saved, only [change] goes out and
+  /// the edits stay ([saveOnRigCopy]).
   Future<void> changeAndSave(T Function(T current) change) async {
     if (!state.canSave) await _loadOnce();
     final v = state.value;
     if (v == null || !state.canSave) {
       throw SectionNotLoadedException(state.lastFailure);
     }
+    if (hasUnsavedEdits) return saveOnRigCopy(change);
     try {
       await replaceAndSave(change(v));
     } on SectionConflictException {
@@ -305,14 +366,22 @@ abstract class SectionNotifier<T> extends Notifier<LoadedSection<T>> {
   }
 
   // A 412 flags the conflict (the shown value stays) and throws
-  // [SectionConflictException]; any other failure is rethrown as it is.
+  // [SectionConflictException]; a 428 (the rig wants the version of a loaded
+  // copy) does the same with [SectionReloadRequiredException], so the panel
+  // offers Reload. A copy with no tag to send is refused before anything goes
+  // out, as a section that is not loaded. Any other failure is rethrown.
   Future<Tagged<T>> _send(ProfileApi api, T value, String? etag) async {
     try {
       return await send(api, value, etag);
+    } on SectionVersionMissingException catch (e) {
+      throw SectionNotLoadedException(e);
     } on DioException catch (e) {
-      if (e.response?.statusCode == 412 && ref.mounted) {
+      final status = e.response?.statusCode;
+      if ((status == 412 || status == 428) && ref.mounted) {
         state = state.copyWith(conflict: true);
-        throw const SectionConflictException();
+        throw status == 428
+            ? const SectionReloadRequiredException()
+            : const SectionConflictException();
       }
       rethrow;
     }

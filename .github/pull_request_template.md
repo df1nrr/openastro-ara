@@ -29,7 +29,7 @@
       each alone on its own line, with real content under each:
         Bug:     **What happened**  **Steps to reproduce**
         Feature: **The problem this solves**  **Proposed behavior**  **Alternatives considered**
-      (the equivalent of the fields in .github/ISSUE_TEMPLATE/bug_report.md
+      (the equivalent of the fields in .github/ISSUE_TEMPLATE/bug_report.yml
       and feature_request.md).
 
   Only reference PUBLIC GitHub issues and pull requests (`#NNN` or
@@ -42,6 +42,22 @@
 ## What Changed
 
 <!-- Bullet list of concrete changes. One bullet per logical unit. Name the file or component first (daemon project, client screen, tests, docs, CI). -->
+
+-
+
+## Both looks
+
+<!--
+  Required. Ara is one app with two looks: a feature works in Simple and in
+  Full, in the same pull request (docs/adr/0027). Say how a person reaches this
+  change:
+    Simple: press ..., then ...
+    Simple on a phone: the same, or press ...
+    Full: press ..., then ...
+  Keep the feature's line in
+  client/openastroara_client/lib/features/feature_list.dart right. If the
+  change does not touch the app's screens, write why ("daemon only: ...").
+-->
 
 -
 

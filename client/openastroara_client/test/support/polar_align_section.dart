@@ -15,16 +15,16 @@ const rigPolarAlign = PolarAlignSettings(
   exposureSeconds: 1.0,
   binning: 0,
   targetToleranceArcmin: 1.0,
-  seedRotationDeg: 10.0,
+  turnSpreadDeg: 60.0,
   loopCadenceMs: 1000,
   settleSeconds: 2.0,
   loopMode: PolarAlignLoopModes.loop,
-  checkStepDeg: 10.0,
   coarseExposureSeconds: 3.0,
   polarAlignerAuto: true,
-  stopTrackingWhenDone: true,
   camera: PolarAlignCameras.guide,
   framesPerPoint: 3,
+  eastDirection: null,
+  startMode: PolarAlignStartModes.home,
 );
 
 /// The profile's polar-align section for a widget test, with no HTTP (a Dio

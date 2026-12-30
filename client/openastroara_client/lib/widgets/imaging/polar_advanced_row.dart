@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
@@ -13,9 +13,9 @@ import '../../util/friendly_error.dart';
 import '../help_icon.dart';
 import '../settings/section_load_state.dart';
 
-/// #1736 The Start card's collapsed Advanced row: the routine's three knobs
-/// (`check_step_deg`, `coarse_exposure_seconds`, `seed_rotation_deg`; #2048
-/// retired `use_home`: the routine never sends the mount Home), edited through the same module as the Settings panel
+/// #1736 The Ready step's collapsed Advanced row: the routine's two knobs
+/// (`turn_spread_deg`, `coarse_exposure_seconds`), edited
+/// through the same module as the Settings panel
 /// ([polarAlignSettingsProvider], ADR 0013 rule 3): nothing shows or saves
 /// until the rig's copy is loaded, each edit saves at once, a failed save puts
 /// the field back, and a value outside the range is refused in the field.
@@ -105,10 +105,9 @@ class _PolarAdvancedRowState extends ConsumerState<PolarAdvancedRow> {
                       const Spacer(),
                       Flexible(
                         child: Text(
-                          l10n.polarAdvancedSummary(
-                            polarKnobText(s.seedRotationDeg),
-                            polarKnobText(s.checkStepDeg),
-                            polarKnobText(s.coarseExposureSeconds),
+                          l10n.paAdvancedSummary(
+                            polarKnobText(l10n, s.turnSpreadDeg),
+                            polarKnobText(l10n, s.coarseExposureSeconds),
                           ),
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -137,25 +136,16 @@ class _PolarAdvancedRowState extends ConsumerState<PolarAdvancedRow> {
     final fields = [
       _numberField(
         const Key('polar-advanced-seed'),
-        l10n.polarKnobTurn,
-        'img.polar.seed_rotation_deg',
-        polarSeedRotationRange,
-        (x) => x.seedRotationDeg,
-        (x, v) => x.copyWith(seedRotationDeg: v),
-        l10n,
-      ),
-      _numberField(
-        const Key('polar-advanced-check-step'),
-        l10n.polarKnobVerifyStep,
-        'img.polar.check_step_deg',
-        polarCheckStepRange,
-        (x) => x.checkStepDeg,
-        (x, v) => x.copyWith(checkStepDeg: v),
+        l10n.paKnobSpread,
+        'img.polar.turn_spread_deg',
+        polarTurnSpreadRange,
+        (x) => x.turnSpreadDeg,
+        (x, v) => x.copyWith(turnSpreadDeg: v),
         l10n,
       ),
       _numberField(
         const Key('polar-advanced-coarse'),
-        l10n.polarKnobRoughExposure,
+        l10n.polarKnobMainExposure,
         'img.polar.coarse_exposure_seconds',
         polarCoarseExposureRange,
         (x) => x.coarseExposureSeconds,
@@ -228,14 +218,14 @@ class _PolarAdvancedRowState extends ConsumerState<PolarAdvancedRow> {
         _KnobField(
           key: key,
           label: label,
-          value: polarKnobText(read(current)),
+          value: polarKnobText(l10n, read(current)),
           onCommit: (text) {
-            final v = double.tryParse(text.trim());
+            final v = context.l10n.readNumber(text);
             if (v == null || v < range.min || v > range.max) {
               return l10n.polarAdvancedOutOfRange(
                 l10n.polarAdvancedRange(
-                  polarKnobText(range.min),
-                  polarKnobText(range.max),
+                  polarKnobText(l10n, range.min),
+                  polarKnobText(l10n, range.max),
                 ),
               );
             }

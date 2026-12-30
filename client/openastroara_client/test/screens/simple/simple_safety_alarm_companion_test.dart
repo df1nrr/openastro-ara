@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/screens/simple/simple_safety_alarm.dart';
 import 'package:openastroara/state/alarm/safety_alarm_state.dart';
 import 'package:openastroara/state/settings/notifications_settings_state.dart';
@@ -37,7 +38,7 @@ void main() {
         ],
         child: MaterialApp(
           locale: locale,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: appLocalizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(context)
@@ -101,11 +102,11 @@ void main() {
     expect(kEmergencyStopHold, const Duration(seconds: 2));
   });
 
-  testWidgets('off a phone the alarm has no abort button or phone note', (
+  testWidgets('off a phone the alarm has Emergency Abort, without the phone note', (
     tester,
   ) async {
     await pump(tester, companion: false);
-    expect(find.byKey(const Key('simple-safety-abort')), findsNothing);
+    expect(find.byKey(const Key('simple-safety-abort')), findsOneWidget);
     expect(find.textContaining('vibrates'), findsNothing);
   });
 

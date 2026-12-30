@@ -18,7 +18,6 @@ using NUnit.Framework;
 using OpenAstroAra.Astrometry;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Model.Equipment;
-using OpenAstroAra.Equipment.Equipment.MyRotator;
 using OpenAstroAra.Equipment.Equipment.MyTelescope;
 using OpenAstroAra.Equipment.Interfaces;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
@@ -75,13 +74,13 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        public void A_good_solve_syncs_a_connected_still_rotator_and_reports_the_angle() {
+        public async Task A_good_solve_syncs_a_connected_still_rotator_and_reports_the_angle() {
             // #1650 — Simple Mode's Check corrects the rotator's sky angle as Centre and Rotate does.
             var solved = new PlateSolveResult { Success = true, Coordinates = C(1, 2), PositionAngle = 87.4 };
-            var still = new Mock<IRotatorMediator>();
-            still.Setup(r => r.GetInfo()).Returns(new RotatorInfo { Connected = true, IsMoving = false });
-            Assert.That(VerifyPositionService.SyncRotator(solved, still.Object), Is.EqualTo(87.4).Within(1e-4));
-            still.Verify(r => r.Sync(87.4f), Times.Once);
+            var still = new Mock<IRotatorPort>();
+            still.SetupGet(r => r.IsConnected).Returns(true);
+            Assert.That(await VerifyPositionService.SyncRotatorAsync(solved, still.Object, CancellationToken.None), Is.EqualTo(87.4).Within(1e-4));
+            still.Verify(r => r.SyncSkyAsync(87.4f, It.IsAny<CancellationToken>()), Times.Once);
 
             var dto = VerifyPositionService.Describe(solved, C(1, 2), null, 2, rotatorSyncedDegrees: 87.4);
             Assert.That(dto.PositionAngleDegrees, Is.EqualTo(87.4).Within(1e-9));
@@ -89,27 +88,25 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        public void A_rotator_that_refuses_the_sync_keeps_the_check_answer() {
+        public async Task A_rotator_that_refuses_the_sync_keeps_the_check_answer() {
             var solved = new PlateSolveResult { Success = true, Coordinates = C(1, 2), PositionAngle = 87.4 };
-            var refusing = new Mock<IRotatorMediator>();
-            refusing.Setup(r => r.GetInfo()).Returns(new RotatorInfo { Connected = true, IsMoving = false });
-            refusing.Setup(r => r.Sync(It.IsAny<float>())).Throws(new InvalidOperationException("rotator busy"));
-            Assert.That(VerifyPositionService.SyncRotator(solved, refusing.Object), Is.Null);
+            var refusing = new Mock<IRotatorPort>();
+            refusing.SetupGet(r => r.IsConnected).Returns(true);
+            refusing.Setup(r => r.SyncSkyAsync(It.IsAny<float>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("rotator busy"));
+            Assert.That(await VerifyPositionService.SyncRotatorAsync(solved, refusing.Object, CancellationToken.None), Is.Null);
         }
 
         [Test]
-        public void No_rotator_sync_when_it_is_moving_disconnected_absent_or_the_solve_failed() {
+        public async Task No_rotator_sync_when_it_is_disconnected_absent_or_the_solve_failed() {
             var solved = new PlateSolveResult { Success = true, Coordinates = C(1, 2), PositionAngle = 87.4 };
-            var moving = new Mock<IRotatorMediator>();
-            moving.Setup(r => r.GetInfo()).Returns(new RotatorInfo { Connected = true, IsMoving = true });
-            var offline = new Mock<IRotatorMediator>();
-            offline.Setup(r => r.GetInfo()).Returns(new RotatorInfo { Connected = false });
-            Assert.That(VerifyPositionService.SyncRotator(solved, moving.Object), Is.Null);
-            Assert.That(VerifyPositionService.SyncRotator(solved, offline.Object), Is.Null);
-            Assert.That(VerifyPositionService.SyncRotator(solved, null), Is.Null);
-            Assert.That(VerifyPositionService.SyncRotator(new PlateSolveResult { Success = false }, moving.Object), Is.Null);
-            moving.Verify(r => r.Sync(It.IsAny<float>()), Times.Never);
-            offline.Verify(r => r.Sync(It.IsAny<float>()), Times.Never);
+            var offline = new Mock<IRotatorPort>();
+            var connected = new Mock<IRotatorPort>();
+            connected.SetupGet(r => r.IsConnected).Returns(true);
+            Assert.That(await VerifyPositionService.SyncRotatorAsync(solved, offline.Object, CancellationToken.None), Is.Null);
+            Assert.That(await VerifyPositionService.SyncRotatorAsync(solved, null, CancellationToken.None), Is.Null);
+            Assert.That(await VerifyPositionService.SyncRotatorAsync(new PlateSolveResult { Success = false }, connected.Object, CancellationToken.None), Is.Null);
+            offline.Verify(r => r.SyncSkyAsync(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Never);
+            connected.Verify(r => r.SyncSkyAsync(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Never);
             var failed = VerifyPositionService.Describe(new PlateSolveResult { Success = false, PositionAngle = 3 }, C(1, 2), null, 2);
             Assert.That(failed.PositionAngleDegrees, Is.Null);
         }
@@ -155,10 +152,10 @@ namespace OpenAstroAra.Test {
             var factory = new Mock<IPlateSolverFactory>();
             factory.Setup(f => f.GetPlateSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
             factory.Setup(f => f.GetBlindSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
-            factory.Setup(f => f.GetCaptureSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(), It.IsAny<IImagingMediator>(), It.IsAny<IFilterWheelMediator>()))
+            factory.Setup(f => f.GetCaptureSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolveCamera>(), It.IsAny<IPlateSolveFilterWheel>()))
                 .Returns(captureSolver.Object);
 
-            using var svc = new VerifyPositionService(profileService.Object, factory.Object, Mock.Of<IImagingMediator>(), telescope.Object, Mock.Of<IFilterWheelMediator>());
+            using var svc = new VerifyPositionService(profileService.Object, factory.Object, Mock.Of<IPlateSolveCamera>(), telescope.Object, Mock.Of<IPlateSolveFilterWheel>());
             var dto = await svc.VerifyAsync(null, CancellationToken.None);
 
             Assert.That(seq!.ExposureTime, Is.EqualTo(2.0), "the quick 2 s look, not the profile's 5 s solve exposure");
@@ -171,8 +168,8 @@ namespace OpenAstroAra.Test {
             Assert.That(dto.Success, Is.True);
             Assert.That(dto.SolvedToMountArcmin, Is.EqualTo(30).Within(0.05));
             Assert.That(dto.SolvedToIntendedArcmin, Is.EqualTo(0).Within(0.05));
-            factory.Verify(f => f.GetCenteringSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(), It.IsAny<IImagingMediator>(),
-                It.IsAny<ITelescopeMediator>(), It.IsAny<IFilterWheelMediator>(), It.IsAny<IDomeMediator>(), It.IsAny<IDomeFollower>()), Times.Never,
+            factory.Verify(f => f.GetCenteringSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolveCamera>(),
+                It.IsAny<IPlateSolveMount>(), It.IsAny<IPlateSolveFilterWheel>(), It.IsAny<IPlateSolveDome>(), It.IsAny<IDomeFollower>()), Times.Never,
                 "verify only looks: no centering, no sync, no slew");
         }
 
@@ -187,8 +184,8 @@ namespace OpenAstroAra.Test {
             var camera = new Mock<ICameraService>();
             camera.Setup(c => c.IsFreeToCapture(It.IsAny<object>())).Returns(false);
             var factory = new Mock<IPlateSolverFactory>(MockBehavior.Strict);
-            using var svc = new VerifyPositionService(profileService.Object, factory.Object, Mock.Of<IImagingMediator>(),
-                Mock.Of<ITelescopeMediator>(), Mock.Of<IFilterWheelMediator>(), camera: camera.Object);
+            using var svc = new VerifyPositionService(profileService.Object, factory.Object, Mock.Of<IPlateSolveCamera>(),
+                Mock.Of<ITelescopeMediator>(), Mock.Of<IPlateSolveFilterWheel>(), camera: camera.Object);
 
             await Assert.ThatAsync(() => svc.VerifyAsync(2, CancellationToken.None),
                 Throws.TypeOf<RefusalException>().With.Property(nameof(RefusalException.Cause)).EqualTo(RefusalCatalog.CameraBusy)
@@ -202,8 +199,8 @@ namespace OpenAstroAra.Test {
             profileService.SetupGet(p => p.ActiveProfile.PlateSolveSettings).Returns(Mock.Of<IPlateSolveSettings>());
             profileService.SetupGet(p => p.ActiveProfile.TelescopeSettings.FocalLength).Returns(0);
             profileService.SetupGet(p => p.ActiveProfile.CameraSettings.PixelSize).Returns(3.8);
-            using var svc = new VerifyPositionService(profileService.Object, Mock.Of<IPlateSolverFactory>(), Mock.Of<IImagingMediator>(),
-                Mock.Of<ITelescopeMediator>(), Mock.Of<IFilterWheelMediator>());
+            using var svc = new VerifyPositionService(profileService.Object, Mock.Of<IPlateSolverFactory>(), Mock.Of<IPlateSolveCamera>(),
+                Mock.Of<ITelescopeMediator>(), Mock.Of<IPlateSolveFilterWheel>());
             await Assert.ThatAsync(() => svc.VerifyAsync(2, CancellationToken.None),
                 Throws.TypeOf<RefusalException>().With.Property(nameof(RefusalException.Cause)).EqualTo(RefusalCatalog.OpticsNotSet));
         }

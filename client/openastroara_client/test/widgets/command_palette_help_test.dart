@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/widgets/command_palette.dart';
@@ -43,7 +43,7 @@ void main() {
 
     // The help sheet is open: title + the install command from the body.
     expect(find.text('AlpacaBridge not detected?'), findsOneWidget);
-    expect(find.textContaining('sudo apt install alpaca-bridge'), findsOneWidget);
+    expect(find.textContaining('sudo apt install alpacabridge'), findsOneWidget);
     // And the palette's search field is gone (the palette popped).
     expect(find.byType(TextField), findsNothing);
   });

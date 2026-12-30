@@ -48,24 +48,29 @@ public sealed partial class SequencerService {
         return changed;
     }
 
+    // Frames this run has filed so far — the number the user watches (it was always 0 the
+    // night of 2026-10-02 while 55 frames landed on disk). True when it changed.
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The frame count is cosmetic: a catalog read fault must never stop the live-status poll or the run. Log-and-recover boundary.")]
+    private async Task<bool> RefreshFrameCountAsync(RunState run, CancellationToken ct) {
+        if (run.CaptureSessionId is not Guid sid || _frames is null) {
+            return false;
+        }
+        try {
+            return run.SetFramesCaptured(await _frames.CountSessionFramesAsync(sid, ct));
+        } catch (OperationCanceledException) {
+            throw;
+        } catch (Exception) {
+            return false; // next tick
+        }
+    }
+
     private async Task PollLiveStatusAsync(RunState run, Action onChanged, CancellationToken ct) {
         try {
             while (!ct.IsCancellationRequested) {
                 await Task.Delay(LiveStatusPollInterval, ct);
                 var changed = RefreshLiveStatus(run);
-                // Frames this run has filed so far — the number the user watches (it was always 0 the
-                // night of 2026-10-02 while 55 frames landed on disk).
-                if (run.CaptureSessionId is Guid sid && _frames is not null) {
-                    try {
-                        changed |= run.SetFramesCaptured(await _frames.CountSessionFramesAsync(sid, ct));
-                    } catch (OperationCanceledException) {
-                        throw;
-                    } catch (Exception) {
-                        // next tick
-                    }
-                }
+                changed |= await RefreshFrameCountAsync(run, ct);
                 if (changed) {
                     onChanged();
                 }
@@ -98,11 +103,14 @@ public sealed partial class SequencerService {
         return leaf switch {
             OpenAstroAra.Sequencer.SequenceItem.Telescope.SlewScopeToRaDec { CentersAfterSlew: true } => target is null ? "Centring" : $"Centring on {target}",
             OpenAstroAra.Sequencer.SequenceItem.Telescope.SlewScopeToRaDec => To("Slewing to"),
+            OpenAstroAra.Sequencer.SequenceItem.Telescope.SlewScopeToAltAz to => string.Create(CultureInfo.InvariantCulture,
+                $"Pointing the telescope {to.Coordinates.Coordinates.Altitude.Degree:0}° up, at azimuth {to.Coordinates.Coordinates.Azimuth.Degree:0}°"),
             OpenAstroAra.Sequencer.SequenceItem.Platesolving.CenterAndRotate => target is null ? "Centring" : $"Centring on {target}",
             OpenAstroAra.Sequencer.SequenceItem.Autofocus.RunAutofocus => "Focusing",
             OpenAstroAra.Sequencer.SequenceItem.Guider.StartGuiding => "Starting guiding",
             OpenAstroAra.Sequencer.SequenceItem.Telescope.UnparkScope => "Unparking the mount",
             OpenAstroAra.Sequencer.SequenceItem.Telescope.ParkScope => "Parking the mount",
+            OpenAstroAra.Sequencer.SequenceItem.Telescope.SetTracking { TrackingMode: OpenAstroAra.Equipment.Interfaces.TrackingMode.Stopped } => "Stopping tracking",
             OpenAstroAra.Sequencer.SequenceItem.Telescope.SetTracking => "Starting tracking",
             OpenAstroAra.Sequencer.SequenceItem.Telescope.TrackingProbe => "Checking the tracking",
             OpenAstroAra.Sequencer.SequenceItem.FilterWheel.SwitchFilter f when f.Filter?.Name is { Length: > 0 } n => $"Switching to the {n} filter",

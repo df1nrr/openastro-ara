@@ -15,6 +15,7 @@
 using Microsoft.Extensions.Logging;
 using OpenAstroAra.Core.Enums;
 using OpenAstroAra.Core.Interfaces;
+using OpenAstroAra.Equipment.Equipment.MyGuider.PHD2;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Contracts.WsEvents;
 using System;
@@ -43,11 +44,13 @@ public sealed partial class GuiderService : IGuiderEpisodeListener {
 
     private Timer? _starLostTimer;                 // armed on star_lost, disarmed by a settled guide step (under _gate)
     private DateTimeOffset? _settledSinceUtc;      // the current run of guide steps inside the settle distance (under _gate)
+    private double? _ditherSettleArcsec;           // the settle tolerance the latest dither used, until guiding stops (under _gate)
     private bool _guidingSeen;                     // a guide step or guiding_started since the last guiding_stopped
+    private DateTimeOffset? _guidingEndedUtc;      // the last guiding stop on this connection (under _gate)
     private bool _starLostReacted;                 // the reaction ran for the current lost-star episode
     private EquipmentFaultEvent? _starLostFault;   // the published star-lost fault, recovered when the star is back
     private IReadOnlyList<Guid> _starLostPausedRuns = []; // the runs the shared reaction paused for that fault
-    // IGuiderMediator.GuidingStoppedUtc — the Dither's long-gap read. Deliberately NOT cleared by
+    // GuiderReading.GuidingStoppedUtc — the Dither's long-gap read. Deliberately NOT cleared by
     // ResetStarLostWatchLocked: guiding stays off across a guider disconnect and reconnect, so a
     // restart after one measures the gap from the real stop, not from the reconnect.
     private DateTimeOffset? _guidingStoppedUtc;
@@ -57,6 +60,7 @@ public sealed partial class GuiderService : IGuiderEpisodeListener {
             switch (kind) {
                 case "guiding_started":
                     _guidingSeen = true;
+                    ForgetLostGuidingLocked();
                     _guidingStoppedUtc = null;
                     break;
                 case "star_lost":
@@ -72,8 +76,12 @@ public sealed partial class GuiderService : IGuiderEpisodeListener {
                     // The user (or a park) stopped guiding: nothing to wait for. A pause that is already
                     // outstanding stays until guide steps return, a later daemon pause adopts it, or the
                     // user resumes.
+                    if (_guidingSeen) {
+                        _guidingEndedUtc = DateTimeOffset.UtcNow;
+                    }
                     _guidingSeen = false;
                     _settledSinceUtc = null;
+                    _ditherSettleArcsec = null;
                     _guidingStoppedUtc ??= DateTimeOffset.UtcNow;
                     DisarmStarLostWatchLocked();
                     if (_recoveryStopPending) {
@@ -109,6 +117,7 @@ public sealed partial class GuiderService : IGuiderEpisodeListener {
         DisarmStarLostWatchLocked();
         DisarmStarLostRecoveryLocked();
         _guidingSeen = false;
+        _guidingEndedUtc = null;
         _settledSinceUtc = null;
     }
 
@@ -124,6 +133,11 @@ public sealed partial class GuiderService : IGuiderEpisodeListener {
     // re-centres for them only. Nothing paused (no run, or another episode holds them) arms nothing.
     void IGuiderEpisodeListener.Paused(EquipmentFaultEvent fault, IReadOnlyList<Guid> runIds) {
         lock (_gate) {
+            if (ReferenceEquals(fault, _cameraFault)) {
+                _cameraDropPausedNoRun = runIds.Count == 0;
+                NoteCameraDropPausedLocked(guided: ReferenceEquals(fault, _guidedLossFault));
+                return;
+            }
             if (NoteDecRunawayPausedLocked(fault, runIds)) {
                 return; // #1589 — a Dec runaway's pause: no star-lost recovery
             }
@@ -163,11 +177,14 @@ public sealed partial class GuiderService : IGuiderEpisodeListener {
         LogStarLostGraceElapsed((int)StarLostGrace.TotalSeconds);
     }
 
-    // The profile's settle rule, PHD2's own: the total error (RA and Dec together, pixels) inside
-    // SettlePixels for SettleTime seconds. Caller holds _gate.
+    // The profile's settle rule, PHD2's own: the total error (RA and Dec together, guide pixels) inside the
+    // settle tolerance for SettleTime seconds. The tolerance is the profile's arc-seconds, or the wider one the
+    // latest dither asked for (twice the RMS before it, GuidingUnits.SettleToleranceArcsec), in guide pixels.
+    // Caller holds _gate.
     private void TrackSettleLocked(IGuideStep step) {
         var settings = _profileService.ActiveProfile.GuiderSettings;
-        if (Math.Sqrt((step.RADistanceRaw * step.RADistanceRaw) + (step.DECDistanceRaw * step.DECDistanceRaw)) <= settings.SettlePixels) {
+        var tolerancePx = GuidingUnits.SettleGuidePx(_ditherSettleArcsec ?? settings.SettleArcsec, _guider?.GuideImageScale());
+        if (Math.Sqrt((step.RADistanceRaw * step.RADistanceRaw) + (step.DECDistanceRaw * step.DECDistanceRaw)) <= tolerancePx) {
             _settledSinceUtc ??= DateTimeOffset.UtcNow;
         } else {
             _settledSinceUtc = null;
@@ -183,6 +200,7 @@ public sealed partial class GuiderService : IGuiderEpisodeListener {
     private void NoteGuideStepLocked(IGuideStep step) {
         _guidingSeen = true;
         _guidingStoppedUtc = null;
+        ForgetLostGuidingLocked();
         TrackSettleLocked(step);
         if (_settledSinceUtc is not null) {
             DisarmStarLostWatchLocked(); // settled guiding ends the loss; a star found far from lock does not

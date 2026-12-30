@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../../widgets/status_indicator.dart' show StatusBlink;
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../models/equipment_device_status.dart';
@@ -18,6 +17,7 @@ import '../../../widgets/equipment/equipment_connection_card.dart';
 import '../../../widgets/settings/auto_connect_row.dart';
 import '../../../widgets/settings/settings_row.dart';
 import '../../../util/friendly_error.dart';
+import '../../../util/typed_number.dart';
 import '../../../l10n/l10n.dart';
 import '../../../widgets/adaptive_controls.dart';
 
@@ -35,12 +35,12 @@ class EquipmentFocuserPanel extends ConsumerWidget {
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const SettingsSectionHeader('Connection'),
+        SettingsSectionHeader(context.l10n.wizardReviewSecConnection),
         EquipmentConnectionCard<FocuserStatus>(
           status: status,
           deviceType: EquipmentDeviceType.focuser,
-          deviceTypeLabel: 'focuser',
-          emptyLabel: 'No focuser connected.',
+          deviceTypeLabel: context.l10n.equipmentTypeWord('focuser'),
+          emptyLabel: context.l10n.equipmentNone('focuser'),
           onConnect: notifier.connect,
           onDisconnect: notifier.disconnect,
           onReconnect: notifier.reconnect,
@@ -49,7 +49,7 @@ class EquipmentFocuserPanel extends ConsumerWidget {
           connectedBody: (context, s) => _FocuserBody(status: s),
         ),
         AutoConnectRow(EquipmentDeviceType.focuser),
-        const SettingsSectionHeader('Autofocus'),
+        SettingsSectionHeader(context.l10n.deviceAutofocus),
         // §59 — trigger one V-curve sweep with the profile's autofocus settings.
         // Runs as a daemon background job; the row polls it to a terminal state.
         // Enabled only while a focuser is connected (the sweep also needs the
@@ -82,7 +82,7 @@ class EquipmentFocuserPanel extends ConsumerWidget {
                 .read(selectedSettingsPanelProvider.notifier)
                 .select('img.autofocus'),
             icon: const Icon(Icons.tune, size: 16),
-            label: const Text('Autofocus settings (Imaging → Autofocus)'),
+            label: Text(context.l10n.focuserPanelAutofocusLink),
           ),
         ),
       ],
@@ -123,13 +123,13 @@ class _FocuserBodyState extends ConsumerState<_FocuserBody> {
   @override
   Widget build(BuildContext context) {
     final s = widget.status;
-    if (s.isConnecting) return const Text('Reading…');
+    if (s.isConnecting) return Text(context.l10n.domePanelReadingSettings);
     if (s.connectionState == EquipmentConnectionState.error) {
-      return const Row(
+      return Row(
         children: [
-          Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
-          SizedBox(width: 8),
-          Expanded(child: Text('Focuser read failed — check the device.')),
+          const Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
+          const SizedBox(width: 8),
+          Expanded(child: Text(context.l10n.equipmentReadFailed('focuser'))),
         ],
       );
     }
@@ -138,21 +138,25 @@ class _FocuserBodyState extends ConsumerState<_FocuserBody> {
     // take a signed step delta (negative = inward), so allow a leading '-' and
     // don't clamp to the absolute range.
     final absolute = caps?.absoluteFocuser ?? true;
+    final l10n = context.l10n;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _row('Position', s.position?.toString() ?? '—'),
+        _row(l10n.focuserPosition, s.position?.toString() ?? '—'),
         if (s.temperature != null)
-          _row('Temperature', '${s.temperature!.toStringAsFixed(1)} °C'),
-        _row('Temp. compensation', s.tempCompEnabled ? 'On' : 'Off'),
+          _row(l10n.deviceTemperature, '${l10n.decimal(s.temperature!, 1)} °C'),
+        _row(
+          l10n.focuserPanelTempComp,
+          s.tempCompEnabled ? l10n.deviceOn : l10n.deviceOff,
+        ),
         if (s.isMoving)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 4),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
             child: StatusBlink(
               on: true,
               child: Text(
-                'Moving…',
-                style: TextStyle(color: AraColors.accentConnected),
+                l10n.deviceMoving,
+                style: const TextStyle(color: AraColors.accentConnected),
               ),
             ),
           ),
@@ -164,27 +168,29 @@ class _FocuserBodyState extends ConsumerState<_FocuserBody> {
               child: TextField(
                 controller: _target,
                 keyboardType: TextInputType.number,
-                inputFormatters: [
-                  // Anchored so a dash is only ever a leading sign (no '50-00').
-                  FilteringTextInputFormatter.allow(
-                    absolute ? RegExp(r'^[0-9]*$') : RegExp(r'^-?[0-9]*$'),
-                  ),
-                ],
+                inputFormatters: absolute
+                    ? NumberInput.unsignedInt
+                    : NumberInput.signedInt,
                 decoration: InputDecoration(
                   isDense: true,
-                  labelText: absolute ? 'Target' : 'Steps (±)',
+                  labelText: absolute
+                      ? l10n.deviceTargetShort
+                      : l10n.focuserPanelSteps,
                   helperText: absolute
                       ? (caps != null && caps.maxPosition > caps.minPosition
-                            ? 'Range ${caps.minPosition}–${caps.maxPosition}'
+                            ? l10n.focuserPanelRange(
+                                caps.minPosition,
+                                caps.maxPosition,
+                              )
                             : null)
-                      : 'Relative move (− inward)',
+                      : l10n.focuserPanelRelative,
                 ),
               ),
             ),
             const SizedBox(width: 12),
             FilledButton(
               onPressed: s.isMoving ? null : () => _move(caps, absolute),
-              child: const Text('Move'),
+              child: Text(l10n.equipmentMove),
             ),
             HelpIcon(helpKey: 'eq.focuser.move', device: s.name),
           ],
@@ -198,7 +204,9 @@ class _FocuserBodyState extends ConsumerState<_FocuserBody> {
                   value: _useTempComp,
                   onChanged: (v) => setState(() => _useTempComp = v ?? false),
                 ),
-                const Text('Use temperature compensation for this move'),
+                Flexible(
+                  child: Text(l10n.focuserPanelUseTempComp),
+                ),
               ],
             ),
           ),
@@ -327,10 +335,10 @@ class _FocuserBodyState extends ConsumerState<_FocuserBody> {
 
   Future<void> _move(FocuserCapabilities? caps, bool absolute) async {
     final messenger = ScaffoldMessenger.of(context);
-    final raw = int.tryParse(_target.text.trim());
+    final raw = context.l10n.readWhole(_target.text);
     if (raw == null) {
       messenger.showSnackBar(
-        const SnackBar(content: Text('Enter a target position.')),
+        SnackBar(content: Text(context.l10n.focuserPanelEnterTarget)),
       );
       return;
     }
@@ -351,13 +359,15 @@ class _FocuserBodyState extends ConsumerState<_FocuserBody> {
           .move(target, useTempComp: _useTempComp);
       if (!performed) {
         messenger.showSnackBar(
-          const SnackBar(content: Text('Another action is still in progress.')),
+          SnackBar(content: Text(l10n.filterDropdownBusy)),
         );
       }
     } catch (e) {
       messenger.showSnackBar(
         SnackBar(
-          content: Text("Couldn't move: ${failureReason(l10n, e)}"),
+          content: Text(
+            '${l10n.errorCouldnt(l10n.actionMoveIt)}: ${failureReason(l10n, e)}',
+          ),
           backgroundColor: AraColors.accentError,
         ),
       );
@@ -381,7 +391,7 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
   bool _running = false;
   String? _result; // last terminal outcome, shown under the button
   bool _lastFailed = false;
-  String _runningLabel = 'Autofocusing…';
+  ({int done, int total})? _at; // the frames of the run that goes on
 
   Future<void> _run() async {
     final api = ref.read(autofocusApiProvider);
@@ -390,7 +400,7 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
       _running = true;
       _result = null;
       _lastFailed = false;
-      _runningLabel = 'Autofocusing…';
+      _at = null;
     });
     try {
       final started = await api.start();
@@ -420,8 +430,7 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
             setState(() {
               _running = false;
               _lastFailed = true;
-              _result =
-                  'Lost contact with the server while autofocusing — autofocus may still be running. Check the Focuser panel.';
+              _result = context.l10n.focuserAutofocusLostContact;
             });
             debugPrint(
               '[autofocus] poll gave up after $consecutivePollFailures consecutive failures: $e',
@@ -432,10 +441,7 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
         }
         // Live probe count from the daemon's per-probe job ticks (3/9 …).
         if (polled != null && polled.total > 0 && mounted) {
-          setState(
-            () => _runningLabel =
-                'Autofocusing… (${polled!.done}/${polled.total})',
-          );
+          setState(() => _at = (done: polled!.done, total: polled.total));
         }
         if (polled == null) {
           // The daemon no longer knows the job. Its in-memory store never
@@ -446,24 +452,22 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
           setState(() {
             _running = false;
             _lastFailed = true;
-            _result =
-                'Lost track of the sweep — the server may have restarted mid-autofocus. Check the focuser position before imaging.';
+            _result = context.l10n.focuserAutofocusLostTrack;
           });
           return;
         }
         job = polled;
       }
       if (!mounted) return;
+      final l10n = context.l10n;
       setState(() {
         _running = false;
         _lastFailed = job.state == 'failed';
         _result = switch (job.state) {
-          'complete' =>
-            'Autofocus complete — focuser is at the fitted best position.',
-          'failed' =>
-            job.errorMessage ?? 'Autofocus failed — see Support → Logs.',
-          'cancelled' => 'Autofocus was cancelled.',
-          _ => 'Autofocus finished.',
+          'complete' => l10n.focuserAutofocusComplete,
+          'failed' => job.errorMessage ?? l10n.focusCardFailedSeeLogs,
+          'cancelled' => l10n.focusAutofocusCancelled,
+          _ => l10n.focuserAutofocusFinished,
         };
       });
     } catch (e) {
@@ -471,8 +475,7 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
       setState(() {
         _running = false;
         _lastFailed = true;
-        _result =
-            'Could not run autofocus: check the connection and try again.';
+        _result = failureReason(context.l10n, e);
       });
       debugPrint('[autofocus] run failed: $e');
     }
@@ -480,6 +483,7 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     final canRun =
         widget.focuserConnected &&
         !_running &&
@@ -498,15 +502,23 @@ class _RunAutofocusRowState extends ConsumerState<_RunAutofocusRow> {
                     child: AdaptiveProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.center_focus_strong, size: 16),
-            label: Text(_running ? _runningLabel : 'Run autofocus'),
+            label: Text(
+              !_running
+                  ? l10n.focusRunAutofocus
+                  : switch (_at) {
+                      (:final done, :final total) =>
+                        l10n.focuserAutofocusingAt(done, total),
+                      null => l10n.focuserAutofocusing,
+                    },
+            ),
           ),
         ),
         if (!widget.focuserConnected)
-          const Padding(
-            padding: EdgeInsets.only(top: 6),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
             child: Text(
-              'Connect a focuser to run autofocus.',
-              style: TextStyle(fontSize: 12, color: AraColors.textSecondary),
+              l10n.focuserAutofocusConnect,
+              style: const TextStyle(fontSize: 12, color: AraColors.textSecondary),
             ),
           ),
         if (_result != null)

@@ -1,7 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
 import 'package:openastroara/models/discovered_device.dart';
 import 'package:openastroara/models/dome_settings.dart';
@@ -15,9 +16,11 @@ import 'package:openastroara/services/saved_server_service.dart';
 import 'package:openastroara/state/equipment/dome_state.dart';
 import 'package:openastroara/state/profile_management_state.dart';
 import 'package:openastroara/state/saved_server_state.dart';
+import 'package:openastroara/state/sequencer/sequence_list_state.dart';
 import 'package:openastroara/widgets/settings/section_load_state.dart';
 
 import '../../../support/fake_section_rig.dart';
+import '../../../support/refused_answer.dart';
 
 class _FakeSavedServerService implements SavedServerService {
   _FakeSavedServerService(this._stored);
@@ -63,6 +66,9 @@ class _FakeDomeApi implements EquipmentDeviceClient<DomeStatus> {
   _FakeDomeApi(this.status);
   DomeStatus? status;
   final List<String> calls = [];
+
+  /// What a refused command throws; null: every command is taken.
+  Object? refusal;
   @override
   Future<DomeStatus?> getStatus() async => status;
   @override
@@ -71,10 +77,13 @@ class _FakeDomeApi implements EquipmentDeviceClient<DomeStatus> {
   @override
   Future<void> disconnect() async => calls.add('disconnect');
   @override
-  Future<void> command(String subpath, [Map<String, dynamic>? body]) async =>
-      calls.add(
-        'command:$subpath:${body?['target_azimuth_deg'] ?? body?['enabled']}',
-      );
+  Future<void> command(String subpath, [Map<String, dynamic>? body]) async {
+    calls.add(
+      'command:$subpath:${body?['target_azimuth_deg'] ?? body?['enabled']}',
+    );
+    if (refusal case final refusal?) throw refusal;
+  }
+
   @override
   void close() {}
 }
@@ -86,6 +95,7 @@ DomeStatus _status({
   bool canPark = true,
   String runtimeState = 'idle',
   bool following = false,
+  bool parked = false,
 }) => DomeStatus(
   deviceId: 'dome-0',
   name: 'Observatory',
@@ -101,7 +111,7 @@ DomeStatus _status({
   azimuthDeg: 180,
   shutterOpen: true,
   atHome: false,
-  parked: false,
+  parked: parked,
   following: following,
 );
 
@@ -138,11 +148,12 @@ Future<_FakeDomeApi> _pump(
           _FakeSavedServerService(const [AraServer(hostname: 'h', port: 5555)]),
         ),
         domeApiFactoryProvider.overrideWithValue((_) => api),
+        sequenceApiProvider.overrideWithValue(null), // no plan on the rig
         if (profile != null) profileApiProvider.overrideWithValue(profile),
       ],
       child: MaterialApp(
         locale: locale,
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        localizationsDelegates: appLocalizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: const Scaffold(body: EquipmentDomePanel()),
       ),
@@ -174,6 +185,62 @@ void main() {
     await tester.tap(find.widgetWithText(OutlinedButton, 'Open shutter'));
     await tester.pumpAndSettle();
     expect(api.calls, contains('command:shutter/open:null'));
+  });
+
+  testWidgets('a dome that never moves says so after 3 s', (tester) async {
+    await _pump(tester, _status());
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Park'));
+    await tester.pump();
+    for (final label in ['Open shutter', 'Close shutter', 'Park', 'Find home']) {
+      expect(
+        tester
+            .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, label))
+            .onPressed,
+        isNull,
+        reason: '$label waits for the move, from the tap',
+      );
+    }
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    expect(find.text("Couldn't move the dome"), findsOneWidget);
+    expect(
+      tester
+          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Park'))
+          .onPressed,
+      isNotNull,
+    );
+  });
+
+  testWidgets('a park that arrives says nothing', (tester) async {
+    final api = await _pump(tester, _status());
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Park'));
+    await tester.pump();
+    api.status = _status(runtimeState: 'parked', parked: true);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    expect(find.text("Couldn't move the dome"), findsNothing);
+  });
+
+  testWidgets('Stop ends the move with nothing to say', (tester) async {
+    final api = await _pump(tester, _status());
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Find home'));
+    await tester.pump();
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Stop'));
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    expect(api.calls, ['command:findhome:null', 'command:abort:null']);
+    expect(find.byType(SnackBar), findsNothing);
+  });
+
+  testWidgets('a shutter fault says so', (tester) async {
+    await _pump(tester, _status(runtimeState: 'error'));
+    expect(find.text('Shutter fault: open or close again.'), findsOneWidget);
+    await _pump(tester, _status(canSetShutter: false, runtimeState: 'error'));
+    expect(
+      find.text('Shutter fault: open or close again.'),
+      findsNothing,
+      reason: 'a dome with no shutter reads error too',
+    );
   });
 
   testWidgets('Slew sends the target azimuth', (tester) async {
@@ -248,6 +315,29 @@ void main() {
       findsOneWidget,
     );
     expect(api.calls.where((c) => c.startsWith('command:follow')), isEmpty);
+  });
+
+  testWidgets('a comma marks thousands in millimetres, not in degrees', (
+    tester,
+  ) async {
+    final profile = _FakeProfileApi(const DomeSettings(domeRadiusMm: 2500));
+    await _pump(tester, _status(), profile: profile);
+    for (final (label, text) in [
+      ('Dome radius (mm)', '3,250'),
+      ('Azimuth tolerance (°)', '2,125'),
+    ]) {
+      final field = _field(label);
+      await tester.scrollUntilVisible(
+        field,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.enterText(field, text);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+    }
+    final saved = profile.settings;
+    expect((saved.domeRadiusMm, saved.azimuthToleranceDegrees), (3250, 2.125));
   });
 
   testWidgets('the geometry is saved, and a refusal says why', (tester) async {
@@ -326,6 +416,37 @@ void main() {
     );
     expect(find.text('Geometria'), findsOneWidget);
   });
+
+  testWidgets(
+    'a command the rig refuses because no dome is connected says so in Brazilian Portuguese (#2366)',
+    (tester) async {
+      for (final (command, act) in [
+        (
+          'shutter/open',
+          find.widgetWithText(OutlinedButton, 'Abrir a janela'),
+        ),
+        ('park', find.widgetWithText(OutlinedButton, 'Estacionar')),
+        ('follow', find.byType(Switch).at(1)),
+      ]) {
+        await tester.pumpWidget(const SizedBox());
+        final api = await _pump(
+          tester,
+          _status(),
+          profile: _FakeProfileApi(const DomeSettings()),
+          locale: const Locale('pt', 'BR'),
+        );
+        api.refusal = refusedAnswer('dome-not-connected');
+        await tester.tap(act);
+        await tester.pumpAndSettle();
+        expect(api.calls.single, startsWith('command:$command:'));
+        expect(
+          find.textContaining('Nenhuma cúpula está conectada. Conecte-a'),
+          findsOneWidget,
+          reason: command,
+        );
+      }
+    },
+  );
 
   testWidgets('no device connected shows the empty state + Connect…', (
     tester,

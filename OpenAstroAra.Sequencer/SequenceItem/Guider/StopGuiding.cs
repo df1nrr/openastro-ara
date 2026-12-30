@@ -13,9 +13,10 @@
 #endregion "copyright"
 
 using Newtonsoft.Json;
-using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Core.Utility;
+using OpenAstroAra.Sequencer.Connections;
+using OpenAstroAra.Sequencer.Utility;
 using OpenAstroAra.Sequencer.Validations;
 using System;
 using System.Collections.Generic;
@@ -29,13 +30,13 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Guider {
 
     [JsonObject(MemberSerialization.OptIn)]
     public class StopGuiding : SequenceItem, IValidatable {
-        private IGuiderMediator guiderMediator;
+        private IGuiderRole guider;
 
-        public StopGuiding(IGuiderMediator guiderMediator) {
-            this.guiderMediator = guiderMediator;
+        public StopGuiding(IGuiderRole guider) {
+            this.guider = guider;
         }
 
-        private StopGuiding(StopGuiding cloneMe) : this(cloneMe.guiderMediator) {
+        private StopGuiding(StopGuiding cloneMe) : this(cloneMe.guider) {
             CopyMetaData(cloneMe);
         }
 
@@ -54,17 +55,30 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Guider {
         }
 
         public override Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
+            OwedGuiding.Forget(Parent);
             //todo missing progress
-            return guiderMediator.StopGuiding(token);
+            return guider.GetReading().Connected ? guider.StopGuidingAsync(token) : Task.CompletedTask;
         }
 
-        public bool Validate() {
-            var i = new List<string>();
-            if (!guiderMediator.GetInfo().Connected) {
-                i.Add(Loc.Instance["LblGuiderNotConnected"]);
+        /// <summary>Guiding ends before the mount moves, or a person turns the camera. That goes on also when the guider did not
+        /// stop: it always did, and the log says why. True: it guided and is stopped, so the caller starts it again after the
+        /// move.</summary>
+        internal static async Task<bool> BeforeMountMoveAsync(IGuiderRole guider, CancellationToken token) {
+            try {
+                return await guider.StopGuidingAsync(token);
+            } catch (EquipmentRefusedException ex) when (ex.Cause is EquipmentRefusalCause.NotConnected or EquipmentRefusalCause.NotSupported) {
+                return false; // no guider: nothing to stop
+            } catch (SequenceEntityFailedException ex) {
+                Logger.Warning($"Guiding was not stopped before the mount moves: {ex.Message}. Going on");
+                return false;
             }
-            Issues = i;
-            return i.Count == 0;
+        }
+
+        /// <summary>Always fine: with no guider connected there is nothing to stop. A target imaged without
+        /// guiding opens with this step, on plans made before the guider is connected too.</summary>
+        public bool Validate() {
+            Issues = new List<string>();
+            return true;
         }
 
         public override void AfterParentChanged() {

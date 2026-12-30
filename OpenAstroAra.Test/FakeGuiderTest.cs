@@ -14,8 +14,12 @@
 
 using NUnit.Framework;
 using OpenAstroAra.TestHarness.Guider;
+using OpenAstroAra.TestHarness.Net;
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -35,6 +39,9 @@ namespace OpenAstroAra.Test {
     [Category("bench")] // §42.2 virtual-observatory bench — selected by bench/ (TestCategory=bench)
     public class FakeGuiderTest {
 
+        // Each wait ends as soon as the message or the connection is there; only a real failure lasts this long.
+        private static readonly TimeSpan Limit = TimeSpan.FromSeconds(30);
+
         [Test]
         public async Task On_connect_it_greets_with_Version_then_AppState() {
             await using var guider = FakeGuider.Start();
@@ -46,6 +53,59 @@ namespace OpenAstroAra.Test {
             Assert.That((string?)first["Event"], Is.EqualTo("Version"));
             Assert.That((string?)second["Event"], Is.EqualTo("AppState"));
             Assert.That((string?)second["State"], Is.EqualTo("Stopped"));
+        }
+
+        [Test]
+        public async Task A_FakeGuider_that_comes_up_later_listens_on_the_port_that_was_held_for_it() {
+            using var port = new HeldPort();
+            var refused = await Assert.ThrowsAsync<SocketException>(() => ConnectAsync(port.Port), "nothing listens yet");
+            Assert.That(refused!.SocketErrorCode, Is.EqualTo(SocketError.ConnectionRefused));
+
+            await using var guider = FakeGuider.Start(port);
+
+            Assert.That(guider.Port, Is.EqualTo(port.Port));
+            using var client = await ConnectAsync(port.Port).ConfigureAwait(false);
+            Assert.That((string?)(await client.ReadEventAsync().ConfigureAwait(false))["Event"], Is.EqualTo("Version"));
+        }
+
+        [Test]
+        public void A_TestHarness_LoopbackListener_that_was_stopped_first_does_not_bind_its_port_again_to_close() {
+            var (listener, port) = LoopbackListener.Bind();
+            listener.Stop();
+            using var stranger = new TcpListener(IPAddress.Loopback, port);
+            stranger.Start(); // the port is somebody else's by now
+
+            Assert.DoesNotThrow(() => LoopbackListener.Close(listener));
+        }
+
+        [Test]
+        public async Task A_TestHarness_LoopbackListener_accept_that_the_listener_never_ends_is_over_when_the_fake_closes() {
+            var (listener, _) = LoopbackListener.Bind();
+            using var closing = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+            // Nobody dials and the listener stays open: only the token can end the accept.
+            var context = await LoopbackListener.AcceptAsync(listener, closing.Token).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+
+            Assert.That(context, Is.Null);
+            LoopbackListener.Close(listener);
+        }
+
+        // An open connection on a port keeps the system from giving it to anybody who asks for a free one.
+        private static bool IsHeld(int port) => IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
+            .Any(c => c is { State: TcpState.Established } && c.LocalEndPoint.Port == port);
+
+        [Test]
+        public async Task A_FakeGuider_that_goes_away_ends_its_connections_and_keeps_its_port_until_it_is_disposed() {
+            await using var guider = FakeGuider.Start();
+            using var client = await ConnectAsync(guider.Port).ConfigureAwait(false);
+            await client.ReadEventAsync().ConfigureAwait(false);
+
+            await guider.GoAwayAsync().ConfigureAwait(false);
+
+            Assert.That(guider.ConnectionCount, Is.Zero);
+            var refused = await Assert.ThrowsAsync<SocketException>(() => ConnectAsync(guider.Port));
+            Assert.That(refused!.SocketErrorCode, Is.EqualTo(SocketError.ConnectionRefused));
+            Assert.That(IsHeld(guider.Port), Is.True);
         }
 
         [Test]
@@ -164,8 +224,41 @@ namespace OpenAstroAra.Test {
             await Assert.DoesNotThrowAsync(() => guider.BroadcastAsync(PhdEvents.StarLost()));
         }
 
+        private static readonly string[] HeardInOrder = { """guide {"recalibrate":true}""", "reply to guide", "flip_calibration " };
+
+        [Test]
+        public async Task OnAnyRequest_tells_a_listener_of_every_request_in_order_before_its_reply_is_worked_out() {
+            await using var guider = FakeGuider.Start();
+            var heard = new List<string>();
+            guider.OnAnyRequest(request => {
+                lock (heard) {
+                    heard.Add($"{(string?)request["method"]} {request["params"]?.ToJsonString()}");
+                }
+            });
+            guider.OnAnyRequest(_ => throw new InvalidOperationException("a faulty listener"));
+            guider.OnRpc("guide", _ => {
+                lock (heard) {
+                    heard.Add("reply to guide");
+                }
+                return JsonValue.Create(0);
+            });
+            using var client = await ConnectAsync(guider.Port).ConfigureAwait(false);
+
+            await client.SendAsync("""{"method":"guide","params":{"recalibrate":true},"id":"1"}""").ConfigureAwait(false);
+            var first = await client.ReadResponseAsync("1").ConfigureAwait(false);
+            // A method with no scripted reply is heard too.
+            await client.SendAsync("""{"method":"flip_calibration","id":"2"}""").ConfigureAwait(false);
+            var second = await client.ReadResponseAsync("2").ConfigureAwait(false);
+
+            Assert.That((int?)first["result"], Is.EqualTo(0), "a throwing listener does not cost the client its reply");
+            Assert.That((int?)second["result"], Is.EqualTo(0));
+            lock (heard) {
+                Assert.That(heard, Is.EqualTo(HeardInOrder));
+            }
+        }
+
         private static async Task WaitForConnectionsAsync(FakeGuider guider, int expected) {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var cts = new CancellationTokenSource(Limit);
             while (guider.ConnectionCount != expected) {
                 cts.Token.ThrowIfCancellationRequested();
                 await Task.Delay(10, cts.Token).ConfigureAwait(false);
@@ -198,7 +291,7 @@ namespace OpenAstroAra.Test {
 
             /// <summary>Reads the next framed JSON message (event or response).</summary>
             public async Task<JsonObject> ReadEventAsync() {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                using var cts = new CancellationTokenSource(Limit);
                 var line = await _reader.ReadLineAsync(cts.Token).ConfigureAwait(false)
                     ?? throw new InvalidOperationException("connection closed before a message arrived");
                 return (JsonObject)JsonNode.Parse(line)!;
@@ -206,7 +299,7 @@ namespace OpenAstroAra.Test {
 
             /// <summary>Reads messages until one carries the given RPC id, skipping interleaved events.</summary>
             public async Task<JsonObject> ReadResponseAsync(string id) {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                using var cts = new CancellationTokenSource(Limit);
                 string? line;
                 while ((line = await _reader.ReadLineAsync(cts.Token).ConfigureAwait(false)) is not null) {
                     var obj = (JsonObject)JsonNode.Parse(line)!;

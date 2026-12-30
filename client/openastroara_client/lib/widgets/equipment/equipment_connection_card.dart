@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart'; // AsyncValue/AsyncData/AsyncError
 
 import '../../models/discovered_device.dart';
@@ -8,6 +8,7 @@ import '../../state/settings/equipment_connection_state.dart';
 import '../../state/ws/ws_providers.dart';
 import '../../theme/ara_colors.dart';
 import 'alpaca_chooser_dialog.dart';
+import 'device_driver_rows.dart';
 import 'equipment_state_chip.dart';
 import '../../util/friendly_error.dart';
 import '../../l10n/l10n.dart';
@@ -89,8 +90,8 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
           AsyncError(:final error) => _MessageRow(
               icon: Icons.error_outline,
               color: AraColors.accentError,
-              text: "Couldn't read the $deviceTypeLabel: "
-                  '${failureReason(context.l10n, error)}',
+              text: context.l10n.equipmentUnread(
+                  deviceTypeLabel, failureReason(context.l10n, error)),
               onRetry: onRetry,
             ),
           _ => const Padding(
@@ -106,37 +107,48 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
   // and connect/disconnect would have nothing to talk to. No Retry button — the
   // link reconnects on its own, and the card refreshes when it does.
   Widget _serverOffline(BuildContext context) {
-    return const Row(
+    return Row(
       children: [
-        Icon(Icons.cloud_off, color: AraColors.textSecondary, size: 20),
-        SizedBox(width: 8),
+        const Icon(Icons.cloud_off, color: AraColors.textSecondary, size: 20),
+        const SizedBox(width: 8),
         Expanded(
           child: Text(
-            'Server disconnected — device status is unavailable until the '
-            'connection is restored.',
-            style: TextStyle(color: AraColors.textSecondary),
+            context.l10n.equipmentOffline,
+            style: const TextStyle(color: AraColors.textSecondary),
           ),
         ),
       ],
     );
   }
 
+  // On a small phone or with large text the buttons go under the words.
   Widget _noDevice(BuildContext context) {
-    return Row(
+    return Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        const EquipmentStateChip(state: EquipmentConnectionState.disconnected),
-        const SizedBox(width: 12),
-        Expanded(child: Text(emptyLabel)),
-        if (onReconnect != null)
-          TextButton.icon(
-            onPressed: () => _reconnect(context),
-            icon: const Icon(Icons.refresh, size: 16),
-            label: const Text('Reconnect'),
-          ),
-        TextButton.icon(
-          onPressed: () => _connect(context),
-          icon: const Icon(Icons.search, size: 16),
-          label: const Text('Connect…'),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const EquipmentStateChip(state: EquipmentConnectionState.disconnected),
+            const SizedBox(width: 12),
+            Flexible(child: Text(emptyLabel)),
+          ],
+        ),
+        Wrap(
+          children: [
+            if (onReconnect != null)
+              TextButton.icon(
+                onPressed: () => _reconnect(context),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: Text(context.l10n.shellReconnect),
+              ),
+            TextButton.icon(
+              onPressed: () => _connect(context),
+              icon: const Icon(Icons.search, size: 16),
+              label: Text(context.l10n.equipmentConnect),
+            ),
+          ],
         ),
       ],
     );
@@ -148,16 +160,14 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
     try {
       final performed = await onReconnect!();
       if (!performed) {
-        messenger.showSnackBar(const SnackBar(
-          content: Text('Another connect/disconnect is still in progress.'),
-        ));
+        messenger.showSnackBar(SnackBar(content: Text(l10n.equipmentBusy)));
       }
     } catch (e) {
       // 404 = nothing has ever been connected for this type, so there's no
       // remembered device to reconnect — point the user at Connect… instead.
       final text = isNotFoundEquipmentError(e)
-          ? 'No previous $deviceTypeLabel to reconnect — use Connect… first.'
-          : "Couldn't reconnect: ${failureReason(l10n, e)}";
+          ? l10n.equipmentNonePrevious(deviceTypeLabel)
+          : '${l10n.errorCouldnt(l10n.equipmentActionReconnect)}: ${failureReason(l10n, e)}';
       messenger.showSnackBar(SnackBar(
         content: Text(text),
         backgroundColor: AraColors.accentError,
@@ -167,7 +177,9 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
 
   /// A device the daemon knows — connected, connecting, disconnected after a
   /// session, or in error. The header action follows the state: Disconnect (or
-  /// Cancel) while live; Connect + Remove otherwise. A not-live card also keeps
+  /// Cancel) while live; Connect + Remove otherwise (Connect + Stop waiting while
+  /// the rig waits for it: a try may be under way, so Remove is not offered). A lost weather source has
+  /// Disconnect too. A not-live card also keeps
   /// the chooser ("Connect…") so a different device can be picked instead.
   Widget _device(BuildContext context, T value) {
     final title = _titleFor(value);
@@ -184,7 +196,9 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
             if (live)
               IconButton(
                 // While connecting, the same action aborts the in-progress connect.
-                tooltip: value.isConnecting ? 'Cancel connecting' : 'Disconnect',
+                tooltip: value.isConnecting
+                    ? context.l10n.equipmentCancelConnecting
+                    : context.l10n.shellDisconnect,
                 icon: Icon(value.isConnecting ? Icons.close : Icons.link_off,
                     size: 18),
                 onPressed: () => _disconnect(context),
@@ -192,13 +206,26 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
             else ...[
               if (onReconnect != null)
                 IconButton(
-                  tooltip: 'Connect',
+                  tooltip: context.l10n.shellConnect,
                   icon: const Icon(Icons.link, size: 18),
                   onPressed: () => _reconnect(context),
                 ),
-              if (onForget != null)
+              if (deviceType.watchesWeather &&
+                  value.connectionState == EquipmentConnectionState.error)
                 IconButton(
-                  tooltip: 'Remove this $deviceTypeLabel',
+                  tooltip: context.l10n.shellDisconnect,
+                  icon: const Icon(Icons.link_off, size: 18),
+                  onPressed: () => _disconnect(context),
+                ),
+              if (value.isWaiting)
+                IconButton(
+                  tooltip: context.l10n.equipmentStopWaiting,
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: () => _disconnect(context),
+                )
+              else if (onForget != null)
+                IconButton(
+                  tooltip: context.l10n.equipmentRemoveTip(deviceTypeLabel),
                   icon: const Icon(Icons.delete_outline, size: 18),
                   onPressed: () => _remove(context, value),
                 ),
@@ -210,26 +237,47 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
         // emptyLabel ("No rotator connected.") would read as a contradiction.
         if (value.isDisconnected)
           Text(
-            'Not connected.',
+            context.l10n.equipmentNotConnected,
             style: Theme.of(context)
                 .textTheme
                 .bodySmall
                 ?.copyWith(color: AraColors.textSecondary),
           )
+        else if (value.isWaiting)
+          EquipmentWaitingNote(deviceType)
         else
           connectedBody(context, value),
+        // Last, as in Simple Mode's windows: for a support question.
+        if (value.isConnected)
+          if (_driverType case final type?)
+            DeviceDriverRows(type: type, device: value.name),
         if (!live)
           Align(
             alignment: Alignment.centerRight,
             child: TextButton.icon(
               onPressed: () => _connect(context),
               icon: const Icon(Icons.search, size: 16),
-              label: const Text('Connect…'),
+              label: Text(context.l10n.equipmentConnect),
             ),
           ),
       ],
     );
   }
+
+  /// The device's type as the rig names it for its driver's versions.
+  String? get _driverType => switch (deviceType) {
+    EquipmentDeviceType.camera => 'camera',
+    EquipmentDeviceType.mount => 'telescope',
+    EquipmentDeviceType.focuser => 'focuser',
+    EquipmentDeviceType.filterWheel => 'filterwheel',
+    EquipmentDeviceType.rotator => 'rotator',
+    EquipmentDeviceType.flatPanel => 'flatdevice',
+    EquipmentDeviceType.dome => 'dome',
+    EquipmentDeviceType.weather => 'observingconditions',
+    EquipmentDeviceType.safetyMonitor => 'safetymonitor',
+    // Their pages show their own.
+    EquipmentDeviceType.guider || EquipmentDeviceType.switchDevice => null,
+  };
 
   /// Remove a known-but-not-connected device: the daemon drops it from the live
   /// service and forgets its auto-connect entry. Confirmed first, like the
@@ -240,22 +288,19 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Remove $name?'),
-        content: Text(
-          'The $deviceTypeLabel is dropped and will no longer auto-connect on '
-          'boot. Connect it again any time via Connect….',
-        ),
+        title: Text(ctx.l10n.equipmentRemoveTitle(name)),
+        content: Text(ctx.l10n.equipmentRemoveBody(deviceTypeLabel)),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
+            child: Text(ctx.l10n.deviceCancel),
           ),
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: AraColors.accentError,
             ),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Remove'),
+            child: Text(ctx.l10n.planRemove),
           ),
         ],
       ),
@@ -265,17 +310,14 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
     try {
       final performed = await onForget!();
       if (!performed) {
-        messenger.showSnackBar(const SnackBar(
-          content: Text('Another connect/disconnect is still in progress.'),
-        ));
+        messenger.showSnackBar(SnackBar(content: Text(l10n.equipmentBusy)));
       }
     } catch (e) {
       // 404 = a daemon older than this client (no DELETE /equipment/{type}
       // route yet) — say so rather than showing a bare "not found".
       final text = isNotFoundEquipmentError(e)
-          ? 'The server could not remove this $deviceTypeLabel — it may need '
-              'updating.'
-          : "Couldn't remove: ${failureReason(l10n, e)}";
+          ? l10n.equipmentRemoveOld(deviceTypeLabel)
+          : '${l10n.errorCouldnt(l10n.equipmentActionRemove)}: ${failureReason(l10n, e)}';
       messenger.showSnackBar(SnackBar(
         content: Text(text),
         backgroundColor: AraColors.accentError,
@@ -301,14 +343,13 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
         try {
           final performed = await onConnect(device);
           if (!performed) {
-            messenger.showSnackBar(const SnackBar(
-              content: Text('Another connect/disconnect is still in progress.'),
-            ));
+            messenger.showSnackBar(SnackBar(content: Text(l10n.equipmentBusy)));
           }
         } catch (e) {
           messenger.showSnackBar(SnackBar(
-            content:
-                Text("Couldn't connect ${device.name}: ${failureReason(l10n, e)}"),
+            content: Text(
+              '${l10n.shellGearActionFailed(l10n.shellConnect, device.name)}: ${failureReason(l10n, e)}',
+            ),
             backgroundColor: AraColors.accentError,
           ));
         }
@@ -322,13 +363,12 @@ class EquipmentConnectionCard<T extends EquipmentDeviceStatus>
     try {
       final performed = await onDisconnect();
       if (!performed) {
-        messenger.showSnackBar(const SnackBar(
-          content: Text('Another connect/disconnect is still in progress.'),
-        ));
+        messenger.showSnackBar(SnackBar(content: Text(l10n.equipmentBusy)));
       }
     } catch (e) {
       messenger.showSnackBar(SnackBar(
-        content: Text("Couldn't disconnect: ${failureReason(l10n, e)}"),
+        content: Text(
+            '${l10n.errorCouldnt(l10n.equipmentActionDisconnect)}: ${failureReason(l10n, e)}'),
         backgroundColor: AraColors.accentError,
       ));
     }
@@ -354,7 +394,7 @@ class _MessageRow extends StatelessWidget {
         Icon(icon, color: color, size: 20),
         const SizedBox(width: 8),
         Expanded(child: Text(text)),
-        TextButton(onPressed: onRetry, child: const Text('Retry')),
+        TextButton(onPressed: onRetry, child: Text(context.l10n.deviceChooserRetry)),
       ],
     );
   }

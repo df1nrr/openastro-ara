@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
 import 'package:openastroara/models/mount_status.dart';
+import 'package:openastroara/screens/simple/phone_sheet.dart' show PhoneSwitch;
 import 'package:openastroara/screens/simple/simple_device_windows.dart';
 import 'package:openastroara/services/equipment_driver_api.dart';
 import 'package:openastroara/state/equipment/mount_state.dart';
@@ -15,6 +16,7 @@ import 'package:openastroara/state/profile_management_state.dart';
 
 import '../../support/fake_section_rig.dart';
 import '../../support/safety_section.dart';
+import '../../support/settings_values.dart';
 import '../../support/site_section.dart';
 
 /// A mount that records what it was asked to do.
@@ -102,10 +104,10 @@ Future<(ProviderContainer, _Mount)> _pump(WidgetTester tester, Map<String, dynam
     container: c,
     child: MaterialApp(
       home: Scaffold(
-        body: Align(
-          alignment: Alignment.topLeft,
-          // Scrolls, as the shell's window does: the Limits group (#2044) makes it tall.
-          child: SingleChildScrollView(
+        // Scrolled, as both of its hosts in the shell scroll it.
+        body: SingleChildScrollView(
+          child: Align(
+            alignment: Alignment.topLeft,
             child: SizedBox(width: width, child: SimpleMountWindow(inSettings: inSettings)),
           ),
         ),
@@ -152,6 +154,39 @@ void main() {
     expect(find.text(en.mountPositionUnverifiedBody), findsNothing);
   });
 
+  // #2173 review — on a mount that can find Home, Home is the way out. After a
+  // power loss the user confirms Home by eye after it; after an unconfirmed
+  // stop a Home that ends at Home trusts the position by itself.
+  testWidgets('Simple: Home is followed by an eye check after a power loss, not after an unconfirmed stop (#2173)', (tester) async {
+    final en = lookupAppLocalizations(const Locale('en'));
+    Map<String, dynamic> canHome(Map<String, dynamic> w) {
+      w['capabilities'] = {...w['capabilities'] as Map<String, dynamic>, 'can_find_home': true};
+      return w;
+    }
+
+    await _pump(tester, canHome(_unverified(atHome: false)));
+    expect(find.text(en.mountPositionUnverifiedPressHome), findsOneWidget);
+    expect(find.textContaining('confirm by eye'), findsOneWidget);
+    await _pump(tester, canHome(_unverified(atHome: false, reason: 'stop_unconfirmed')));
+    expect(find.text(en.mountPositionStopUnconfirmedPressHome), findsOneWidget);
+    expect(find.textContaining('confirm by eye'), findsNothing);
+  });
+
+  // #2173 — a mount whose driver says its Find Home is a real sensor search:
+  // Home clears the warning by itself, after a power loss too.
+  testWidgets('Simple: a sensor-search mount says Home clears the warning by itself (#2173)', (tester) async {
+    final en = lookupAppLocalizations(const Locale('en'));
+    final w = _unverified(atHome: false);
+    w['capabilities'] = {
+      ...w['capabilities'] as Map<String, dynamic>,
+      'can_find_home': true,
+      'home_is_sensor_search': true,
+    };
+    await _pump(tester, w);
+    expect(find.text(en.mountPositionSensorSearchPressHome), findsOneWidget);
+    expect(find.textContaining('confirm by eye'), findsNothing);
+  });
+
   testWidgets('an unverified mount off Home is told to run its zero search, with no confirm (#2070)', (tester) async {
     await _pump(tester, _unverified(atHome: false));
     expect(find.byKey(const Key('simple-mount-run-zero-search')), findsOneWidget);
@@ -182,14 +217,13 @@ void main() {
       final limits = tester.getTopLeft(find.byKey(const Key('simple-mount-limits')));
       expect(limits.dy, greaterThan(flip.dy));
       expect(limits.dy, greaterThan(pad.dy), reason: 'the pad stays at the top');
-      expect(find.text('LIMITS'), findsOneWidget);
+      expect(find.text('Limits'), findsOneWidget);
     }
   });
 
-  testWidgets('the mount window: tracking, park and meridian flip, rows of one height', (tester) async {
-    final safety = FakeSafetySection(initial: const SafetyPolicies(meridianPauseMin: 12));
+  testWidgets('the mount window: tracking, park and meridian flip, rows a finger can hit', (tester) async {
+    final safety = FakeSafetySection(initial: const TestSafetyPolicies(meridianPauseMin: 12));
     final (c, mount) = await _pump(tester, _wire(), safety: safety);
-    expect(find.text('Mount · EQM-35 Pro'), findsOneWidget);
     await tester.tap(find.byKey(const Key('simple-mount-tracking-off')));
     await tester.pump();
     expect(mount.calls, ['tracking false']);
@@ -198,8 +232,81 @@ void main() {
     expect(c.read(safetyPoliciesProvider).value!.meridianFlipAuto, isFalse, reason: 'kept in the profile');
     expect(safety.puts.single.meridianPauseMin, 12, reason: 'over the rig\'s copy');
     double row(String label) => tester.getSize(find.byKey(Key('simple-window-row-$label'))).height;
-    expect(row('Position'), row('Tracking'));
-    expect(row('Meridian flip'), row('Tracking'));
+    for (final label in ['Position', 'Tracking', 'Meridian flip']) {
+      expect(row(label), greaterThanOrEqualTo(44), reason: label);
+    }
+  });
+
+  testWidgets("the mount window's flip toggle sends the rig's side of pier switch back as it was (#1589)", (tester) async {
+    // ADR 0009: Simple Mode has no control for it; its Save writes the whole section.
+    final safety = FakeSafetySection(initial: const TestSafetyPolicies(meridianUseSideOfPier: false));
+    await _pump(tester, _wire(), safety: safety);
+    await tester.pump(); // the safety section loads itself
+    await tester.tap(find.byKey(const Key('simple-mount-flip-off')));
+    await tester.pump();
+    expect(safety.puts.single.meridianFlipAuto, isFalse);
+    expect(safety.puts.single.meridianUseSideOfPier, isFalse, reason: "the rig's value, not turned back on");
+  });
+
+  testWidgets('the mount window offers Stop before meridian as 5, 10, 15, 20 or 30 min and picking one saves meridian_pause_min (#1589)',
+      (tester) async {
+    final safety = FakeSafetySection(initial: const TestSafetyPolicies(meridianPauseMin: 5));
+    await _pump(tester, _wire(), safety: safety);
+    await tester.pump(); // the safety section loads itself
+    for (final m in [5, 10, 15, 20, 30]) {
+      expect(find.byKey(Key('simple-mount-pause-$m')), findsOneWidget);
+    }
+    expect(find.text('Stop before meridian'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('simple-mount-pause-20')));
+    await tester.tap(find.byKey(const Key('simple-mount-pause-20')));
+    await tester.pump();
+    expect(safety.puts.single.meridianPauseMin, 20);
+    expect(safety.puts.single.meridianFlipAuto, isTrue, reason: "the rest of the rig's copy goes back unchanged");
+  });
+
+  testWidgets("an older rig's Stop before meridian off the list shows picked in the mount window (#1589)", (tester) async {
+    final safety = FakeSafetySection(initial: const TestSafetyPolicies(meridianPauseMin: 12));
+    await _pump(tester, _wire(), safety: safety);
+    await tester.pump(); // the safety section loads itself
+    final twelve = find.byKey(const Key('simple-mount-pause-12'));
+    expect(twelve, findsOneWidget, reason: "the rig's value is one of the chips");
+    expect(tester.widget<SimpleSegment>(twelve).selected, isTrue);
+    expect(safety.puts, isEmpty, reason: 'showing it saves nothing');
+  });
+
+  testWidgets("a Stop before meridian save the rig refuses names that setting and shows the rig's value again (#1589)",
+      (tester) async {
+    final safety = FakeSafetySection(initial: const TestSafetyPolicies(meridianPauseMin: 5))
+      ..refuse = StateError('rig error');
+    final (c, _) = await _pump(tester, _wire(), safety: safety);
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('simple-mount-pause-20')));
+    await tester.tap(find.byKey(const Key('simple-mount-pause-20')));
+    await tester.pump();
+    await tester.pump();
+    expect(c.read(safetyPoliciesProvider).value!.meridianPauseMin, 5, reason: "the rig's value");
+    expect(find.textContaining("Couldn't save Stop before meridian"), findsOneWidget, reason: 'it names the setting');
+    expect(find.textContaining("Couldn't save the meridian flip"), findsNothing);
+  });
+
+  testWidgets("the mount window shows the rig's clearance limit: Off, or the altitude it stops at (#1589)", (tester) async {
+    final off = FakeSafetySection(initial: const TestSafetyPolicies());
+    await _pump(tester, _wire(), safety: off);
+    await tester.pump();
+    expect(tester.widget<Text>(find.byKey(const Key('simple-mount-clearance'))).data, 'Off');
+    expect(find.text('Change'), findsNothing, reason: 'a row that opens, as sideways');
+    final on = FakeSafetySection(initial: const TestSafetyPolicies(clearanceLimitEnabled: true, clearanceMaxAltitudeDeg: 78));
+    await _pump(tester, _wire(), safety: on);
+    await tester.pump();
+    expect(tester.widget<Text>(find.byKey(const Key('simple-mount-clearance'))).data, 'Stops at 78°');
+    expect(on.puts, isEmpty, reason: 'read-only here');
+  });
+
+  testWidgets('a half-degree clearance limit shows its decimal, never the higher whole degree (#1589)', (tester) async {
+    final on = FakeSafetySection(initial: const TestSafetyPolicies(clearanceLimitEnabled: true, clearanceMaxAltitudeDeg: 79.5));
+    await _pump(tester, _wire(), safety: on);
+    await tester.pump();
+    expect(tester.widget<Text>(find.byKey(const Key('simple-mount-clearance'))).data, 'Stops at 79.5°');
   });
 
   testWidgets('the meridian flip waits for the profile from the rig: no switch shows, and nothing is sent (ADR 0015)',
@@ -209,7 +316,7 @@ void main() {
     await tester.pump();
     expect(find.byKey(const Key('simple-mount-flip-off')), findsNothing, reason: 'no default shows');
     expect(find.byKey(const Key('section-retry')), findsOneWidget);
-    safety.initial = const SafetyPolicies(meridianFlipAuto: true);
+    safety.initial = const TestSafetyPolicies(meridianFlipAuto: true);
     await tester.tap(find.byKey(const Key('section-retry')));
     await tester.pump();
     await tester.pump();
@@ -219,7 +326,7 @@ void main() {
 
   testWidgets("a meridian flip change the rig refuses says why and shows the rig's setting again (ADR 0015)",
       (tester) async {
-    final safety = FakeSafetySection(initial: const SafetyPolicies(meridianFlipAuto: true))
+    final safety = FakeSafetySection(initial: const TestSafetyPolicies(meridianFlipAuto: true))
       ..refuse = StateError('rig error');
     final (c, _) = await _pump(tester, _wire(), safety: safety);
     await tester.pump();
@@ -245,9 +352,10 @@ void main() {
 
   testWidgets("Tracking locked while the mount moves keeps its look (only the Switches window dims)", (tester) async {
     await _pump(tester, _wire(runtime: 'unparking', tracking: false));
-    final seg = find.byKey(const Key('simple-mount-tracking-on'));
-    expect(tester.widget<SimpleSegment>(seg).onTap, isNull, reason: 'locked while it moves');
-    final dims = find.ancestor(of: seg, matching: find.byType(Opacity));
+    final tracking = find.ancestor(
+        of: find.byKey(const Key('simple-mount-tracking-switch')), matching: find.byType(PhoneSwitch));
+    expect(tester.widget<PhoneSwitch>(tracking).onChanged, isNull, reason: 'locked while it moves');
+    final dims = find.ancestor(of: tracking, matching: find.byType(Opacity));
     expect(dims.evaluate().map((e) => (e.widget as Opacity).opacity).where((o) => o < 1), isEmpty);
   });
 

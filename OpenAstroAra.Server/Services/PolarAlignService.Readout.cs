@@ -57,7 +57,7 @@ namespace OpenAstroAra.Server.Services {
             "something turned tracking on (the hand pad, another app, the mount's firmware); start again";
 
         /// <summary>Under this |cos ψ| the readout's altitude reading amplifies solve noise five times or more, and under
-        /// <see cref="PolarAlignGeometry.ReadoutCosPsiFloor"/> it under-reads the altitude knob: the run warns
+        /// <see cref="PolarAlignGeometry.ReadoutCosPsiLimit"/> it misreads an altitude turn: the run warns
         /// (<see cref="PolarAlignReadoutCautions.AltitudeWeak"/>).</summary>
         internal const double DefaultWeakReadoutCosPsi = 0.2;
 
@@ -74,45 +74,68 @@ namespace OpenAstroAra.Server.Services {
         /// connected (a disconnected mount reads tracking off, which confirms nothing), and once the confirm window ends
         /// when it accepts the write and keeps tracking or slewing. A thrown write fails the run as before
         /// (<c>internal_error</c>). A superseded run writes nothing.</summary>
-        private async Task TurnTrackingOffForLiveLoopAsync(int gen, CancellationToken ct) {
+        /// <returns>When the mount stopped following the sky: the moment its tracking-off command returned. The confirm
+        /// polling after it can take seconds, and far from the pole each one is worth arcminutes of false knob turn.</returns>
+        private async Task<DateTimeOffset> TurnTrackingOffForLiveLoopAsync(int gen, CancellationToken ct) {
             if (!TryMarkTrackingTouched(gen)) {
                 throw new OperationCanceledException("the run was superseded before it turned tracking off");
             }
             bool accepted;
+            DateTimeOffset stoppedAt;
+            var asked = DateTimeOffset.UtcNow;
             try {
                 accepted = _mount.SetTrackingEnabled(false);
+                // The mediator reads the whole mount again before it returns; its own stamp is from before that.
+                stoppedAt = _mount.TrackingWrittenAt is { } written && written >= asked ? written : DateTimeOffset.UtcNow;
             } finally {
                 _ownTrackingWrites = _mount.TrackingWriteCount; // a refused or thrown write is still ours
             }
-            var info = _mount.GetInfo();
-            if (!accepted && (!info.Connected || info.TrackingEnabled)) {
-                LogTrackingOffRefused(info.Connected);
-                throw new RoutineFailedException(TrackingNotOff, info.Connected ? TrackingRefusedMessage : MountGoneMessage);
-            }
-            var deadline = DateTimeOffset.UtcNow + TrackingConfirmTimeout;
-            while (!info.Connected || info.TrackingEnabled || info.Slewing) {
-                if (DateTimeOffset.UtcNow >= deadline) {
-                    LogTrackingStayedOn(TrackingConfirmTimeout.TotalSeconds, info.Connected, info.TrackingEnabled, info.Slewing);
-                    throw new RoutineFailedException(TrackingNotOff,
-                        !info.Connected ? MountGoneMessage : info.TrackingEnabled ? TrackingStayedOnMessage : MountMovingMessage);
+            var since = Clock.GetTimestamp();
+            while (true) {
+                var (connected, tracking, slewing) = await ReadMountForReadoutAsync(ct).ConfigureAwait(false);
+                if (!accepted && (!connected || tracking)) {
+                    LogTrackingOffRefused(connected);
+                    throw new RoutineFailedException(TrackingNotOff, connected ? TrackingRefusedMessage : MountGoneMessage);
                 }
-                await Task.Delay(TrackingConfirmPoll, ct).ConfigureAwait(false);
-                info = _mount.GetInfo();
+                if (connected && !tracking && !slewing) {
+                    LogTrackingOffConfirmed();
+                    return stoppedAt;
+                }
+                if (Clock.GetElapsedTime(since) >= TrackingConfirmTimeout) {
+                    LogTrackingStayedOn(TrackingConfirmTimeout.TotalSeconds, connected, tracking, slewing);
+                    throw new RoutineFailedException(TrackingNotOff,
+                        !connected ? MountGoneMessage : tracking ? TrackingStayedOnMessage : MountMovingMessage);
+                }
+                await Task.Delay(TrackingConfirmPoll, Clock, ct).ConfigureAwait(false);
             }
-            LogTrackingOffConfirmed();
         }
+
+        /// <summary>What the live readout needs of the mount: connected, not tracking and not slewing, as the daemon's cache has
+        /// it. Where that says otherwise the driver is asked now: on a slow link the cache is from before the last write or the
+        /// last turn for many seconds. A driver that does not answer leaves the cache's word.</summary>
+        private async Task<(bool Connected, bool Tracking, bool Slewing)> ReadMountForReadoutAsync(CancellationToken ct) {
+            var info = _mount.GetInfo();
+            var now = info.Connected && (info.TrackingEnabled || info.Slewing)
+                ? await _motionControl.ReadTrackingNowAsync(ct).WaitAsync(ct).ConfigureAwait(false)
+                : (Tracking: null, Slewing: null);
+            return (info.Connected, now.Tracking ?? info.TrackingEnabled, now.Slewing ?? info.Slewing);
+        }
+
+        /// <summary>The mount tracks: the cache says so, or the driver does, asked now (as <see cref="ReadMountForReadoutAsync"/>).</summary>
+        private async Task<bool> IsTrackingAsync(CancellationToken ct) =>
+            _mount.GetInfo().TrackingEnabled || (await _motionControl.ReadTrackingNowAsync(ct).WaitAsync(ct).ConfigureAwait(false)).Tracking == true;
 
         /// <summary>Every live frame: the mount must still read tracking off and not slewing (an iOptron reads tracking off
         /// while it slews, so tracking alone would miss a hand-pad slew). A mount that dropped its connection mid-loop is not
         /// failed here: it cannot change its own tracking while disconnected, and the first frame after the reconnect reads
         /// it again. Returns the tracking state read (false) for the log.</summary>
-        private bool RequireTrackingOff(string frameId) {
-            var info = _mount.GetInfo();
-            if (info.TrackingEnabled) {
+        private async Task<bool> RequireTrackingOffAsync(string frameId, CancellationToken ct) {
+            var (_, tracking, slewing) = await ReadMountForReadoutAsync(ct).ConfigureAwait(false);
+            if (tracking) {
                 LogTrackingCameOn(frameId);
                 throw new RoutineFailedException(TrackingNotOff, TrackingCameOnMessage);
             }
-            if (info.Slewing) {
+            if (slewing) {
                 LogMountMovedInReadout(frameId);
                 throw new RoutineFailedException(TrackingNotOff, MountMovingMessage);
             }
@@ -121,8 +144,8 @@ namespace OpenAstroAra.Server.Services {
 
         /// <summary>Log the seed pointing the live readout is anchored to, and set or clear the readout's caution for it.
         /// Returns the caution (<see cref="PolarAlignReadoutCautions"/>), or null for a sound readout.</summary>
-        internal string? NoteReadoutReference(int gen, (double AltDeg, double AzDeg) seedPointing, double latitudeDeg) {
-            var cosPsi = PolarAlignGeometry.ReadoutCosPsi(seedPointing.AzDeg, latitudeDeg);
+        internal string? NoteReadoutReference(int gen, (double AltDeg, double AzDeg) seedPointing, double axisAzDeg) {
+            var cosPsi = PolarAlignGeometry.ReadoutCosPsi(seedPointing.AzDeg, axisAzDeg);
             var caution = Math.Abs(cosPsi) < WeakReadoutCosPsi ? PolarAlignReadoutCautions.AltitudeWeak : null;
             LogReadoutReference(seedPointing.AltDeg, seedPointing.AzDeg, cosPsi);
             if (caution is not null) {

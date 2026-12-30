@@ -1,12 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/screens/simple/simple_shell.dart';
 import 'package:openastroara/services/simple_mode_prefs_service.dart';
@@ -105,6 +106,7 @@ Future<ProviderContainer> _pump(
         phone ? TargetPlatform.iOS : TargetPlatform.linux,
       ),
       simpleModePrefsProvider.overrideWithValue(_Prefs()),
+      simpleModeFeaturePrefsProvider.overrideWithValue(_Prefs()),
       serverLinkUpProvider.overrideWithValue(linkUp),
       discoveredServersProvider.overrideWith(
         (ref) => const Stream<AraServer>.empty(),
@@ -124,7 +126,7 @@ Future<ProviderContainer> _pump(
       container: container,
       child: MaterialApp(
         locale: locale,
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        localizationsDelegates: appLocalizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: const SimpleShell(planetarium: SizedBox(key: Key('sky'))),
       ),
@@ -185,7 +187,10 @@ void main() {
       (t) async {
         await t.tap(find.byIcon(Icons.settings_outlined));
         await t.pump(const Duration(milliseconds: 300));
-        await t.tap(find.byKey(const Key('simple-menu-nav-Devices')));
+        final devices = find.byKey(const Key('simple-menu-nav-Devices'));
+        await t.ensureVisible(devices);
+        await t.pump();
+        await t.tap(devices);
       },
       'simple-menu',
     ),
@@ -233,6 +238,8 @@ void main() {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         await _pump(tester, _portrait, locale: locale);
         await tester.tap(find.byIcon(Icons.settings_outlined));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(const Key('simple-menu-nav-Rig')));
         await tester.pump(const Duration(milliseconds: 300));
         final menu = find.byKey(const Key('simple-menu'));
         final page = find.descendant(
@@ -317,7 +324,9 @@ void main() {
             tonightsBestProvider.overrideWith((ref) async => tonight),
           ],
         );
-        // The section row swipes: past 1x text Plan starts off screen.
+        // Past 1x text Plan can start off screen in the menu.
+        await tester.tap(find.byKey(const Key('companion-menu-button')));
+        await tester.pump();
         final plan = find.byKey(const Key('companion-section-plan'));
         await tester.ensureVisible(plan);
         await tester.pump();
@@ -471,7 +480,7 @@ void main() {
               ),
             ],
             child: MaterialApp(
-              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              localizationsDelegates: appLocalizationsDelegates,
               supportedLocales: AppLocalizations.supportedLocales,
               home: const Scaffold(
                 body: SingleChildScrollView(child: SimpleStorageBlock()),

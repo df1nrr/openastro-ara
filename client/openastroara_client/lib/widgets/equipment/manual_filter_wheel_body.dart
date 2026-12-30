@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
@@ -33,15 +33,18 @@ class _ManualFilterWheelBodyState extends ConsumerState<ManualFilterWheelBody> {
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _busy = true);
     final l10n = context.l10n;
+    void sayFailed(String why) => messenger.showSnackBar(
+      SnackBar(
+        content: Text('$failure: $why'),
+        backgroundColor: AraColors.accentError,
+      ),
+    );
     try {
-      await action(ref.read(filterWheelProvider.notifier));
+      if (!await action(ref.read(filterWheelProvider.notifier))) {
+        sayFailed(l10n.filterDropdownBusy);
+      }
     } catch (e) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('$failure: ${failureReason(l10n, e)}'),
-          backgroundColor: AraColors.accentError,
-        ),
-      );
+      sayFailed(failureReason(l10n, e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -59,8 +62,8 @@ class _ManualFilterWheelBodyState extends ConsumerState<ManualFilterWheelBody> {
       children: [
         Row(
           children: [
-            const Expanded(child: Text('Installed filter')),
-            Text(current?.name ?? 'Unknown'),
+            Expanded(child: Text(context.l10n.manualWheelInstalled)),
+            Text(current?.name ?? context.l10n.guiderStateUnknown),
           ],
         ),
         if (pending != null) ...[
@@ -71,20 +74,22 @@ class _ManualFilterWheelBodyState extends ConsumerState<ManualFilterWheelBody> {
             busy: _busy,
             onDone: () => _run(
               (n) => n.reportInstalled(pending.position),
-              "Couldn't confirm the filter",
+              context.l10n.filterSwapCouldntConfirm,
             ),
-            onCancel: () =>
-                _run((n) => n.cancelManualSwap(), "Couldn't cancel the swap"),
+            onCancel: () => _run(
+              (n) => n.cancelManualSwap(),
+              context.l10n.filterSwapCouldntCancel,
+            ),
           ),
         ],
         const Divider(height: 20, color: AraColors.border),
         if (status.slots.isEmpty)
-          const Text('No filters yet. Name them under Filters below.')
+          Text(context.l10n.manualWheelNoFilters)
         else ...[
           Text(
             current == null
-                ? 'Tap the filter that is in the train now.'
-                : 'Swapped by hand? Tap the filter that is in now.',
+                ? context.l10n.manualWheelTap
+                : context.l10n.manualWheelSwapped,
             style: secondary,
           ),
           const SizedBox(height: 4),
@@ -106,7 +111,7 @@ class _ManualFilterWheelBodyState extends ConsumerState<ManualFilterWheelBody> {
                   ? null
                   : () => _run(
                       (n) => n.reportInstalled(slot.position),
-                      "Couldn't record the filter",
+                      context.l10n.filterSwapCouldntConfirm,
                     ),
             ),
         ],
@@ -146,7 +151,7 @@ class ManualSwapCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Install the $target filter',
+            context.l10n.filterSwapInstall(target),
             style: Theme.of(context).textTheme.titleSmall,
           ),
           const SizedBox(height: 4),
@@ -158,11 +163,11 @@ class ManualSwapCard extends StatelessWidget {
             children: [
               FilledButton(
                 onPressed: busy ? null : onDone,
-                child: Text('$target is in'),
+                child: Text(context.l10n.filterSwapIsIn(target)),
               ),
               TextButton(
                 onPressed: busy ? null : onCancel,
-                child: const Text('Cancel swap'),
+                child: Text(context.l10n.filterSwapCancel),
               ),
             ],
           ),

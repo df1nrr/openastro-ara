@@ -16,10 +16,11 @@ using Newtonsoft.Json;
 using OpenAstroAra.Astrometry;
 using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Core.Utility.Notification;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Profile.Interfaces;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.Container;
+using OpenAstroAra.Sequencer.SequenceItem.Autofocus;
 using OpenAstroAra.Sequencer.SequenceItem.Platesolving;
 using OpenAstroAra.Sequencer.Utility;
 using OpenAstroAra.Sequencer.Validations;
@@ -34,19 +35,20 @@ using System.Threading.Tasks;
 namespace OpenAstroAra.Sequencer.SequenceItem.Telescope {
 
     [JsonObject(MemberSerialization.OptIn)]
-    public class SlewScopeToRaDec : SequenceItem, IValidatable {
+    public class SlewScopeToRaDec : SequenceItem, IValidatable, IGoToTargetStep {
 
-        public SlewScopeToRaDec(ITelescopeMediator telescopeMediator, IGuiderMediator guiderMediator,
-                IProfileService? profileService = null, ICenteringExecutor? centeringExecutor = null) {
+        public SlewScopeToRaDec(ITelescopeMediator telescopeMediator, IGuiderRole guider,
+                IProfileService? profileService = null, ICenteringExecutor? centeringExecutor = null, IAutofocusExecutor? autofocusExecutor = null) {
             this.telescopeMediator = telescopeMediator;
-            this.guiderMediator = guiderMediator;
+            this.guider = guider;
             this.profileService = profileService;
             this.centeringExecutor = centeringExecutor;
+            this.autofocusExecutor = autofocusExecutor;
             Coordinates = new InputCoordinates();
         }
 
         private SlewScopeToRaDec(SlewScopeToRaDec cloneMe)
-            : this(cloneMe.telescopeMediator, cloneMe.guiderMediator, cloneMe.profileService, cloneMe.centeringExecutor) {
+            : this(cloneMe.telescopeMediator, cloneMe.guider, cloneMe.profileService, cloneMe.centeringExecutor, cloneMe.autofocusExecutor) {
             CopyMetaData(cloneMe);
         }
 
@@ -58,9 +60,10 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Telescope {
         }
 
         private ITelescopeMediator telescopeMediator;
-        private IGuiderMediator guiderMediator;
+        private IGuiderRole guider;
         private IProfileService? profileService;
         private ICenteringExecutor? centeringExecutor;
+        private readonly IAutofocusExecutor? autofocusExecutor;
 
         private bool inherited;
 
@@ -97,11 +100,6 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Telescope {
         }
 
         public override async Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
-            if (telescopeMediator.GetInfo().AtPark) {
-                Notifier.ShowError(Loc.Instance["LblTelescopeParkedWarning"]);
-                throw new SequenceEntityFailedException(Loc.Instance["LblTelescopeParkedWarning"]);
-            }
-
             if (Inherited) {
                 var contextCoordinates = ItemUtility.RetrieveContextCoordinates(this.Parent);
                 if (contextCoordinates != null) {
@@ -109,21 +107,31 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Telescope {
                 }
             }
 
-            var stoppedGuiding = await guiderMediator.StopGuiding(token);
+            var stoppedGuiding = false;
+            await GoToOrPause.RunAsync(this, async atTarget => {
+                if (telescopeMediator.GetInfo().AtPark) {
+                    throw new SequenceEntityFailedException(Loc.Instance["LblTelescopeParkedWarning"]);
+                }
+                stoppedGuiding |= await OwedGuiding.StopForAsync(this, guider, token);
+                await GoToTarget(atTarget, progress, token);
+            }, progress, token, autofocusExecutor);
+            await Guider.StartGuiding.RestartAfterSlew(guider, this, stoppedGuiding, progress, token);
+        }
+
+        private async Task GoToTarget(bool atTarget, IProgress<ApplicationStatus> progress, CancellationToken token) {
             // #1446 — Settings → Plate Solving → "Center target after slew" makes the step centre on its
             // target (slew, plate-solve, sync, re-slew) instead of trusting the mount's pointing model.
             // Prototype construction has no executor and keeps the blind slew.
             if (centeringExecutor is not null && CentersAfterSlew) {
-                if (!(await centeringExecutor.CenterAsync(Coordinates.Coordinates, progress, token)).Success) {
+                var centered = atTarget
+                    ? await centeringExecutor.CenterAgainAsync(Coordinates.Coordinates, null, progress, token)
+                    : await centeringExecutor.CenterAsync(Coordinates.Coordinates, progress, token);
+                if (!centered.Success) {
                     // Same rule as Center and Rotate: an off-target field would quietly ruin every frame after it.
-                    throw new SequenceEntityFailedException(
-                        "The mount refused the slew (parked, at a limit or target below the horizon), or centering did not converge within the profile's threshold/attempts (Settings → Plate Solving → Center target after slew).");
+                    throw CenteringFailedException.For(centered);
                 }
-            } else {
-                await telescopeMediator.SlewToCoordinatesAsync(Coordinates.Coordinates, token);
-            }
-            if (stoppedGuiding) {
-                await guiderMediator.StartGuiding(false, progress, token);
+            } else if (!await telescopeMediator.SlewToCoordinatesAsync(Coordinates.Coordinates, MoveAsker.Session, token)) {
+                throw new SequenceEntityFailedException("The mount did not make the slew. Check that it is connected and not parked.");
             }
         }
 

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../l10n/l10n.dart';
 import '../../models/polar_align.dart';
 import '../../services/polar_align_api.dart';
 import 'polar_align_state.dart';
@@ -20,23 +21,22 @@ bool polarExposureValid(double? seconds) =>
 /// The ranges the knobs accept (the settings registry's), shared by the
 /// Settings panel and the Start card's Advanced row so they refuse alike.
 typedef PolarKnobRange = ({double min, double max});
-const polarSeedRotationRange = (min: 5.0, max: 30.0);
-const polarCheckStepRange = (min: 5.0, max: 30.0);
+const polarTurnSpreadRange = (min: 20.0, max: 90.0);
 const polarCoarseExposureRange = (min: 0.1, max: 60.0);
 
 /// #2082 frames averaged at each point: whole numbers only.
 const polarFramesPerPointRange = (min: 1, max: 5);
 
 /// A knob's value as its field shows it.
-String polarKnobText(double v) =>
-    v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
+String polarKnobText(AppLocalizations l10n, double v) =>
+    l10n.decimal(v, v == v.roundToDouble() ? 0 : 2);
 
 /// The routine camera's latest frame, fetched after each finished frame; null
 /// until there is one. A failed fetch keeps the previous picture. Fetches are
 /// coalesced: a frame that finishes while one is in flight is fetched once
 /// after it, or Single would keep showing the older image. Not while the run
-/// shoots the main camera (the rough stage, or `polar_align.camera` = main,
-/// #2082): the guider has none of its frames to show.
+/// shoots the main camera (`polar_align.camera` = main, #2082): the guider has
+/// none of its frames to show.
 class PolarAlignFrameNotifier extends Notifier<Uint8List?> {
   bool _loading = false;
   bool _reload = false;
@@ -64,7 +64,6 @@ class PolarAlignFrameNotifier extends Notifier<Uint8List?> {
     final status = await ref.read(polarAlignLiveProvider.notifier).hydrate();
     if (status != null &&
         status.isActive &&
-        status.stage != PolarAlignStages.coarse &&
         status.camera != PolarAlignCameras.main &&
         ref.mounted) {
       await load();
@@ -72,6 +71,8 @@ class PolarAlignFrameNotifier extends Notifier<Uint8List?> {
   }
 
   Future<void> load() async {
+    // Asked for a moment later (build): the picture may be gone by then.
+    if (!ref.mounted) return;
     final api = ref.read(polarAlignApiProvider);
     if (api == null) return;
     if (_loading) {

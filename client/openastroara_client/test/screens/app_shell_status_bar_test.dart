@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show RenderFlex;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +9,7 @@ import 'package:openastroara/state/backup/backup_stream_state.dart';
 import 'package:openastroara/widgets/backup_stream_chip.dart';
 import 'package:openastroara/widgets/emergency_stop_button.dart';
 import 'package:openastroara/widgets/ws_connection_indicator.dart';
+import 'package:openastroara/l10n_delegates.dart';
 
 class _StartOnSequence extends SelectedTabIndexNotifier {
   @override
@@ -22,7 +23,9 @@ class _FixedBackup extends BackupStreamController {
 }
 
 const _launchers = [
+  'Monitor',
   'Image Library',
+  'Sky Album',
   'Calibration',
   'Stats',
   'Launchpad',
@@ -68,7 +71,7 @@ Future<List<String>> _pumpAt(
       container: container,
       child: MaterialApp(
         locale: locale,
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        localizationsDelegates: appLocalizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: const AppShell(),
       ),
@@ -152,7 +155,7 @@ void main() {
   testWidgets('the shell tabs and status bar are in Brazilian Portuguese', (
     tester,
   ) async {
-    await _pumpAt(tester, 1470, locale: const Locale('pt', 'BR'));
+    await _pumpAt(tester, 1700, locale: const Locale('pt', 'BR'));
     for (final label in [
       'Biblioteca de imagens',
       'Calibração',
@@ -165,11 +168,13 @@ void main() {
   });
 
   testWidgets(
-    'status bar at 1470 pt keeps the five labelled launchers and the two icon buttons',
+    'status bar at 1470 pt keeps the seven labelled launchers and the two icon buttons',
     (tester) async {
       await _pumpAt(tester, 1470);
       for (final label in [
+        'Monitor',
         'Image Library',
+        'Sky Album',
         'Calibration',
         'Stats',
         'Launchpad',

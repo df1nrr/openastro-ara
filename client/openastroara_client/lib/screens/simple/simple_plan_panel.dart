@@ -2,24 +2,33 @@ import 'dart:async';
 
 import 'dart:math' as math;
 
-import 'package:flutter/cupertino.dart'
+import 'package:cupertino_ui/cupertino_ui.dart'
     show CupertinoDatePicker, CupertinoDatePickerMode;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/sequence/imaging_run_body.dart';
 import '../../models/sequence/sequence_summary.dart';
 import '../../state/equipment/camera_state.dart';
-import '../../state/planning/sky_model_calibration_state.dart';
+import '../../state/equipment/rotator_state.dart';
+import '../../state/planning/suggested_sub.dart';
 import '../../state/sequencer/create_imaging_run.dart';
 import '../../state/sequencer/sequence_list_state.dart';
+import '../../state/guider/guider_state.dart';
+import '../../state/sequencer/rig_capabilities_state.dart' show guiderConfigured;
+import '../../state/settings/phd2_settings_state.dart';
 import '../../state/settings/filter_set_state.dart';
 import '../../state/setup/setup_readiness.dart';
 import '../../state/imaging/exposure_state.dart';
 import '../../state/simple_live_stack_state.dart';
 import '../../state/simple_messages_state.dart';
+import '../../state/app_locale_state.dart';
 import '../../state/simple_mode_state.dart';
 import '../../state/simple_run_state.dart';
+import '../../state/plate_solve/plate_solve_api_state.dart';
+import '../../util/coord_parse.dart' show looksLikeCoordinates;
+import '../../util/friendly_error.dart';
+import '../../util/tonight_sky_local.dart' show oneRowPerTarget;
 export '../../state/simple_run_state.dart';
 import '../../state/settings/imaging_defaults_state.dart';
 import '../../state/settings/settings_nav.dart';
@@ -41,25 +50,42 @@ import '../../state/album/album_matching.dart' show skyPickArt;
 import '../../state/sky_atlas/dso_catalog_state.dart'
     show bundledCatalogProvider;
 import '../../services/tonight_sky_api.dart';
+import '../../state/sky_atlas/custom_targets_state.dart';
+import '../../state/sky_atlas/plan_framing_state.dart';
 import '../../state/sky_atlas/planetarium_selection_state.dart';
+import '../../state/sky_atlas/sky_atlas_state.dart'
+    show planetariumCommandProvider;
 import '../../state/sky_atlas/tonight_sky_state.dart';
+import '../../widgets/sky_atlas/rotation_assist_panel.dart';
+import '../../models/sequence/camera_turns.dart' show cameraTurnsAt;
+import '../../state/rig_prompts_state.dart' show cameraTurnProvider;
+import '../../state/turns_by_hand_state.dart';
+import '../../widgets/camera_turn_page.dart';
+import '../../widgets/sky_atlas/target_coordinates_form.dart';
 import '../../widgets/sky_atlas/target_preview.dart'
     show SurveyThumb, surveyPicture;
 import '../../state/simple_recent_state.dart';
 import '../../theme/ara_colors.dart';
 import '../../theme/ara_metrics.dart';
 import '../../l10n/l10n.dart';
+import 'phone_sheet.dart';
+import 'sideways_rows.dart' show SideRevealed, WholeWords;
 import 'simple_live_stack_row.dart';
-import '../../util/tonight_sky_local.dart'
-    show altitudeDegAt, darkStart, hoursAboveInSpan, nightEnd;
+import 'simple_night_plan.dart';
+import 'simple_plan_sideways.dart';
+import '../../util/sky_tonight.dart'
+    show altitudeDegAt, hoursAboveInSpan, kRankMinAltDeg,
+        maxAltitudeDeg, restOfNightSpan;
+import '../../widgets/settings/section_load_state.dart';
 import '../../widgets/platform_context_menu.dart';
-import '../../widgets/sequencer/target_plan_dialog.dart'
-    show suggestedSubSeconds;
+import '../../widgets/sequencer/sub_length_notes.dart';
 import '../../widgets/emergency_stop_button.dart' show EmergencyStopHold;
 import '../../widgets/sequencer/run_completion_sheet.dart'
     show runFramesPerFilter;
+import '../../state/simple_plan_frame_state.dart';
 import '../../state/simple_preflight_state.dart';
-import 'simple_calibration.dart' show SimpleNightCalibration;
+import 'simple_calibration.dart'
+    show SimpleNightCalibration, SimpleNightFoot;
 import 'simple_device_windows.dart' show SimpleGainSlider;
 import 'simple_preview_panel.dart'
     show
@@ -73,30 +99,30 @@ import 'simple_preview_panel.dart'
 import 'simple_shell.dart'
     show
         simpleArtCredit,
-        SimplePanel,
         SimpleSegments,
         simpleFrost,
-        kSimpleGoStyle,
         kSimpleRailWidth,
         simpleRailScale;
 import '../../widgets/adaptive_controls.dart';
 
 /// The plan's one-line hint: the suggested sub length of every row that
 /// differs from it, rows sharing a length together ("L 120 s · GB 180 s",
-/// "Ha/OIII 300 s"); null when every row already matches. Pure —
-/// unit-tested.
+/// "Ha/OIII 300 s"); null when every row already matches. A row with nothing to
+/// suggest is left out. Pure — unit-tested.
 String? simpleRunSuggestion(
+  AppLocalizations l10n,
   List<FilterPlanStep> steps,
-  List<double> suggested,
+  List<double?> suggested,
 ) {
   final byLength = <double, List<String>>{};
   for (var i = 0; i < steps.length; i++) {
-    if (suggested[i] == steps[i].exposureSeconds) continue;
-    (byLength[suggested[i]] ??= []).add(steps[i].filterName);
+    final sub = suggested[i];
+    if (sub == null || sub == steps[i].exposureSeconds) continue;
+    (byLength[sub] ??= []).add(steps[i].filterName);
   }
   if (byLength.isEmpty) return null;
   String len(double s) =>
-      formatExposure(Duration(milliseconds: (s * 1000).round()));
+      formatExposure(l10n, Duration(milliseconds: (s * 1000).round()));
   return byLength.entries
       .map((e) {
         final names = e.value.where((n) => n.isNotEmpty).toList();
@@ -112,7 +138,7 @@ String simpleRunDuration(double seconds) {
   return min >= 60 ? '${min ~/ 60} h ${min % 60} min' : '$min min';
 }
 
-/// The rail chip in Plan: the plan's total imaging time, the created plan's
+/// The bar's chip in Plan: the plan's total imaging time, the created plan's
 /// once there is one, else the sheet's rows; hours over minutes, as P.A.'s
 /// chip takes two lines in 60 px. Pure — unit-tested.
 String simpleRunChip(SimpleRun run, List<FilterPlanStep> rows) =>
@@ -122,6 +148,11 @@ String simpleRunChip(SimpleRun run, List<FilterPlanStep> rows) =>
         (t, s) => t + s.exposureSeconds * s.frameCount,
       ),
     ).replaceFirst(' h ', ' h\n');
+
+/// [simpleRunDuration] without minutes that are none: "3 h". Pure —
+/// unit-tested.
+String simpleRunShort(double seconds) =>
+    simpleRunDuration(seconds).replaceFirst(RegExp(r' h 0 min$'), ' h');
 
 String _hhmm(DateTime t) =>
     '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
@@ -181,40 +212,56 @@ PlanetariumSelection simpleSelectionOf(
   ),
 );
 
-/// A position's altitude above the site at [utc], in degrees. Pure —
-/// unit-tested.
-// shortcut: takes the J2000 position as today's, under half a degree off;
-// enough for above or below the horizon, not for pointing.
-double simpleAltitudeDeg(
-  double raDeg,
-  double decDeg, {
-  required double latitudeDeg,
-  required double longitudeDeg,
-  required DateTime utc,
-}) => altitudeDegAt(
-  raDeg,
-  decDeg,
-  latitudeDeg: latitudeDeg,
-  longitudeDeg: longitudeDeg,
-  utc: utc,
-);
-
 /// A picked catalog object as the selection, at the site and time now;
-/// [designation] as in [simpleSelectionOfDso].
+/// [designation] as in [simpleSelectionOfDso]. [typed]: [d] is at a position
+/// somebody typed, so no ranked object of the same name takes its place.
 PlanetariumSelection simplePickDso(
   WidgetRef ref,
   PlanningDso d, {
   String? designation,
+  bool typed = false,
 }) {
-  final site = ref.read(siteSettingsProvider).value ?? const SiteSettings();
+  // A site not loaded reads as the unset 0, 0 (ADR 0015: no client default).
+  final site = ref.read(siteSettingsProvider).value;
+  final unset =
+      site == null || (site.latitudeDeg == 0 && site.longitudeDeg == 0);
   return simpleSelectionOfDso(
     d,
-    ref.read(tonightSkyProvider).value ?? const [],
-    latitudeDeg: site.latitudeDeg,
+    typed ? const [] : ref.read(tonightSkyProvider).value ?? const [],
+    latitudeDeg: site?.latitudeDeg ?? 0,
     // 0, 0 is the unset site (as tonight_sky_state reads it): no altitude from a made-up position.
-    longitudeDeg: site.latitudeDeg == 0 && site.longitudeDeg == 0 ? null : site.longitudeDeg,
+    longitudeDeg: unset ? null : site.longitudeDeg,
     utc: ref.read(clockProvider)().toUtc(),
     designation: designation,
+  );
+}
+
+/// A Recent target as a pick: at its own saved position, with the catalog
+/// [row]'s type and other names when that position is the row's (a typed
+/// target may carry an object's name a degree or more away). The flag: the
+/// position is not the row's own. Pure — unit-tested.
+(PlanningDso, bool) simpleRecentPick(RecentTarget r, PlanningDso? row) {
+  double? off;
+  if (row != null) {
+    final dRa = ((row.raDeg - r.raDeg + 540) % 360 - 180).abs();
+    off = math.max(
+      dRa * math.cos(r.decDeg * math.pi / 180),
+      (row.decDeg - r.decDeg).abs(),
+    );
+    if (off <= 1 / 60) return (row, false);
+  }
+  final near = off != null && off < 1;
+  return (
+    PlanningDso(
+      id: near ? row!.id : r.name,
+      name: near ? row!.name : r.name,
+      type: near ? row!.type : '',
+      magnitude: near ? row!.magnitude : null,
+      raDeg: r.raDeg,
+      decDeg: r.decDeg,
+      aliases: near ? row!.aliases : const [],
+    ),
+    row != null,
   );
 }
 
@@ -248,14 +295,14 @@ PlanetariumSelection simpleSelectionOfDso(
     decJ2000Deg: d.decDeg,
     altDeg: longitudeDeg == null || utc == null
         ? null
-        : simpleAltitudeDeg(
+        : altitudeDegAt(
             d.raDeg,
             d.decDeg,
             latitudeDeg: latitudeDeg,
             longitudeDeg: longitudeDeg,
             utc: utc,
           ),
-    maxAltDeg: 90 - (latitudeDeg - d.decDeg).abs(),
+    maxAltDeg: maxAltitudeDeg(d.decDeg, latitudeDeg),
     designations: _pickedFirst(designation, [d.id, ...d.aliases]),
   );
 }
@@ -280,8 +327,9 @@ int _current(List<FilterPlanStep> steps, List<int> done) {
   return steps.length - 1;
 }
 
-String _sub(FilterPlanStep s) {
+String _sub(AppLocalizations l10n, FilterPlanStep s) {
   final len = formatExposure(
+    l10n,
     Duration(milliseconds: (s.exposureSeconds * 1000).round()),
   );
   return s.filterName.isEmpty ? len : '${s.filterName} · $len';
@@ -292,7 +340,8 @@ String _sub(FilterPlanStep s) {
 /// each target's tag, frames done of its total, the filter and sub length in
 /// hand, and the time (total before it starts, left while imaging). The
 /// target in hand is green ready, blue imaging, amber paused; the others
-/// green. Nothing without a plan. A tap on any square opens the queue panel.
+/// green. A target the run failed short of its frames is red "Failed".
+/// Nothing without a plan. A tap on any square opens the queue panel.
 class SimpleRunTracker extends ConsumerStatefulWidget {
   const SimpleRunTracker({super.key, required this.onTap});
 
@@ -313,7 +362,12 @@ class _SimpleRunTrackerState extends ConsumerState<SimpleRunTracker> {
     final captured = ours || !run.started ? (info?.framesCaptured ?? 0) : 0;
     final known =
         run.targets.isNotEmpty && (ours || phase == SimpleRunPhase.ready);
+    // 2026-12-03 — the run ended with a failed step (a go-to refused) or on an
+    // error: not a clean finish, so no green "Done".
+    final failed =
+        phase == SimpleRunPhase.done && simpleRunEndedWithErrors(info);
     final active = switch (phase) {
+      SimpleRunPhase.done when failed => AraColors.accentError,
       SimpleRunPhase.ready || SimpleRunPhase.done => AraColors.accentConnected,
       SimpleRunPhase.paused => simplePausedColour(ref),
       _ => AraColors.selectionBg,
@@ -322,8 +376,11 @@ class _SimpleRunTrackerState extends ConsumerState<SimpleRunTracker> {
       // #1747: no frame in hand while the rig waits out the meridian.
       SimpleRunPhase.imaging when info?.meridianWaitLeft != null =>
         context.l10n.planWaitingForFlip,
+      SimpleRunPhase.pausing when run.pausingAfterFrame =>
+        context.l10n.planPausingAfterFrame,
       SimpleRunPhase.pausing => context.l10n.planPausing,
       SimpleRunPhase.paused => context.l10n.planPaused,
+      SimpleRunPhase.done when failed => context.l10n.planSquareFailed,
       SimpleRunPhase.done => context.l10n.planDone,
       _ => null,
     };
@@ -339,12 +396,17 @@ class _SimpleRunTrackerState extends ConsumerState<SimpleRunTracker> {
                 ? ''
                 : simpleRunDuration(info!.estimatedRemainingSeconds!)),
         color: active,
+        failed: failed,
         onTap: widget.onTap,
       );
     }
     final frames = phase == SimpleRunPhase.ready ? 0 : captured;
-    final progress = simpleTargetProgress(run.targets, frames);
-    final cur = simpleCurrentTarget(run.targets, frames);
+    final (rows: progress, current: cur) = simpleProgress(
+      run.targets,
+      frames,
+      block: info?.currentBlockName,
+      done: frames == 0 ? null : ref.watch(simplePlanFramesProvider).value,
+    );
     final now = DateTime.now();
     // #1560 — Simple Mode's queue parks the mount after its last target.
     final parks = phase == SimpleRunPhase.done
@@ -357,11 +419,15 @@ class _SimpleRunTrackerState extends ConsumerState<SimpleRunTracker> {
       final total = simplePlanTotal(t.steps);
       final finished = phase == SimpleRunPhase.done || i < cur;
       final inHand = i == cur && !finished;
+      // A target short of its frames when the run failed did not finish.
+      final fell = failed && got < total;
       final left = [
         for (var r = 0; r < t.steps.length; r++)
           (t.steps[r].frameCount - done[r]) * t.steps[r].exposureSeconds,
       ].fold(0.0, (a, b) => a + b);
-      final last = finished
+      final last = fell
+          ? context.l10n.planSquareFailed
+          : finished
           ? context.l10n.planDone
           : t.waiting(now) && (!inHand || phase == SimpleRunPhase.ready)
           ? context.l10n.planRisesAt(_hhmm(t.rise!.toLocal()))
@@ -377,10 +443,15 @@ class _SimpleRunTrackerState extends ConsumerState<SimpleRunTracker> {
         name: t.tag ?? t.name,
         label: t.name,
         frames: '$got / $total',
-        sub: t.steps.isEmpty ? null : _sub(t.steps[_current(t.steps, done)]),
+        sub: t.steps.isEmpty ? null : _sub(context.l10n, t.steps[_current(t.steps, done)]),
         last: last,
         paused: inHand && phase == SimpleRunPhase.paused,
-        color: inHand ? active : AraColors.accentConnected,
+        failed: fell,
+        color: fell
+            ? AraColors.accentError
+            : inHand
+            ? active
+            : AraColors.accentConnected,
         fraction: inHand && phase != SimpleRunPhase.ready && total > 0
             ? got / total
             : null,
@@ -460,6 +531,7 @@ class _PlanSquare extends StatelessWidget {
     required this.last,
     required this.color,
     this.paused = false,
+    this.failed = false,
     this.fraction,
     this.foot,
     required this.onTap,
@@ -474,6 +546,9 @@ class _PlanSquare extends StatelessWidget {
   final String last;
   final Color color;
   final bool paused;
+
+  /// The run failed before this target took all its frames: its word in red.
+  final bool failed;
   final double? fraction;
 
   /// A last line under [last] ("Parks" on the queue's last square).
@@ -499,7 +574,7 @@ class _PlanSquare extends StatelessWidget {
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
-          // Grows with the text past 1.3x, as the rails do.
+          // Grows with the text past 1.3x, as the bar does.
           child: SizedBox(
             width: kSimpleRailWidth * simpleRailScale(context),
             height: kSimplePlanSquareHeight * simpleRailScale(context),
@@ -532,6 +607,8 @@ class _PlanSquare extends StatelessWidget {
                                 last,
                                 paused
                                     ? small.copyWith(color: color)
+                                    : failed
+                                    ? small.copyWith(color: AraColors.errorText)
                                     : small,
                               ),
                               // One short word: the square has 60 px for it.
@@ -565,13 +642,126 @@ class _PlanSquare extends StatelessWidget {
   }
 }
 
-/// The rail's shutter in Plan. Plan ready: a play triangle in a ring; a tap
+/// The form for a target typed as RA and Dec, while Plan's sheet shows one:
+/// until it is used or closed, no button takes the target picked before it.
+class SimpleCoordinatesForm extends Notifier<TargetCoordinates?> {
+  @override
+  TargetCoordinates? build() => null;
+
+  void open(TargetCoordinates form) => state = form;
+
+  /// [form] went; after this frame, since its sheet may be going with it.
+  void closed(TargetCoordinates form) => scheduleMicrotask(() {
+    if (ref.mounted && identical(state, form)) state = null;
+  });
+}
+
+final simpleCoordinatesFormProvider =
+    NotifierProvider<SimpleCoordinatesForm, TargetCoordinates?>(
+      SimpleCoordinatesForm.new,
+    );
+
+/// The bar's shutter in Plan. Plan ready: a play triangle in a ring; a tap
 /// starts it. Imaging: pause bars, with a blue ring filling as the frame
-/// exposes; a tap pauses (after the frame in hand). Paused: a play triangle
+/// exposes; a tap pauses now (the frame in hand stops and is taken again on
+/// Resume, #2172); after "Pause after this frame" a tap still pauses now.
+/// Paused: a play triangle
 /// in an amber ring; a tap resumes. Like every shutter, a 2 s hold is
 /// Emergency Stop ([EmergencyStopHold], #1911); stopping the plan alone is
 /// Stop plan… in the panel. Keyboards: Tab reaches it, Enter / Space taps it,
 /// ⌘. / Ctrl+. pressed twice stops the run.
+/// Before Simple's plan starts, with polar alignment not done tonight: the
+/// question Standard asks on Run, as a pill (Simple has no popups). It
+/// suggests, never blocks: Start anyway starts, Polar align first opens Polar
+/// align, Cancel does nothing. Not asked on a permanent pier, nor when
+/// tonight's alignment is done: the same test as the plan's own line. True
+/// to start.
+Future<bool> simpleAskPolarAlign(WidgetRef ref) {
+  if (ref.read(nightPolarAlignStateProvider) == SetupStepState.done ||
+      (ref.read(simplePermanentPierProvider).value ?? false)) {
+    return Future.value(true);
+  }
+  final messages = ref.read(simpleMessagesProvider.notifier);
+  final open = ref.read(simpleOpenModeProvider.notifier);
+  final l = l10nFor(ref.read(appLocaleProvider));
+  // Pressed again: one question, not two.
+  for (final m in ref.read(simpleMessagesProvider)) {
+    if (m.kind == SimpleMessageKind.question && m.title == l.planNotPolarAligned) {
+      messages.dismiss(m.id);
+    }
+  }
+  final answer = Completer<bool>();
+  late final int id;
+  void answered(bool start) {
+    messages.dismiss(id);
+    if (!answer.isCompleted) answer.complete(start);
+  }
+
+  id = messages.show(
+    SimpleMessageKind.question,
+    l.planNotPolarAligned,
+    detail: l.planNotPolarAlignedDetail,
+    origin: SimpleStatusOrigin.plan,
+    urgent: true,
+    actions: [
+      SimpleMessageAction(l.planCancel, () => answered(false)),
+      SimpleMessageAction(l.planPolarAlignFirst, () {
+        answered(false);
+        open.open(SimpleModeScreen.polarAlign);
+      }),
+      SimpleMessageAction(l.planStartAnyway, () => answered(true)),
+    ],
+  );
+  open.showQuestion();
+  return answer.future;
+}
+
+/// The object picked in the sky, with no plan yet, is one the shutter starts.
+bool _pickStarts(PlanetariumSelection? pick, {required bool typing}) =>
+    pick != null && !pick.belowHorizon && !typing;
+
+/// The plan waits for its first target to rise; says so itself when it is up.
+/// A timer stands still while the device sleeps, so none is longer than 10 s:
+/// each looks at the clock again.
+final simplePlanWaitsForRiseProvider = Provider.autoDispose<bool>((ref) {
+  final first = ref.watch(
+    simpleRunProvider.select((r) => r.targets.firstOrNull),
+  );
+  final now = ref.watch(clockProvider)();
+  if (first == null || !first.waiting(now)) return false;
+  final left = first.rise!.difference(now);
+  const look = Duration(seconds: 10);
+  final up = Timer(left < look ? left : look, ref.invalidateSelf);
+  ref.onDispose(up.cancel);
+  return true;
+});
+
+/// Before the first picture, what [SimpleRunShutter] starts, or when: a plan
+/// waits for its target to rise. None while the plan runs; nor in Preflight,
+/// where focus and polar alignment come first.
+String? simplePlanHint(BuildContext context, WidgetRef ref) {
+  final l10n = context.l10n;
+  final run = ref.watch(simpleRunProvider);
+  final starts = _pickStarts(
+    ref.watch(planetariumSelectionProvider),
+    typing: ref.watch(simpleCoordinatesFormProvider) != null,
+  );
+  final info = ref.watch(sequenceRunStateProvider).value;
+  final words = ref.watch(simplePreflightProvider) == SimplePreflightStep.plan
+      ? null
+      : l10n.planTapShutter;
+  final waits = ref.watch(simplePlanWaitsForRiseProvider);
+  if (run.busy) return null;
+  return switch (simpleRunPhase(run, info)) {
+    SimpleRunPhase.none => starts ? words : l10n.planPickTargetFirst,
+    SimpleRunPhase.ready when !waits || words == null => words,
+    SimpleRunPhase.ready => l10n.planWaitsForRise(
+      _hhmm(run.targets.first.rise!.toLocal()),
+    ),
+    _ => null,
+  };
+}
+
 class SimpleRunShutter extends ConsumerStatefulWidget {
   const SimpleRunShutter({super.key});
 
@@ -580,27 +770,28 @@ class SimpleRunShutter extends ConsumerStatefulWidget {
 }
 
 class _SimpleRunShutterState extends ConsumerState<SimpleRunShutter> {
-  Timer? _riseTimer;
+  bool _pickable() => _pickStarts(
+    ref.read(planetariumSelectionProvider),
+    typing: ref.read(simpleCoordinatesFormProvider) != null,
+  );
 
-  @override
-  void dispose() {
-    _riseTimer?.cancel();
-    super.dispose();
-  }
-
-  bool _pickable() {
-    final sel = ref.read(planetariumSelectionProvider);
-    return sel != null && !sel.belowHorizon;
+  /// Starts once the polar alignment question, if any, says to.
+  Future<void> _asked(Future<bool> Function() start) async {
+    if (await simpleAskPolarAlign(ref)) await start();
   }
 
   VoidCallback? _tap(SimpleRunPhase p) {
     final run = ref.read(simpleRunProvider.notifier);
     return switch (p) {
-      SimpleRunPhase.none when _pickable() => () => run.createAndStart(),
+      SimpleRunPhase.none when _pickable() => () => _asked(run.createAndStart),
       SimpleRunPhase.ready
-          when !ref.read(simpleRunProvider).waiting(DateTime.now()) =>
-        run.start,
+          when !ref.read(simplePlanWaitsForRiseProvider) =>
+        () => _asked(run.start),
       SimpleRunPhase.imaging => run.pause,
+      // #2172 — a change of mind: step "after this frame" up to now.
+      SimpleRunPhase.pausing
+          when ref.read(simpleRunProvider).pausingAfterFrame =>
+        run.pause,
       SimpleRunPhase.paused => run.resume,
       _ => null,
     };
@@ -620,29 +811,23 @@ class _SimpleRunShutterState extends ConsumerState<SimpleRunShutter> {
       sequenceRunStateProvider.select((s) => s.value?.meridianWaitLeft != null),
     );
     ref.watch(planetariumSelectionProvider);
+    ref.watch(simpleCoordinatesFormProvider);
     // A picked target with no plan yet starts like a ready plan; a plan
     // queued below the horizon waits for the rise.
-    final waiting =
-        phase == SimpleRunPhase.ready && run.waiting(DateTime.now());
-    if (waiting) {
-      _riseTimer ??= Timer(
-        run.targets.first.rise!.difference(DateTime.now()),
-        () {
-          _riseTimer = null;
-          if (mounted) setState(() {});
-        },
-      );
-    }
+    final waits = ref.watch(simplePlanWaitsForRiseProvider);
+    final waiting = phase == SimpleRunPhase.ready && waits;
     final idle = (phase == SimpleRunPhase.none && !_pickable()) || waiting;
+    // Greyed out once a pause-now is on its way; a pause after the frame
+    // can still be stepped up to now (#2172).
+    final pausingNow = phase == SimpleRunPhase.pausing && !run.pausingAfterFrame;
     final tap = run.busy ? null : _tap(phase);
     final ring = switch (phase) {
       _ when idle => AraColors.textDisabled,
       // White like every mode's ring; the paused colour while paused.
       SimpleRunPhase.ready || SimpleRunPhase.none => AraColors.textPrimary,
       SimpleRunPhase.paused => simplePausedColour(ref),
-      // Greyed out once the pause is asked: the frame in hand finishes first
-      // (user, 2026-11-11).
-      SimpleRunPhase.pausing => AraColors.textDisabled,
+      // Greyed out once the pause is asked, until the run reports Paused.
+      SimpleRunPhase.pausing when pausingNow => AraColors.textDisabled,
       _ => AraColors.textPrimary.withValues(alpha: 0.25),
     };
     final pauseBars =
@@ -658,7 +843,10 @@ class _SimpleRunShutterState extends ConsumerState<SimpleRunShutter> {
         SimpleRunPhase.ready ||
         SimpleRunPhase.none => context.l10n.planStartImaging,
         SimpleRunPhase.imaging when flipWait => context.l10n.planPauseAfterFlip,
-        SimpleRunPhase.imaging => context.l10n.planPauseAfterFrame,
+        // #2172 — the shutter pauses now; "Pause after this frame" is the
+        // button under the plan.
+        SimpleRunPhase.imaging => context.l10n.planPauseNow,
+        SimpleRunPhase.pausing when !pausingNow => context.l10n.planPauseNow,
         SimpleRunPhase.pausing => context.l10n.planPausingLabel,
         SimpleRunPhase.paused => context.l10n.planResume,
         _ => context.l10n.planStartImaging,
@@ -667,11 +855,11 @@ class _SimpleRunShutterState extends ConsumerState<SimpleRunShutter> {
       child: EmergencyStopHold(
         // Greyed out: a tap says why (user, 2026-11-04).
         onTap: () =>
-            tap == null && (idle || waiting || phase == SimpleRunPhase.pausing)
+            tap == null && (idle || waiting || pausingNow)
             ? simpleSayWhy(
                 context,
-                phase == SimpleRunPhase.pausing
-                    ? context.l10n.planPausingAfterFrame
+                pausingNow
+                    ? context.l10n.planPausing
                     : waiting
                     ? context.l10n.planRisesAtCap(
                         _hhmm(run.targets.first.rise!.toLocal()),
@@ -695,7 +883,7 @@ class _SimpleRunShutterState extends ConsumerState<SimpleRunShutter> {
               child: Icon(
                 pauseBars ? Icons.pause : Icons.play_arrow,
                 size: 40,
-                color: idle || phase == SimpleRunPhase.pausing
+                color: idle || pausingNow
                     ? AraColors.textDisabled
                     : AraColors.textPrimary,
               ),
@@ -726,20 +914,17 @@ class _SimpleRunShutterState extends ConsumerState<SimpleRunShutter> {
 
 TextStyle get _dim => kSimpleText.copyWith(color: AraColors.textSecondary);
 
+/// What a line of a card does, in the words' own white: the running plan's
+/// lines and the framing's.
+final _line = TextButton.styleFrom(foregroundColor: AraColors.textPrimary);
+
 
 TextStyle get _head =>
     kSimpleText.copyWith(fontSize: 16, fontWeight: FontWeight.w600);
 
-/// Plan's sheet, centred over the image: the target (a search, or Pick in
-/// Sky), a row per filter (sub length and frames), then Create plan (Save
-/// plan once one exists); once the run ends, Night done. The shutter starts
-/// the plan.
-/// The sheet's list column (QUEUE, tonight's best) on a wide window.
-const double _kListsWidth = 240;
-
-/// The window width from which the lists sit beside the plan.
-const double _kTwoColumnWidth = 960;
-
+/// Plan's sheet: the target (a search, or Pick in Sky), a row per filter (sub
+/// length and frames), then Create plan (Save plan once one exists); once the
+/// run ends, Night done. The shutter starts the plan.
 class SimpleRunSheet extends ConsumerStatefulWidget {
   const SimpleRunSheet({
     super.key,
@@ -747,15 +932,19 @@ class SimpleRunSheet extends ConsumerStatefulWidget {
     required this.onPickInSky,
     required this.onCreated,
     this.onSeeAll,
+    this.onEdit,
     this.editing,
   });
+
+  /// Sideways on a phone the queue opens over the sheet: a target of it tapped.
+  final ValueChanged<int>? onEdit;
 
   /// Tonight's Best row: opens the whole list (#1900); no button when null.
   final VoidCallback? onSeeAll;
 
-  /// The queued target being edited (its rows are in the plan rows); null
-  /// when planning the next target.
-  final int? editing;
+  /// The name of the queued target being edited (its rows are in the plan
+  /// rows); null when planning the next target.
+  final String? editing;
 
   /// A search runs in the planetarium, so it shows behind the sheet.
   final VoidCallback onShowSky;
@@ -768,7 +957,13 @@ class SimpleRunSheet extends ConsumerStatefulWidget {
   ConsumerState<SimpleRunSheet> createState() => _SimpleRunSheetState();
 }
 
+/// What a sideways phone opens over Plan's sheet, beside the search and the
+/// form for a typed position.
+enum _Over { queue, options, filters }
+
 class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
+  _Over? _over;
+
   final _query = TextEditingController();
 
   /// "M42 added · 3 in the queue", until the next pick.
@@ -784,12 +979,23 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
   int _timeKeyed = 0;
   bool _picking = false;
 
+  /// The search and the lists are out, to pick another target
+  /// than the one it shows.
+  bool _finding = false;
+
+  /// The search field keeps its focus when the window turns.
+  final _searchField = GlobalKey();
+  final _searchFocus = FocusNode();
+
+  /// Built sideways: null before the first build.
+  bool? _wasSide;
+
   // #1560 — the dawn of the night a start at [start] runs into (local), and
   // whether it starts in the dark; a minute-by-minute sun scan, so worked out
   // once per minute and site (Start now is a new instant on every rebuild).
-  (DateTime, SiteSettings, DateTime?, bool)? _night;
+  (DateTime, SiteSettings?, DateTime?, bool)? _night;
   (DateTime?, bool) _nightOf(DateTime start) {
-    final site = ref.read(siteSettingsProvider).value ?? const SiteSettings();
+    final site = ref.read(siteSettingsProvider).value;
     final minute = DateTime(
       start.year,
       start.month,
@@ -801,9 +1007,10 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
         when m == minute && identical(s, site)) {
       return (dawn, dark);
     }
-    final darkAt = darkStart(site, minute.toUtc());
-    final dawn = nightEnd(site, darkAt ?? minute.toUtc())?.toLocal();
-    final dark = darkAt == null && dawn != null;
+    final span = restOfNightSpan(site, minute);
+    final dawn = span?.to.toLocal();
+    // Dark already: the span then starts at [minute] itself, a whole minute.
+    final dark = span?.from.isAtSameMomentAs(minute) ?? false;
     _night = (minute, site, dawn, dark);
     return (dawn, dark);
   }
@@ -818,20 +1025,31 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
   @override
   void initState() {
     super.initState();
-    // The rows start from the profile's filters and default exposure.
+    // The rows start from the profile's filters and the recommended sub of each:
+    // this loads the settings behind them.
     final container = ProviderScope.containerOf(context, listen: false);
+    _form = container.read(simpleCoordinatesFormProvider.notifier);
     hydratePlanningSettings(container);
+    // Add target over a run: with nothing picked, the search is what it wants.
+    _finding =
+        widget.editing == null &&
+        container.read(planetariumSelectionProvider) == null &&
+        (container.read(sequenceRunStateProvider).value?.state?.isActive ??
+            false);
+    if (container.read(simpleTypedCoordinatesProvider) case final typed?) {
+      _coordinates = TargetCoordinates(text: typed);
+    }
     // The plan's gain starts from the camera's (an edit, from its target's);
     // after this frame, since a provider can't change while the tree builds.
     final editing = widget.editing;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final targets = container.read(simpleRunProvider).targets;
+      if (mounted && _coordinates != null) _form.open(_coordinates!);
+      container.read(simpleTypedCoordinatesProvider.notifier).set(null);
+      container.read(simpleRunUnframeProvider.notifier).set(false);
       container
           .read(simpleRunGainProvider.notifier)
           .seed(
-            (editing != null && editing < targets.length
-                    ? targets[editing].gain
-                    : null) ??
+            container.read(simpleRunProvider).targetNamed(editing)?.gain ??
                 container.read(exposureControllerProvider).gain,
           );
     });
@@ -840,12 +1058,92 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
   @override
   void dispose() {
     _query.dispose();
+    _searchFocus.dispose();
+    _dropForm();
     super.dispose();
+  }
+
+  late final SimpleCoordinatesForm _form;
+
+  /// The form for a target typed as RA and Dec, in place of the lists and the
+  /// search while it is open.
+  TargetCoordinates? _coordinates;
+
+  /// The camera is being turned by hand: the readout, in place of the plan.
+  bool _rotating = false;
+
+  /// Plan my night is open, in place of the plan.
+  bool _nightPlan = false;
+
+  void _typeCoordinates([String? text]) => setState(() {
+    _coordinates?.dispose();
+    final form = _coordinates = TargetCoordinates(text: text);
+    _form.open(form);
+    _suggesting = false;
+  });
+
+  void _closeCoordinates() => setState(_dropForm);
+
+  /// Closes what stands in the plan's place; null with nothing there.
+  VoidCallback? get _closeForm => _rotating
+      ? () => setState(() => _rotating = false)
+      : _nightPlan
+      ? () => setState(() => _nightPlan = false)
+      : _coordinates != null && widget.editing == null
+      ? _closeCoordinates
+      : null;
+
+  void _dropForm() {
+    if (_coordinates case final form?) {
+      _form.closed(form);
+      form.dispose();
+      _coordinates = null;
+    }
+  }
+
+  /// The typed position is the target at once, as a picked row is, and the
+  /// sky behind the sheet goes there.
+  void _useCoordinates() {
+    final at = _coordinates?.j2000;
+    if (at == null) return;
+    final t = _coordinates!.targetAt(at);
+    FocusManager.instance.primaryFocus?.unfocus();
+    ref
+        .read(planetariumSelectionProvider.notifier)
+        .set(
+          simplePickDso(
+            ref,
+            PlanningDso(
+              id: t.name,
+              name: t.name,
+              type: '',
+              magnitude: null,
+              raDeg: t.raDegWrapped,
+              decDeg: t.decDeg,
+            ),
+            typed: true,
+          ),
+        );
+    widget.onShowSky();
+    ref.read(planetariumCommandProvider.notifier).send({
+      'type': 'goto',
+      'ra': t.raDeg,
+      'dec': t.decDeg,
+      'name': t.name,
+      'place': true,
+    });
+    unawaited(ref.read(customTargetsProvider.notifier).remember(t));
+    _closeCoordinates();
   }
 
   void _search() {
     final q = _query.text.trim();
     if (q.isEmpty) return;
+    if (looksLikeCoordinates(q)) {
+      _query.clear();
+      _typeCoordinates(q);
+      return;
+    }
     widget.onShowSky();
     ref.read(planetariumSearchProvider.notifier).search(q);
     setState(() => _suggesting = false);
@@ -859,101 +1157,143 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
   Widget build(BuildContext context) {
     final run = ref.watch(simpleRunProvider);
     final info = ref.watch(sequenceRunStateProvider).value;
-    return SimplePanel(
-      padding: const EdgeInsets.all(18),
-      // A short window scrolls the sheet rather than cutting it.
-      child: SingleChildScrollView(
-        child: simpleRunPhase(run, info) == SimpleRunPhase.done
-            ? SizedBox(
-                width: 400,
-                child: _NightDone(
-                  run: run,
-                  info: info!,
-                ),
-              )
-            : _plan(run),
-      ),
-    );
+    // Gone for good once a run has the camera: it must not come back later.
+    if (_rotating && (widget.editing != null || (info?.state?.isActive ?? false))) {
+      _rotating = false;
+    }
+    return simpleRunPhase(run, info) == SimpleRunPhase.done
+        ? _NightDone(run: run, info: info!)
+        : SheetStep(
+            onClose: _closeForm,
+            child: _rotating
+                ? PhoneSheetBody(
+                    children: [
+                      PhoneGroup(
+                        rows: [
+                          PhoneCell(
+                            padding: const EdgeInsets.all(14),
+                            child: RotationAssistPanel(
+                              onClose: () => setState(() => _rotating = false),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  )
+                : _plan(run),
+          );
   }
 
-  /// The picked object's Album Art, as the Sky Map's pick shows it; null
-  /// until the manifest and catalog load, or for an object without Art.
-  AlbumArt? _artOf(PlanetariumSelection sel) {
-    final manifest = ref.watch(albumManifestProvider).value;
-    final catalog = ref.watch(bundledCatalogProvider).value;
-    return manifest == null || catalog == null
-        ? null
-        : skyPickArt(sel.designations, sel.name, catalog, manifest);
-  }
+  List<Widget> _coordinatesForm(TargetCoordinates form) => [
+    Text(context.l10n.coordTitle, style: _head),
+    TargetCoordinatesFields(
+      form: form,
+      autofocus: form.ra.text.isEmpty,
+      onSubmitted: _useCoordinates,
+      choice: (id, labels, selected, pick) => SimpleSegments<int>(
+        keyPrefix: id,
+        expand: false,
+        options: [for (final (i, label) in labels.indexed) (i, label, '$i')],
+        selected: selected,
+        onPick: pick,
+      ),
+    ),
+    Row(
+      spacing: AraSpace.s8,
+      children: [
+        Expanded(
+          child: OutlinedButton(
+            key: const Key('simple-run-coordinates-cancel'),
+            style: PhoneLook.sidewaysOf(context) ? SideFoot.quiet : null,
+            onPressed: _closeCoordinates,
+            child: Text(context.l10n.planCancel),
+          ),
+        ),
+        Expanded(
+          child: ListenableBuilder(
+            listenable: form,
+            builder: (context, _) => FilledButton(
+              key: const Key('simple-run-coordinates-use'),
+              style: PhoneLook.sidewaysOf(context) ? SideFoot.main : null,
+              onPressed: form.typed == null ? null : _useCoordinates,
+              child: Text(context.l10n.coordUse),
+            ),
+          ),
+        ),
+      ],
+    ),
+  ];
 
   Widget _plan(SimpleRun run) {
     // An edit whose target went (deleted, or the queue ended) plans anew.
-    final editing =
-        widget.editing != null && widget.editing! < run.targets.length
-        ? widget.editing
-        : null;
+    final editing = run.targetNamed(widget.editing);
     ref.listen(planetariumSelectionProvider, (_, next) {
-      if (next != null && _added != null) setState(() => _added = null);
+      if (next != null && (_added != null || _finding)) {
+        setState(() {
+          _added = null;
+          _finding = false;
+        });
+      }
     });
+    // Typed in the strip's search while the sheet is up.
+    ref.listen(simpleTypedCoordinatesProvider, (_, typed) {
+      if (typed == null) return;
+      _typeCoordinates(typed);
+      ref.read(simpleTypedCoordinatesProvider.notifier).set(null);
+    });
+    final typing = editing == null ? _coordinates : null;
     final sel = ref.watch(planetariumSelectionProvider);
     final steps = ref.watch(simpleRunPlanProvider);
     final plan = ref.read(simpleRunPlanProvider.notifier);
-    final filters = ref.watch(filterSetProvider).value?.filters ?? const [];
+    ref.watch(filterSetProvider);
+    final filters =
+        ref.read(filterSetProvider.notifier).saved?.filters ?? const [];
     final seconds = steps.fold(
       0.0,
       (t, s) => t + s.exposureSeconds * s.frameCount,
     );
-    final k =
-        ref.watch(skyModelCalibrationProvider).value?.appliedK ?? const {};
-    final suggested = [
+    // An edit's own place, not that of what is picked in the sky.
+    final subFor = editing == null
+        ? ref.watch(simpleSuggestedSubProvider)
+        : (String filterName) => ref
+              .watch(suggestedSubInputsProvider)
+              .of(
+                filterName: filterName,
+                raDeg: editing.raDeg,
+                decDeg: editing.decDeg,
+              );
+    final subs = <SubLengthRow>[
       for (final s in steps)
-        sel == null
-            ? s.exposureSeconds
-            : suggestedSubSeconds(
-                ref,
-                // The unnamed row (no filter choice) is the set's one filter.
-                filterName: s.filterName.isEmpty
-                    ? filters.firstOrNull?.name ?? ''
-                    : s.filterName,
-                raDeg: sel.raJ2000Hours * 15,
-                decDeg: sel.decJ2000Deg,
-                defaultExposure:
-                    (ref.watch(imagingDefaultsProvider).value ??
-                                const ImagingDefaults())
-                            .defaultExposure
-                            .inMilliseconds /
-                        1000,
-                skyCalibrationK: k,
-              ),
-    ];
-    final hint = simpleRunSuggestion(steps, suggested);
-    Duration dur(double s) => Duration(milliseconds: (s * 1000).round());
-    // The filter column fits the longest name ("L-eXtreme"); the tiles share
-    // what's left.
-    final nameStyle = kSimpleText.copyWith(fontWeight: FontWeight.w600);
-    double widthOf(String name) {
-      final painter = TextPainter(
-        text: TextSpan(
-          text: name,
-          style: DefaultTextStyle.of(context).style.merge(nameStyle),
+        (
+          filterName: s.filterName,
+          seconds: s.exposureSeconds,
+          suggested: subFor(s.filterName),
         ),
-        textDirection: TextDirection.ltr,
-        textScaler: MediaQuery.textScalerOf(context),
-      )..layout();
-      final w = painter.width.ceilToDouble();
-      painter.dispose();
-      return w;
-    }
-
-    final nameWidth = steps
-        .map((s) => widthOf(s.filterName))
-        .fold(32.0, math.max);
+    ];
+    // Null: nothing to recommend from, so the row's own length is as good.
+    final suggested = [
+      for (final s in subs)
+        s.suggested.recommended ? s.suggested.seconds : null,
+    ];
+    final subNotes = [
+      ?typicalCameraNote(context.l10n, subs),
+      ...subLengthNotes(context.l10n, subs),
+    ];
+    Color noteColor(SubLengthNote note) =>
+        note.fit == null ? AraColors.textSecondary : AraColors.accentBusy;
+    final hint = simpleRunSuggestion(context.l10n, steps, suggested);
+    Duration dur(double s) => Duration(milliseconds: (s * 1000).round());
     // Below the horizon it can be queued, not started; while imaging the
     // sheet only adds (the shutter has the run).
     final imaging =
         ref.watch(sequenceRunStateProvider).value?.state?.isActive ?? false;
-    final off = sel == null || sel.belowHorizon || run.busy || imaging;
-    // Preflight's plan step only queues; its green button moves on (or, with
+    final off =
+        sel == null ||
+        typing != null ||
+        sel.belowHorizon ||
+        run.busy ||
+        imaging;
+    // Preflight's plan step only queues; its start button moves on (or, with
     // focus and polar alignment done, starts imaging).
     final inPreflight = ref.watch(simplePreflightProvider) == SimplePreflightStep.plan;
     final preflightNext = inPreflight
@@ -962,9 +1302,18 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
     final now = ref.watch(clockProvider)();
     final dark = ref.watch(simpleDarkStartProvider);
     final canSchedule = ref.watch(simpleScheduleAllowedProvider);
-    final startAt = _startNow || !canSchedule ? null : _pickedStart ?? dark;
-    final queueOff = sel == null || sel.neverRises || run.busy;
-    final best = (ref.watch(tonightsBestProvider).value ?? const [])
+    // A start time the list came back with from the rig.
+    final kept = run.startAt != null && run.startAt!.isAfter(now)
+        ? run.startAt
+        : null;
+    final startAt = _startNow || !canSchedule
+        ? null
+        : _pickedStart ?? kept ?? dark;
+    final queueOff =
+        sel == null || typing != null || sel.neverRises || run.busy;
+    final best = oneRowPerTarget(
+      ref.watch(tonightsBestProvider).value ?? const [],
+    )
         .where((o) => o.maxAltitudeDeg > 0)
         .take(4)
         .toList();
@@ -985,12 +1334,15 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
           _ => r.name,
         },
     ];
-    final site = ref.watch(siteSettingsProvider).value ?? const SiteSettings();
+    final site = ref.watch(siteSettingsProvider).value;
     final span = ref.watch(simpleRestOfNightProvider);
-    // Null: unknown (no site set, or no night ahead), never zero hours.
-    double? hoursOf(double raDeg, double decDeg) =>
-        span == null ? null : hoursAboveInSpan(span, raDeg, decDeg, site);
-    final siteSet = site.latitudeDeg != 0 || site.longitudeDeg != 0;
+    // Null: unknown (no site set or loaded, or no night ahead), never zero
+    // hours.
+    double? hoursOf(double raDeg, double decDeg) => span == null || site == null
+        ? null
+        : hoursAboveInSpan(span, raDeg, decDeg, site, floorDeg: kRankMinAltDeg);
+    final siteSet =
+        site != null && (site.latitudeDeg != 0 || site.longitudeDeg != 0);
     final selHours = sel == null
         ? null
         : hoursOf(sel.raJ2000Hours * 15, sel.decJ2000Deg);
@@ -1001,43 +1353,15 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
             sel.designations.any(
               (d) => designationKey(d) == designationKey(name),
             ));
-    // A wide window puts the lists in a column beside the plan, so the sheet
-    // stays short enough to clear the status pill.
-    final wide =
-        (best.isNotEmpty || recent.isNotEmpty) &&
-        editing == null &&
-        MediaQuery.sizeOf(context).width >= _kTwoColumnWidth;
-    final tileWidth = wide ? _kListsWidth : (400 - AraSpace.s8) / 2;
     final lists = <Widget>[
       // Tonight's best, ranked for the rest of tonight: one tap picks a target.
       if (best.isNotEmpty) ...[
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                context.l10n.planTonightsBest,
-                style: AraText.caption,
-              ),
-            ),
-            if (widget.onSeeAll != null)
-              OutlinedButton(
-                key: const Key('simple-run-best-see-all'),
-                onPressed: widget.onSeeAll,
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(44, 44),
-                ),
-                child: Text(context.l10n.bestSeeAll),
-              ),
-          ],
-        ),
-        Wrap(
-          spacing: AraSpace.s8,
-          runSpacing: AraSpace.s8,
+        PanelHead(context.l10n.planTonightsBest),
+        _Tiles(
           children: [
             for (final o in best)
               _ListTile(
-                key: Key('simple-run-suggestion-${o.name}'),
-                width: tileWidth,
+                key: Key('simple-run-suggestion-${o.id}'),
                 title: objectTitle(o.id, o.aliases, o.name),
                 line: simpleSuggestionLine(context.l10n, o),
                 selected: picked(o.name) || picked(o.id),
@@ -1048,18 +1372,21 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
           ],
         ),
       ],
+      if (best.isNotEmpty && widget.onSeeAll != null)
+        PhoneRow(
+          key: const Key('simple-run-best-see-all'),
+          label: context.l10n.bestSeeAll,
+          onTap: widget.onSeeAll,
+        ),
       // The last targets imaged or searched; one that never clears 30°
       // tonight stays, greyed.
       if (recent.isNotEmpty) ...[
-        Text(context.l10n.planRecent, style: AraText.caption),
-        Wrap(
-          spacing: AraSpace.s8,
-          runSpacing: AraSpace.s8,
+        PanelHead(context.l10n.planRecent),
+        _Tiles(
           children: [
             for (final (i, r) in recent.indexed)
               _ListTile(
                 key: Key('simple-run-recent-$i'),
-                width: tileWidth,
                 title: designationWithName(recentLeads[i], recentRows[i]?.name ?? ''),
                 line: [
                   MaterialLocalizations.of(context)
@@ -1079,66 +1406,74 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
                 ].join(' · '),
                 selected: picked(r.name),
                 greyed: (recentHours[i] ?? 1) <= 0,
-                onTap: () => ref
-                    .read(planetariumSelectionProvider.notifier)
-                    .set(
-                      simplePickDso(
-                        ref,
-                        recentRows[i] ??
-                            PlanningDso(
-                              id: r.name,
-                              name: r.name,
-                              type: '',
-                              magnitude: null,
-                              raDeg: r.raDeg,
-                              decDeg: r.decDeg,
-                            ),
-                        designation: recentLeads[i],
-                      ),
-                    ),
+                onTap: () {
+                  final (dso, typed) = simpleRecentPick(r, recentRows[i]);
+                  ref
+                      .read(planetariumSelectionProvider.notifier)
+                      .set(
+                        simplePickDso(
+                          ref,
+                          dso,
+                          designation: recentLeads[i],
+                          typed: typed,
+                        ),
+                      );
+                },
               ),
           ],
         ),
       ],
     ];
-    final main = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AraSpace.s8,
-      children: [
-        // No title: the chip (or Preflight's step strip) already says Plan
-        // (user, 2026-11-04); editing names the target.
-        if (editing != null)
-          Text(
-            context.l10n.planEditTarget(run.targets[editing].name),
-            style: _head,
-          ),
-        // The picked target, whatever list it came from.
-        if (sel != null && editing == null)
-          _TargetCard(
-            sel: sel,
-            hours: selHours,
-            art: _artOf(sel),
-            onPickInSky: widget.onPickInSky,
-          ),
-        if (!wide && editing == null) ...lists,
+    // Sideways: the picture and two columns, and a small sheet over
+    // them for what a row opens.
+    final side = PhoneLook.sidewaysOf(context);
+    // Upright the search is part of the sheet, sideways a row opens it: a word
+    // that is being typed stays in view as the window turns.
+    if (side && _wasSide == false && editing == null && typing == null &&
+        (_searchFocus.hasFocus ||
+            (sel == null && _query.text.trim().isNotEmpty))) {
+      _finding = true;
+      _over = null;
+    }
+    _wasSide = side;
+    final search = <Widget>[
         // Editing keeps the target: to change it, delete it and add another.
-        if (editing == null) ...[
-          TextField(
+        if (editing == null && typing == null) ...[
+          KeyedSubtree(
+            key: _searchField,
+            child: TextField(
             key: const Key('simple-run-search'),
             controller: _query,
+            focusNode: _searchFocus,
             style: kSimpleText,
+            textAlignVertical: side ? TextAlignVertical.center : null,
             textInputAction: TextInputAction.search,
             onChanged: (_) => setState(() => _suggesting = true),
             onSubmitted: (_) => _search(),
             decoration: InputDecoration(
               hintText: context.l10n.planSearchObjects,
+              isDense: side ? true : null,
+              contentPadding: side ? EdgeInsets.zero : null,
               prefixIcon: const Icon(Icons.search, size: 20),
-              suffixIcon: IconButton(
-                tooltip: context.l10n.planSearch,
-                icon: const Icon(Icons.arrow_forward, size: 20),
-                onPressed: _search,
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // Sideways it is on the row that opens the search.
+                  if (!side)
+                  IconButton(
+                    key: const Key('simple-run-coordinates'),
+                    tooltip: context.l10n.coordOpen,
+                    icon: const Icon(Icons.add_location_alt_outlined, size: 20),
+                    onPressed: _typeCoordinates,
+                  ),
+                  IconButton(
+                    tooltip: context.l10n.planSearch,
+                    icon: const Icon(Icons.arrow_forward, size: 20),
+                    onPressed: _search,
+                  ),
+                ],
               ),
+            ),
             ),
           ),
           // Matching objects as you type; a tap sets the one picked as the target.
@@ -1168,11 +1503,14 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
                   setState(() => _suggesting = false);
                 },
               ),
-          if (sel == null)
+          if (sel == null && !side)
             Row(
               children: [
                 Expanded(
-                  child: Text(context.l10n.planSearchOrPick, style: _dim),
+                  child: Text(
+                    context.l10n.planSearchOrPick,
+                    style: kSimpleText,
+                  ),
                 ),
                 TextButton(
                   key: const Key('simple-run-pick-in-sky'),
@@ -1182,10 +1520,27 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
               ],
             ),
         ],
-        const Divider(height: 1),
+    ];
+    final framing = <Widget>[
+        if (editing != null)
+          _EditedFraming(editing)
+        else if (sel != null && typing == null)
+          _Framing(
+            sel: sel,
+            // Turned by hand before the run: never under one, and not where
+            // a rotator turns the camera itself.
+            onRotate: imaging ? null : () => setState(() => _rotating = true),
+            onOpen: widget.onPickInSky,
+          ),
+    ];
+    final filterLines = <Widget>[
+        // No rows while the imaging defaults are not loaded (ADR 0015: no
+        // client default sub): say so, with Retry.
+        if (steps.isEmpty)
+          SectionNotLoadedRows(imagingDefaultsProvider, padding: EdgeInsets.zero)
         // The filters as chips: a tap adds a row, another takes it out (the
         // last one stays: a run needs something to take).
-        if (steps.first.filterName.isNotEmpty)
+        else if (steps.first.filterName.isNotEmpty)
           Wrap(
             spacing: AraSpace.s8,
             runSpacing: AraSpace.s8,
@@ -1214,47 +1569,29 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
                 ),
             ],
           ),
-        for (var i = 0; i < steps.length; i++)
-          Row(
-            // A tile's list folds out below it: its neighbours stay at the top.
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: AraSpace.s8,
-            children: [
-              SizedBox(
-                width: nameWidth,
-                child: Text(
-                  steps[i].filterName.isEmpty ? '—' : steps[i].filterName,
-                  style: nameStyle,
-                  maxLines: 1,
-                ),
-              ),
-              Expanded(
-                child: SimplePresetTile<Duration>(
+    ];
+    Widget exposure(int i) => SimplePresetTile<Duration>(
                   key: Key('simple-run-exposure-$i'),
                   label: context.l10n.planExposure,
                   value: dur(steps[i].exposureSeconds),
                   // The suggestion is listed, and marked, even off the presets.
                   options: {
                     ...exposurePresets(minSec: 1, maxSec: 0),
-                    dur(suggested[i]),
+                    if (suggested[i] case final s?) dur(s),
                   }.toList()..sort(),
-                  format: (d) => d == dur(suggested[i])
-                      ? context.l10n.planExposureSuggested(formatExposure(d))
-                      : formatExposure(d),
+                  format: (d) => suggested[i] != null && d == dur(suggested[i]!)
+                      ? context.l10n.planExposureSuggested(formatExposure(context.l10n, d))
+                      : formatExposure(context.l10n, d),
                   onSelected: (d) =>
                       plan.setExposure(i, d.inMilliseconds / 1000),
-                ),
-              ),
-              Expanded(
-                child: SimpleCountField(
+                );
+    Widget frames(int i) => SimpleCountField(
                   id: 'simple-run-frames-$i',
                   label: context.l10n.planFrames,
                   value: steps[i].frameCount,
                   onChanged: (n) => plan.setFrames(i, n),
-                ),
-              ),
-            ],
-          ),
+                );
+    final gain =
         // The plan's gain: starts from the camera's; changing it here leaves
         // the camera's alone, and a queued target keeps the one it was made
         // with.
@@ -1264,7 +1601,10 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
               ref.watch(simpleRunGainProvider) ??
               ref.watch(exposureControllerProvider).gain,
           onSet: ref.read(simpleRunGainProvider.notifier).set,
-        ),
+        );
+    // The subs in words: what is suggested in place of the user's own, and
+    // what there is to know about the lengths.
+    final aboutSubs = <Widget>[
         if (hint != null)
           Row(
             children: [
@@ -1273,15 +1613,20 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
               ),
               TextButton(
                 key: const Key('simple-run-use-suggested'),
-                onPressed: () {
-                  for (var i = 0; i < steps.length; i++) {
-                    plan.setExposure(i, suggested[i]);
-                  }
-                },
+                onPressed: () => plan.useSuggested(suggested),
                 child: Text(context.l10n.planUseAll),
               ),
             ],
           ),
+        for (final (i, note) in subNotes.indexed)
+          Text(
+            note.text,
+            key: Key('simple-run-sub-note-$i'),
+            style: kSimpleText.copyWith(color: noteColor(note)),
+          ),
+    ];
+    final totals = <Widget>[
+        ...aboutSubs,
         Row(
           children: [
             Expanded(
@@ -1303,6 +1648,8 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
             key: const Key('simple-run-frames-fit'),
             style: kSimpleText.copyWith(color: AraColors.accentBusy),
           ),
+    ];
+    final notAligned = <Widget>[
         // The full UI asks before Run; here it only warns (a permanent pier
         // or a daytime test runs fine unaligned).
         if (editing == null &&
@@ -1312,59 +1659,18 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
             context.l10n.planNotPolarAligned,
             style: kSimpleText.copyWith(color: AraColors.accentBusy),
           ),
+    ];
+    final news = <Widget>[
         if (_added != null)
           Text(
             _added!,
             style: kSimpleText.copyWith(color: AraColors.accentConnected),
           ),
         if (run.error != null || run.noStorage) _RunError(run),
-        if (editing == null) const _TargetFlats(),
-        if (inPreflight && editing == null)
-          Text(context.l10n.preflightImagingStartsAfter, style: _dim)
-        else if (editing == null && !imaging) ...[
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                startAt == null
-                    ? context.l10n.planStartsNow
-                    : startAt == dark
-                    ? context.l10n.planStartsAtDark(_hhmm(startAt))
-                    : context.l10n.planStartsAt(_hhmm(startAt)),
-                style: _dim,
-              ),
-              if (startAt != null)
-                TextButton(
-                  key: const Key('simple-run-start-now'),
-                  onPressed: () => setState(() {
-                    _startNow = true;
-                    _pickedStart = null;
-                    _picking = false;
-                  }),
-                  child: Text(context.l10n.planStartNowInstead),
-                )
-              else if (dark != null)
-                TextButton(
-                  key: const Key('simple-run-wait-dark'),
-                  onPressed: () => setState(() => _startNow = false),
-                  child: Text(context.l10n.planWaitForDark(_hhmm(dark))),
-                ),
-              if (canSchedule && (startAt == null || startAt == dark))
-                TextButton(
-                  key: const Key('simple-run-pick-time'),
-                  onPressed: () => setState(() {
-                    _picking = true;
-                    _startNow = false;
-                    _pickedStart = simpleNextAt(startAt ?? dark ?? now, now);
-                  }),
-                  child: Text(context.l10n.planPickATime),
-                ),
-            ],
-          ),
-          if (_stopsAtDawn(startAt ?? now) case final dawn?)
-            Text(context.l10n.planStopsAtDawn(_hhmm(dawn)), style: _dim),
-          if (_picking && canSchedule)
-            SizedBox(
+    ];
+    final wheel = !_picking || !canSchedule
+        ? null
+        : SizedBox(
               key: const Key('simple-run-time-picker'),
               height: 132,
               child: SimpleWheelKeys(
@@ -1387,10 +1693,154 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
                       setState(() => _pickedStart = simpleNextAt(t, now)),
                 ),
               ),
+            );
+    final startChoice = SideChoice<int>(
+      id: 'simple-run-start',
+      label: context.l10n.planStartWhen,
+      options: [
+        (0, context.l10n.planStartNowShort, 'now'),
+        if (dark != null && canSchedule)
+          (1, context.l10n.planStartDarkShort, 'dark'),
+        if (canSchedule)
+          (
+            2,
+            startAt == null || startAt == dark
+                ? context.l10n.planStartTimeShort
+                : _hhmm(startAt),
+            'time',
+          ),
+      ],
+      selected: startAt == null
+          ? 0
+          : startAt == dark
+          ? 1
+          : 2,
+      onPick: (when) => setState(() {
+        _startNow = when == 0;
+        _picking = when == 2;
+        _pickedStart = when == 2
+            ? simpleNextAt(startAt ?? dark ?? now, now)
+            : null;
+      }),
+    );
+    final starts = <Widget>[
+        if (inPreflight && editing == null)
+          Text(context.l10n.preflightImagingStartsAfter, style: _dim)
+        else if (editing == null && !imaging) ...[
+          if (canSchedule || startAt != null) startChoice,
+          Text(
+            startAt == null
+                ? context.l10n.planStartsNow
+                : startAt == dark
+                ? context.l10n.planStartsAtDark(_hhmm(startAt))
+                : context.l10n.planStartsAt(_hhmm(startAt)),
+            key: const Key('simple-run-starts'),
+            style: _dim,
+          ),
+          if (_stopsAtDawn(startAt ?? now) case final dawn?)
+            Text(
+              context.l10n.planStopsAtDawn(_hhmm(dawn)),
+              style: kSimpleText,
             ),
+          ?wheel,
         ],
-        if (editing != null)
-          Row(
+    ];
+    // The blue one is the next step: until something is in the queue,
+    // Preflight can only go on by adding to it.
+    final addIsNext = inPreflight && run.sequenceId == null;
+    final (main, quiet) = side
+        ? (SideFoot.main, SideFoot.quiet)
+        : (PhoneFoot.mainColors, PhoneFoot.quietColors);
+    final save = FilledButton(
+      key: const Key('simple-run-save'),
+      style: main,
+      onPressed: run.busy
+          ? null
+          : () async {
+              final ok = await ref
+                  .read(simpleRunProvider.notifier)
+                  .edit(
+                    ref
+                        .read(simpleRunProvider)
+                        .targets
+                        .indexWhere((t) => t.name == editing!.name),
+                    steps,
+                    gain: ref.read(simpleRunGainProvider),
+                    unframe: ref.read(simpleRunUnframeProvider),
+                  );
+              if (ok) widget.onCreated();
+            },
+      child: Text(
+        run.busy ? context.l10n.planSaving : context.l10n.planSave,
+      ),
+    );
+    final queue = FilledButton(
+      key: const Key('simple-run-queue'),
+      style: addIsNext ? main : quiet,
+      onPressed: queueOff
+          ? null
+          : () async {
+              final name = sel.name;
+              final l10n = context.l10n;
+              final ok = await ref
+                  .read(simpleRunProvider.notifier)
+                  .create();
+              if (!ok || !mounted) return;
+              // The sheet stays up for the next pick.
+              final n = ref.read(simpleRunProvider).targets.length;
+              ref
+                  .read(planetariumSelectionProvider.notifier)
+                  .set(null);
+              setState(
+                () => _added = l10n.planTargetAdded(name, n),
+              );
+            },
+      child: Text(
+        context.l10n.planAddToQueue,
+        textAlign: side ? TextAlign.center : null,
+      ),
+    );
+    final start = FilledButton(
+      key: const Key('simple-run-start'),
+      style: main,
+      onPressed: inPreflight
+          ? (run.sequenceId == null || run.busy
+                ? null
+                : ref.read(simplePreflightProvider.notifier).next)
+          : off
+          ? null
+          : () async {
+              final plan = ref.read(simpleRunProvider.notifier);
+              // Not while imaging: Start now only reorders.
+              if (!imaging && !await simpleAskPolarAlign(ref)) {
+                return;
+              }
+              // Upright the question closed this sheet: it starts without it.
+              final ok = await plan.createAndStart(
+                startAt: imaging ? null : startAt,
+              );
+              if (ok && mounted) widget.onCreated();
+            },
+      child: Text(
+        inPreflight
+            ? switch (preflightNext) {
+                SimplePreflightStep.focus => context.l10n.preflightNextFocus,
+                SimplePreflightStep.polarAlign =>
+                  context.l10n.preflightNextPolarAlign,
+                SimplePreflightStep.guide => context.l10n.preflightNextGuide,
+                _ => context.l10n.preflightStartImaging,
+              }
+            : run.busy
+            ? context.l10n.planStarting
+            : startAt != null && !imaging
+            ? context.l10n.planStartAt(_hhmm(startAt))
+            : run.sequenceId != null
+            ? context.l10n.planStartNow
+            : context.l10n.planCreateAndStart,
+      ),
+    );
+    final foot = editing != null
+        ? Row(
             spacing: AraSpace.s8,
             children: [
               Expanded(
@@ -1399,130 +1849,833 @@ class _SimpleRunSheetState extends ConsumerState<SimpleRunSheet> {
                   child: Text(context.l10n.planCancel),
                 ),
               ),
-              Expanded(
-                child: FilledButton(
-                  key: const Key('simple-run-save'),
-                  onPressed: run.busy
-                      ? null
-                      : () async {
-                          final ok = await ref
-                              .read(simpleRunProvider.notifier)
-                              .edit(
-                                editing,
-                                steps,
-                                gain: ref.read(simpleRunGainProvider),
-                              );
-                          if (ok) widget.onCreated();
-                        },
-                  child: Text(
-                    run.busy ? context.l10n.planSaving : context.l10n.planSave,
-                  ),
-                ),
-              ),
+              Expanded(child: save),
             ],
           )
-        else
-          Row(
+        : Row(
             spacing: AraSpace.s8,
             children: [
-              Expanded(
-                // Solid, so it reads beside the green Create and start (user,
-                // 2026-11-04): button-primary is the fill colour.
-                child: FilledButton(
-                  key: const Key('simple-run-queue'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AraColors.buttonPrimary,
-                    foregroundColor: AraColors.selectionFg,
-                  ),
-                  onPressed: queueOff
-                      ? null
-                      : () async {
-                          final name = sel.name;
-                          final l10n = context.l10n;
-                          final ok = await ref
-                              .read(simpleRunProvider.notifier)
-                              .create();
-                          if (!ok || !mounted) return;
-                          // The sheet stays up for the next pick.
-                          final n = ref.read(simpleRunProvider).targets.length;
-                          ref
-                              .read(planetariumSelectionProvider.notifier)
-                              .set(null);
-                          setState(
-                            () => _added = l10n.planTargetAdded(name, n),
-                          );
-                        },
-                  child: Text(context.l10n.planAddToQueue),
+              Expanded(child: queue),
+              Expanded(child: start),
+            ],
+          );
+    if (side && !_nightPlan) {
+      final l10n = context.l10n;
+      void open(_Over? over) => setState(() {
+        _over = over;
+        _finding = false;
+        _suggesting = false;
+      });
+      final finding = editing == null && typing == null && _finding;
+      // Every filter's row at once, as long as they are alike; else a row that
+      // opens them one by one.
+      final lengths = {for (final s in steps) s.exposureSeconds};
+      final counts = {for (final s in steps) s.frameCount};
+      final named = steps.firstOrNull?.filterName.isNotEmpty ?? false;
+      final total = simplePlanTotal(steps);
+      final fit = editing != null || selHours == null
+          ? total
+          : simpleFramesThatFit(steps, selHours);
+      // Said in the foot, where it takes no row's room. Larger text has none
+      // there, and the rows scroll anyway: then it is under the frames.
+      final fitInFoot = MediaQuery.textScalerOf(context).scale(1) <= 1.15;
+      Widget unlike(String label, Iterable<String> values) => PhoneRow(
+        label: label,
+        value: values.join(' · '),
+        onTap: () => open(_Over.filters),
+      );
+      final settings = PhoneGroup(
+        rows: [
+          if (steps.isEmpty)
+            PhoneCell(child: filterLines.first)
+          else ...[
+            if (lengths.length == 1)
+              SideChoice<double>(
+                id: 'simple-run-exposure-0',
+                label: l10n.planSeconds,
+                options: [
+                  for (final s in sideSeconds(lengths.single))
+                    (s, sideSecondsText(l10n, s), sideSecondsText(l10n, s)),
+                ],
+                selected: lengths.single,
+                onPick: (s) {
+                  for (var i = 0; i < steps.length; i++) {
+                    plan.setExposure(i, s);
+                  }
+                },
+              )
+            else
+              unlike(l10n.planSeconds, [
+                for (final s in steps) sideSecondsText(l10n, s.exposureSeconds),
+              ]),
+            if (counts.length == 1)
+              Padding(
+                padding: const EdgeInsets.only(left: 14),
+                child: SimpleCountField(
+                  id: 'simple-run-frames-0',
+                  label: steps.length > 1
+                      ? l10n.planFramesEach
+                      : l10n.planFrames,
+                  value: counts.single,
+                  onChanged: (n) {
+                    for (var i = 0; i < steps.length; i++) {
+                      plan.setFrames(i, n);
+                    }
+                  },
+                ),
+              )
+            else
+              unlike(l10n.planFrames, [
+                for (final s in steps) '${s.frameCount}',
+              ]),
+            if (fit < total && !fitInFoot)
+              PhoneCell(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 6,
+                ),
+                child: Text(
+                  l10n.planFramesFit(fit),
+                  key: const Key('simple-run-frames-fit'),
+                  style: kSimpleUnit.copyWith(color: AraColors.accentBusy),
                 ),
               ),
-              Expanded(
-                child: FilledButton(
-                  key: const Key('simple-run-start'),
-                  style: kSimpleGoStyle,
-                  onPressed: inPreflight
-                      ? (run.sequenceId == null || run.busy
-                            ? null
-                            : ref.read(simplePreflightProvider.notifier).next)
-                      : off
-                      ? null
-                      : () async {
-                          final ok = await ref
-                              .read(simpleRunProvider.notifier)
-                              .createAndStart(
-                                startAt: imaging ? null : startAt,
-                              );
-                          if (ok) widget.onCreated();
-                        },
-                  child: Text(
-                    inPreflight
-                        ? switch (preflightNext) {
-                            SimplePreflightStep.focus => context.l10n.preflightNextFocus,
-                            SimplePreflightStep.polarAlign =>
-                              context.l10n.preflightNextPolarAlign,
-                            SimplePreflightStep.guide => context.l10n.preflightNextGuide,
-                            _ => context.l10n.preflightStartImaging,
-                          }
-                        : run.busy
-                        ? context.l10n.planStarting
-                        : startAt != null && !imaging
-                        ? context.l10n.planStartAt(_hhmm(startAt))
-                        : run.sequenceId != null
-                        ? context.l10n.planStartNow
-                        : context.l10n.planCreateAndStart,
+            if (!fitInFoot)
+              for (final (i, note) in subNotes.indexed)
+                PhoneCell(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 6,
                   ),
+                  child: Text(
+                    note.text,
+                    key: Key('simple-run-sub-line-$i'),
+                    style: kSimpleUnit.copyWith(color: noteColor(note)),
+                  ),
+                ),
+          ],
+          SideGain(
+            id: 'simple-run-gain',
+            value:
+                ref.watch(simpleRunGainProvider) ??
+                ref.watch(exposureControllerProvider).gain,
+            onSet: ref.read(simpleRunGainProvider.notifier).set,
+          ),
+          if (steps.isNotEmpty)
+            PhoneRow(
+              key: const Key('simple-run-filters'),
+              label: !named
+                  ? l10n.planOtherLengths
+                  : steps.length == 1
+                  ? l10n.deviceFilter
+                  : l10n.planFilters,
+              value: named ? sideFilters(steps) : null,
+              onTap: () => open(_Over.filters),
+            ),
+        ],
+      );
+      final queued = run.targets.length;
+      final guides = guiderConfigured(
+        ref.watch(guiderStatusProvider).value,
+        ref.watch(phd2SettingsProvider).value,
+      );
+      final ways = PhoneGroup(
+        rows: [
+          SideRow(
+            key: const Key('simple-run-queue-open'),
+            icon: Icons.notes,
+            label: l10n.planQueue,
+            value: queued == 0
+                ? l10n.planQueueEmpty
+                : l10n.planQueueTargets(queued),
+            short: queued == 0 ? null : '$queued',
+            onTap: () => open(_Over.queue),
+          ),
+          SideRow(
+            key: const Key('simple-night-plan-open'),
+            icon: Icons.event_note_outlined,
+            label: l10n.planMyNight,
+            onTap: () => setState(() {
+              _nightPlan = true;
+              _over = null;
+              _added = null;
+            }),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: SideRow(
+                  key: const Key('simple-run-find'),
+                  icon: Icons.search,
+                  label: l10n.planFindTarget,
+                  chevron: false,
+                  onTap: () => setState(() {
+                    _finding = true;
+                    _over = null;
+                  }),
+                ),
+              ),
+              SizedBox.square(
+                dimension: 44,
+                child: IconButton(
+                  key: const Key('simple-run-coordinates'),
+                  tooltip: l10n.coordOpen,
+                  style: IconButton.styleFrom(
+                    backgroundColor: AraColors.bgInput,
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.all(
+                        Radius.circular(AraRadius.pill),
+                      ),
+                    ),
+                  ),
+                  icon: const Icon(Icons.location_on_outlined, size: 20),
+                  onPressed: _typeCoordinates,
                 ),
               ),
             ],
           ),
-      ],
-    );
-    if (!wide) return SizedBox(width: 400, child: main);
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: AraSpace.s16,
-      children: [
-        SizedBox(
-          width: _kListsWidth,
-          child: Column(
+          SideRow(
+            key: const Key('simple-run-options'),
+            icon: Icons.tune,
+            label: guides || named ? l10n.planGuidingFlats : l10n.planOptions,
+            onTap: () => open(_Over.options),
+          ),
+        ],
+      );
+      final shown = editing == null ? sel : _selectionOf(editing);
+      Widget picture(bool narrow) => ClipRRect(
+        borderRadius: BorderRadius.circular(AraRadius.pill),
+        child: SideTargetPicture(
+          key: Key(
+            shown == null ? 'simple-run-no-target' : 'simple-run-target-card',
+          ),
+          id: 'simple-run-target',
+          sel: shown,
+          words: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AraSpace.s8,
-            children: lists,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (shown == null) ...[
+                if (!narrow) Text(l10n.planSearchOrPick, style: kSimpleText),
+                TextButton(
+                  key: const Key('simple-run-pick-in-sky'),
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.zero,
+                    alignment: Alignment.centerLeft,
+                    foregroundColor: AraColors.linkText,
+                  ),
+                  onPressed: widget.onPickInSky,
+                  child: WholeWords(child: Text(l10n.planPickInSky)),
+                ),
+              ] else
+                Flexible(
+                  child: WholeWords(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SideName(shown.name, size: narrow ? 15 : 18),
+                        if (editing == null)
+                          Text(
+                            [
+                              sel!.belowHorizon || sel.neverRises
+                                  ? simpleTargetStatus(sel, l10n)
+                                  : l10n.planAltitudeUp(
+                                      (sel.altDeg ?? 0).round(),
+                                    ),
+                              if (selHours != null && !narrow)
+                                selHours <= 0
+                                    ? l10n.planNotAbove30
+                                    : l10n.bestHoursLeft(
+                                        l10n.decimal(selHours, 1),
+                                      ),
+                            ].join(' · '),
+                            style: kSimpleUnit.copyWith(
+                              color: AraColors.textPrimary,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
-        SizedBox(width: 400, child: main),
+      );
+      final length = simpleRunShort(seconds);
+      final starts = inPreflight || imaging
+          ? length
+          : startAt == null
+          ? l10n.planFootNow(length)
+          : startAt == dark
+          ? l10n.planFootDark(length)
+          : l10n.planFootAt(length, _hhmm(startAt));
+      final startsStyle = kPhoneText.copyWith(
+        fontWeight: FontWeight.w600,
+        color: AraColors.linkText,
+      );
+      // Whole, and where the buttons leave little room: the warnings first, as
+      // the rest is left out before the words get small.
+      final outside = subNotes.where((n) => n.fit != null);
+      final warnings = <({String text, String short})>[
+        if (fit < total)
+          (
+            text: l10n.planFootFit(fit, total),
+            short: l10n.planFootFitShort(fit, total),
+          ),
+        for (final n in outside) (text: n.text, short: n.short),
+      ];
+      final said = [
+        ...warnings,
+        for (final n in subNotes)
+          if (n.fit == null) (text: n.text, short: n.short),
+      ];
+      final says = fitInFoot && said.isNotEmpty;
+      final shorts = {for (final n in said) n.short}.toList();
+      // The foot's [words], and under them how many frames fit and what there is
+      // to know about the subs: two lines are about as high as the buttons.
+      Widget withNotes(Widget words) => !says
+          ? words
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                words,
+                SideFootLine(
+                  key: Key(
+                    fit < total
+                        ? 'simple-run-frames-fit'
+                        : outside.isNotEmpty
+                        ? 'simple-run-sub-outside'
+                        : 'simple-run-sub-said',
+                  ),
+                  texts: [
+                    [for (final n in said) n.text].join(' · '),
+                    for (var n = shorts.length; n > 1; n--)
+                      shorts.take(n).join(' · '),
+                    // The words of one note, where they do not stand for more.
+                    if (shorts.length > 1) said.first.text,
+                    shorts.first,
+                    // Three buttons: what it is, without the reason.
+                    shorts.first.split(':').first,
+                  ],
+                  style: kSimpleUnit.copyWith(
+                    color: warnings.isEmpty
+                        ? AraColors.textSecondary
+                        : AraColors.accentBusy,
+                  ),
+                ),
+              ],
+            );
+      final note = editing != null
+          ? withNotes(
+              Text(
+                l10n.planEditTarget(editing.name),
+                style: kPhoneText.copyWith(fontWeight: FontWeight.w600),
+              ),
+            )
+          : _added != null
+          ? withNotes(
+              Text(
+                _added!,
+                style: kPhoneText.copyWith(color: AraColors.accentConnected),
+              ),
+            )
+          : InkWell(
+              key: const Key('simple-run-starts-open'),
+              borderRadius: BorderRadius.circular(AraRadius.container),
+              onTap: () => open(_Over.options),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: withNotes(
+                    says
+                        ? SideFootLine(
+                            key: const Key('simple-run-starts'),
+                            texts: ['$starts ›', '$length ›'],
+                            style: startsStyle,
+                          )
+                        : Text(
+                            '$starts ›',
+                            key: const Key('simple-run-starts'),
+                            style: startsStyle,
+                          ),
+                  ),
+                ),
+              ),
+            );
+      final done = FilledButton(
+        key: const Key('side-over-done'),
+        style: SideFoot.main,
+        onPressed: () => open(null),
+        child: Text(l10n.planDone),
+      );
+      final sheet = typing != null
+          ? SideOver(
+              title: l10n.coordTitle,
+              width: 540,
+              onClose: _closeCoordinates,
+              foot: _coordinatesForm(typing).last,
+              children: [
+                PhoneCell(
+                  // Lower fields: over a keyboard the name and the position are
+                  // in view together.
+                  child: Theme(
+                    data: Theme.of(context).copyWith(
+                      inputDecorationTheme: Theme.of(context)
+                          .inputDecorationTheme
+                          .copyWith(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 3,
+                            ),
+                            constraints: const BoxConstraints(minHeight: 44),
+                          ),
+                    ),
+                    child: _coordinatesForm(typing)[1],
+                  ),
+                ),
+              ],
+            )
+          : finding
+          ? SideOver(
+              field: search.first,
+              action: TextButton(
+                key: const Key('simple-run-pick-in-sky'),
+                onPressed: widget.onPickInSky,
+                child: Text(l10n.planPickInSky),
+              ),
+              width: 660,
+              columns: best.isNotEmpty && recent.isNotEmpty ? 2 : 1,
+              onClose: () => open(null),
+              children: [
+                if (_suggesting && search.length > 1)
+                  PhoneGroup(rows: search.skip(1).toList())
+                else
+                  ...lists,
+              ],
+            )
+          : switch (_over) {
+              _Over.queue when editing == null => _SideQueue(
+                onEdit: (i) {
+                  setState(() => _over = null);
+                  widget.onEdit?.call(i);
+                },
+                onAdd: () => setState(() {
+                  _over = null;
+                  _finding = true;
+                }),
+                onClose: () => open(null),
+              ),
+              _Over.filters when steps.isNotEmpty => SideOver(
+                title: named ? l10n.planFilters : l10n.planExposure,
+                about: '${l10n.planFrameCount(simplePlanTotal(steps))} · $length',
+                width: 560,
+                columns: 2,
+                onClose: () => open(null),
+                foot: done,
+                lead: named ? filterLines.first : null,
+                children: [
+                  for (var i = 0; i < steps.length; i++) ...[
+                    if (named)
+                      PanelHead(steps[i].filterName)
+                    else
+                      const Divider(),
+                    exposure(i),
+                    frames(i),
+                  ],
+                  if (aboutSubs.isNotEmpty) const Divider(),
+                  for (final line in aboutSubs) PhoneCell(child: line),
+                ],
+              ),
+              _Over.options when editing == null => SideOver(
+                title: l10n.planOptions,
+                width: 560,
+                columns: 2,
+                onClose: () => open(null),
+                foot: done,
+                children: [
+                  PhoneGroup(
+                    rows: [
+                      if (inPreflight)
+                        PhoneNote(l10n.preflightImagingStartsAfter)
+                      else if (!imaging) ...[
+                        startChoice,
+                        ?wheel,
+                        if (_stopsAtDawn(startAt ?? now) case final dawn?)
+                          PhoneRow(label: l10n.planStopsAtDawn(_hhmm(dawn))),
+                      ],
+                      const _TargetGuiding(),
+                    ],
+                  ),
+                  PhoneGroup(
+                    rows: [
+                      const _TargetFlats(),
+                      ...framing,
+                      if (ref.watch(
+                        simpleLiveStackProvider.select(simpleLiveStackRowShown),
+                      ))
+                        const PhoneCell(child: SimpleLiveStackRow()),
+                    ],
+                  ),
+                ],
+              ),
+              _ => null,
+            };
+      final edited = editing?.positionAngleDeg != null;
+      return SideLayout(
+        share: 0.26,
+        top: [
+          if (run.error != null || run.noStorage)
+            PhoneGroup(rows: [PhoneCell(child: _RunError(run))]),
+        ],
+        picture: picture,
+        columns: [
+          // Large text: the foot has room for the buttons alone.
+          if (SideFoot.large(context)) note,
+          if (editing == null)
+            ways
+          else if (edited)
+            PhoneGroup(rows: framing),
+          settings,
+        ],
+        flex: editing == null || edited ? const [10, 13] : const [1],
+        over: sheet,
+        onCloseOver: typing != null ? _closeCoordinates : () => open(null),
+        foot: SideFoot(
+          note: note,
+          buttons: editing != null
+              ? [
+                  FilledButton(
+                    style: SideFoot.quiet,
+                    onPressed: widget.onCreated,
+                    child: Text(l10n.planCancel),
+                  ),
+                  save,
+                ]
+              : [
+                  if (inPreflight)
+                    FilledButton(
+                      key: const Key('preflight-skip'),
+                      style: SideFoot.quiet,
+                      onPressed: ref
+                          .read(simplePreflightProvider.notifier)
+                          .next,
+                      child: Text(l10n.simplePreflightSkip),
+                    ),
+                  queue,
+                  start,
+                ],
+        ),
+      );
+    }
+    if (!_nightPlan) {
+      final finding =
+          editing == null && typing == null && (_finding || sel == null);
+      return PhoneSheetBody(
+        foot: foot,
+        children: phoneGroups([
+          for (final line in [...notAligned, ...news])
+            PhoneGroup(
+              rows: [
+                PhoneCell(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  child: line,
+                ),
+              ],
+            ),
+          // The sheet's own title is "Plan" for an edit too.
+          if (editing != null)
+            PhoneCell(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Semantics(
+                header: true,
+                child: Text(
+                  context.l10n.planEditTarget(editing.name),
+                  style: kPhoneText.copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+          if (typing != null) ..._coordinatesForm(typing),
+          if (editing == null && typing == null)
+            PhoneGroup(
+              rows: [
+                PhoneRow(
+                  key: const Key('simple-night-plan-open'),
+                  leading: const Icon(
+                    Icons.event_note_outlined,
+                    size: 22,
+                    color: AraColors.textSecondary,
+                  ),
+                  label: context.l10n.planMyNight,
+                  onTap: () => setState(() {
+                    _nightPlan = true;
+                    _added = null;
+                  }),
+                ),
+                if (finding)
+                  ...search.map((line) => PhoneCell(child: line))
+                else
+                  PhoneRow(
+                    key: const Key('simple-run-find'),
+                    leading: const Icon(
+                      Icons.search,
+                      size: 22,
+                      color: AraColors.textSecondary,
+                    ),
+                    label: context.l10n.planFindTarget,
+                    onTap: () => setState(() => _finding = true),
+                  ),
+              ],
+            ),
+          if (finding) ...lists,
+          if (sel != null && editing == null && typing == null)
+            PhoneCell(
+              padding: const EdgeInsets.fromLTRB(14, 8, 2, 8),
+              child: _TargetCard(
+                sel: sel,
+                hours: selHours,
+                onPickInSky: widget.onPickInSky,
+              ),
+            )
+          else
+            const Divider(),
+          ...framing,
+          ...filterLines,
+          for (var i = 0; i < steps.length; i++) ...[
+            if (steps[i].filterName.isNotEmpty) PanelHead(steps[i].filterName),
+            exposure(i),
+            frames(i),
+          ],
+          if (steps.firstOrNull?.filterName.isNotEmpty ?? false) const Divider(),
+          gain,
+          for (final line in totals) PhoneCell(child: line),
+          if (editing == null) ...const [
+            PhoneLoose(child: _TargetFlats()),
+            PhoneLoose(child: _TargetGuiding()),
+          ],
+          const Divider(),
+          for (final line in starts)
+            PhoneCell(
+              // The dawn line comes and goes before the wheel, which must keep
+              // its turn and the keyboard.
+              key: line == wheel ? const Key('simple-run-time-row') : null,
+              padding: line == startChoice
+                  ? EdgeInsets.zero
+                  : const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: line,
+            ),
+        ]),
+      );
+    }
+    // Plan my night in place of the plan while it is open.
+    return SimpleNightPlanForm(
+      onClose: () => setState(() => _nightPlan = false),
+      onAdded: (names, firstStartUtc) => setState(() {
+        _nightPlan = false;
+        _added = context.l10n.planTargetAdded(
+          names.join(', '),
+          ref.read(simpleRunProvider).targets.length,
+        );
+        // The queue starts when the first slot does.
+        _startNow = false;
+        _picking = false;
+        _pickedStart = simpleNextAt(firstStartUtc.toLocal(), DateTime.now());
+      }),
+    );
+  }
+}
+
+/// A framed target's row: its camera angle, whether the frame sits off the
+/// target, and the way back to centered at any angle (#1899).
+class _FramingRow extends StatelessWidget {
+  const _FramingRow({
+    required this.angleDeg,
+    required this.offCenter,
+    required this.onClear,
+    this.onRotate,
+    this.onOpen,
+    this.byHand = false,
+  });
+
+  /// No rotator is connected: the run asks for the camera to be turned (#2344).
+  final bool byHand;
+
+  /// Opens the Sky Map on the frame; null where it can't.
+  final VoidCallback? onOpen;
+
+  final double angleDeg;
+  final bool offCenter;
+
+  /// Null for a target whose own place is not known.
+  final VoidCallback? onClear;
+
+  /// Turning the camera to the angle by hand; null for no button.
+  final VoidCallback? onRotate;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final angle = angleDeg.toStringAsFixed(0);
+    final framing = offCenter
+        ? l10n.planFramingOffCenter(angle)
+        : l10n.planFraming(angle);
+    final line = byHand ? l10n.planFramingByHand(framing) : framing;
+    if (PhoneLook.sidewaysOf(context)) {
+      return PhoneLines(
+        key: const Key('simple-run-framing'),
+        line: true,
+        children: [
+          PhoneRow(label: line, onTap: onOpen),
+          if (onRotate != null)
+            PhoneRow(
+              key: const Key('simple-run-rotate'),
+              label: l10n.planRotateCamera,
+              onTap: onRotate,
+            ),
+          if (onClear != null)
+            PhoneRow(
+              key: const Key('simple-run-framing-clear'),
+              label: l10n.planFramingClear,
+              chevron: false,
+              onTap: onClear,
+            ),
+        ],
+      );
+    }
+    return Wrap(
+      key: const Key('simple-run-framing'),
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: AraSpace.s8,
+      children: [
+        Text(line, style: kSimpleText),
+        if (onRotate != null)
+          TextButton.icon(
+            key: const Key('simple-run-rotate'),
+            // White with a chevron, as the row that it is sideways.
+            style: _line.copyWith(
+              iconColor: const WidgetStatePropertyAll(AraColors.textTertiary),
+            ),
+            icon: const Icon(Icons.chevron_right, size: 20),
+            iconAlignment: IconAlignment.end,
+            onPressed: onRotate,
+            label: Text(l10n.planRotateCamera),
+          ),
+        if (onClear != null)
+          TextButton(
+            key: const Key('simple-run-framing-clear'),
+            style: _line,
+            onPressed: onClear,
+            child: Text(l10n.planFramingClear),
+          ),
       ],
     );
   }
 }
 
-/// A target in one of Plan's lists: its name and a line under it; blue when
+/// Whether a frame at ([raDeg], [decDeg]) sits off a target: more than an
+/// arcminute from it. The map follows its box to a few arcseconds.
+bool _offCenter(double raDeg, double decDeg, double ra, double dec) =>
+    math.max(
+      ((raDeg - ra + 540) % 360 - 180).abs() * math.cos(dec * math.pi / 180),
+      (decDeg - dec).abs(),
+    ) >
+    1 / 60;
+
+/// The framing the sky map holds for [sel], as Add to queue will send it;
+/// nothing for a target not framed.
+class _Framing extends ConsumerWidget {
+  const _Framing({required this.sel, required this.onRotate, this.onOpen});
+
+  /// The Sky Map, where a target is framed: a row of its own sideways on a
+  /// phone, framed or not.
+  final VoidCallback? onOpen;
+
+  final PlanetariumSelection sel;
+  final VoidCallback? onRotate;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final f = ref.watch(planFramingProvider);
+    if (!simpleFramingFits(f, sel)) {
+      return PhoneLook.sidewaysOf(context) && onOpen != null
+          ? PhoneRow(
+              key: const Key('simple-run-frame'),
+              label: context.l10n.planFramingRow,
+              value: context.l10n.planFramingCentered,
+              onTap: onOpen,
+            )
+          : const SizedBox.shrink();
+    }
+    final rotator = ref.watch(rotatorProvider).value?.isConnected ?? false;
+    return _FramingRow(
+      byHand: ref.watch(turnsByHandProvider) && f.rotationDeg != 0,
+      angleDeg: f.rotationDeg,
+      offCenter: _offCenter(
+        f.raDeg!,
+        f.decDeg!,
+        sel.raJ2000Hours * 15,
+        sel.decJ2000Deg,
+      ),
+      onRotate: rotator ? null : onRotate,
+      onOpen: onOpen,
+      onClear: () {
+        ref.read(planFramingProvider.notifier).set(PlanFraming.none);
+        ref.read(planetariumCommandProvider.notifier).send({'type': 'frameOff'});
+      },
+    );
+  }
+}
+
+/// The framing of [target], in the queue, until Clear framing is pressed (Save
+/// then drops it); nothing for a target not framed.
+class _EditedFraming extends ConsumerWidget {
+  const _EditedFraming(this.target);
+
+  final SimpleTarget target;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final angle = target.positionAngleDeg;
+    if (angle == null || ref.watch(simpleRunUnframeProvider)) {
+      return const SizedBox.shrink();
+    }
+    return _FramingRow(
+      byHand: ref.watch(turnsByHandProvider) && target.angleChosen,
+      angleDeg: angle,
+      offCenter: _offCenter(
+        target.framingRaDeg ?? target.raDeg,
+        target.framingDecDeg ?? target.decDeg,
+        target.raDeg,
+        target.decDeg,
+      ),
+      onClear: target.placeKnown
+          ? () => ref.read(simpleRunUnframeProvider.notifier).set(true)
+          : null,
+    );
+  }
+}
+
+/// The targets of one of Plan's lists: the lines of its group.
+class _Tiles extends StatelessWidget {
+  const _Tiles({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) =>
+      PhoneLines(line: true, children: children);
+}
+
+/// A target in one of Plan's lists: its name and a line under it; ticked when
 /// picked, its title dimmed when [greyed] (it doesn't rise above 30° tonight).
 class _ListTile extends StatelessWidget {
   const _ListTile({
     super.key,
-    required this.width,
     required this.title,
     required this.line,
     required this.selected,
@@ -1530,7 +2683,6 @@ class _ListTile extends StatelessWidget {
     required this.onTap,
   });
 
-  final double width;
   final String title;
   final String line;
   final bool selected;
@@ -1539,57 +2691,109 @@ class _ListTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final fg = selected ? AraColors.selectionFg : null;
     return Semantics(
       selected: selected,
-      child: SizedBox(
-        width: width,
-        child: Material(
-          color: selected ? AraColors.selectionBg : AraColors.tileFill,
-          borderRadius: BorderRadius.circular(AraRadius.simplePanel),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(AraRadius.simplePanel),
-            onTap: onTap,
-            // 52 px at 1x, growing with the user's text size.
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 52),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: kSimpleText.copyWith(
-                        fontWeight: FontWeight.w600,
-                        // White on the blue reads at 4.6:1; greyed is
-                        // textSecondary (4.7:1 on a tile).
-                        color: fg ?? (greyed ? AraColors.textSecondary : null),
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    Text(
-                      line,
-                      style: _dim.copyWith(
-                        fontSize: AraFontSize.simpleCaption,
-                        color: fg,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
+      child: InkWell(
+        onTap: onTap,
+        child: PhoneRow(
+          label: title,
+          sub: line,
+          dim: greyed,
+          trailing: selected
+              ? const Padding(
+                  padding: EdgeInsets.only(right: AraSpace.s8),
+                  child: Icon(
+                    Icons.check,
+                    size: 20,
+                    color: AraColors.linkText,
+                  ),
+                )
+              : null,
         ),
       ),
     );
+  }
+}
+
+/// A target's picture, [size] square: its Album Art, else the survey's cutout,
+/// else a drawn placeholder. Decorative: the name beside it says it all.
+class SimpleTargetPicture extends ConsumerWidget {
+  const SimpleTargetPicture({
+    super.key,
+    required this.sel,
+    this.size = 40,
+    required this.id,
+  });
+
+  final PlanetariumSelection sel;
+  final double size;
+
+  /// Names the keys: '[id]-art', '[id]-survey'.
+  final String id;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final manifest = ref.watch(albumManifestProvider).value;
+    final catalog = ref.watch(bundledCatalogProvider).value;
+    // Null until the manifest and catalog load, or for an object without Art.
+    final art = manifest == null || catalog == null
+        ? null
+        : skyPickArt(sel.designations, sel.name, catalog, manifest);
+    if (art != null) {
+      return simpleArtCredit(
+              context,
+              art,
+              Key('$id-art-credit'),
+              ExcludeSemantics(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(AraRadius.simplePanel),
+                  child: ColoredBox(
+                    color: AraColors.albumArtBackdrop,
+                    child: Image.asset(
+                      art.asset!,
+                      key: Key('$id-art'),
+                      width: size,
+                      height: size,
+                      fit: BoxFit.cover,
+                      cacheWidth: (size * 3).round(), // 3x (iPad)
+                      errorBuilder: (_, _, _) =>
+                          SizedBox(width: size, height: size),
+                    ),
+                  ),
+                ),
+              ),
+            );
+    }
+                final survey = surveyPicture(ref, sel);
+                return survey != null
+                    ? SurveyThumb(
+                        key: Key('$id-survey'),
+                        bytes: survey,
+                        size: size,
+                        radius: AraRadius.simplePanel,
+                      )
+                    : ExcludeSemantics(
+                        child: Container(
+                          width: size,
+                          height: size,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(
+                              AraRadius.simplePanel,
+                            ),
+                            gradient: const RadialGradient(
+                              colors: [
+                                AraColors.targetArtGlow,
+                                AraColors.targetArtNight,
+                              ],
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.auto_awesome,
+                            size: size / 2,
+                            color: AraColors.textTertiary,
+                          ),
+                        ),
+                      );
   }
 }
 
@@ -1599,15 +2803,12 @@ class _TargetCard extends StatelessWidget {
   const _TargetCard({
     required this.sel,
     required this.hours,
-    required this.art,
     required this.onPickInSky,
   });
 
   final PlanetariumSelection sel;
   final double? hours;
 
-  /// The object's Album Art, null for none (the drawn placeholder stands in).
-  final AlbumArt? art;
   final VoidCallback onPickInSky;
 
   @override
@@ -1622,78 +2823,26 @@ class _TargetCard extends StatelessWidget {
       if (hours != null)
         hours <= 0
             ? l.planNotAbove30
-            : l.planHoursLeft(hours.toStringAsFixed(1)),
+            : l.planHoursLeft(l.decimal(hours, 1)),
     ].join(' · ');
-    return Container(
+    final pick = TextButton(
+      key: const Key('simple-run-pick-in-sky'),
+      onPressed: onPickInSky,
+      // linkText pinned on the card, not left to the TextButton theme.
+      style: TextButton.styleFrom(foregroundColor: AraColors.linkText),
+      child: Text(l.planPickInSky),
+    );
+    return KeyedSubtree(
       key: const Key('simple-run-target-card'),
-      padding: const EdgeInsets.only(left: AraSpace.s8),
-      decoration: BoxDecoration(
-        // 25 %: textPrimary reads at 7.9:1 and linkText at 4.7:1 on it over
-        // a bright frame (at 32 % linkText fell to 4.4:1).
-        color: AraColors.selectionTint,
-        borderRadius: BorderRadius.circular(AraRadius.simplePanel),
-      ),
-      child: Row(
+      child: LayoutBuilder(builder: (context, box) {
+        // Large text on a very small phone: beside the button the name would
+        // have no room.
+        final under =
+            box.maxWidth < MediaQuery.textScalerOf(context).scale(150);
+        return Row(
         spacing: AraSpace.s8,
         children: [
-          // Decorative: the name beside it says it all.
-          if (art case final art?)
-            simpleArtCredit(
-              context,
-              art,
-              const Key('simple-run-target-art-credit'),
-              ExcludeSemantics(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(AraRadius.simplePanel),
-                  child: ColoredBox(
-                    color: AraColors.albumArtBackdrop,
-                    child: Image.asset(
-                      art.asset!,
-                      key: const Key('simple-run-target-art'),
-                      width: 40,
-                      height: 40,
-                      fit: BoxFit.cover,
-                      cacheWidth: 120, // 3x of 40 px (iPad)
-                      errorBuilder: (_, _, _) =>
-                          const SizedBox(width: 40, height: 40),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          else
-            // No Art: the survey cutout when there is one, else the drawn
-            // placeholder.
-            Consumer(
-              builder: (context, ref, _) {
-                final survey = surveyPicture(ref, sel);
-                return survey != null
-                    ? SurveyThumb(
-                        key: const Key('simple-run-target-survey'),
-                        bytes: survey,
-                        size: 40,
-                        radius: AraRadius.simplePanel,
-                      )
-                    : ExcludeSemantics(
-                        child: Container(
-                          width: 40,
-                          height: 40,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(
-                              AraRadius.simplePanel,
-                            ),
-                            gradient: const RadialGradient(
-                              colors: [
-                                AraColors.targetArtGlow,
-                                AraColors.targetArtNight,
-                              ],
-                            ),
-                          ),
-                          child: const Icon(Icons.auto_awesome, size: 20),
-                        ),
-                      );
-              },
-            ),
+          SimpleTargetPicture(sel: sel, id: 'simple-run-target'),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1709,21 +2858,15 @@ class _TargetCard extends StatelessWidget {
                   ),
                   style: kSimpleText.copyWith(fontWeight: FontWeight.w600),
                 ),
-                // textPrimary: textSecondary reads only 4:1 on the tint.
                 Text(status, style: kSimpleText),
+                if (under) pick,
               ],
             ),
           ),
-          TextButton(
-            key: const Key('simple-run-pick-in-sky'),
-            onPressed: onPickInSky,
-            // linkText pinned on the card, not left to the TextButton theme:
-            // 4.7:1 on the tint.
-            style: TextButton.styleFrom(foregroundColor: AraColors.linkText),
-            child: Text(l.planPickInSky),
-          ),
+          if (!under) pick,
         ],
-      ),
+      );
+      }),
     );
   }
 }
@@ -1731,22 +2874,165 @@ class _TargetCard extends StatelessWidget {
 /// The sheet's QUEUE: each target with its tag, frames done of its total and
 /// time left, and × for one that hasn't started.
 class _QueueList extends ConsumerWidget {
-  const _QueueList({required this.run, required this.onEdit});
+  const _QueueList({required this.run, required this.onEdit, this.moving});
   final SimpleRun run;
+
+  /// Sideways on a phone, over the plan: rows with a picture, and only while
+  /// true the handle that moves a target and the × that removes it. Null: the
+  /// list as it is everywhere else.
+  final bool? moving;
 
   /// A target that hasn't started, tapped: edit its rows.
   final ValueChanged<int> onEdit;
+
+  /// A row over the plan of a sideways phone: the picture, what it takes, and
+  /// when it comes.
+  Widget _sideRow(
+    BuildContext context,
+    int i,
+    SimpleTarget t, {
+    required int got,
+    required double left,
+    required String when,
+    required bool turn,
+    required VoidCallback? onEdit,
+    required VoidCallback? onRemove,
+  }) {
+    final l10n = context.l10n;
+    final total = simplePlanTotal(t.steps);
+    final filters = sideFilters(t.steps);
+    final takes = [
+      run.started
+          ? l10n.planCountOf(got, total)
+          : t.steps.length == 1
+          ? l10n.nightPlanFrames(
+              total,
+              '${sideSecondsText(l10n, t.steps.single.exposureSeconds)} s',
+            )
+          : l10n.planFrameCount(total),
+      if (filters.isNotEmpty) filters,
+      if (t.positionAngleDeg case final angle?)
+        turn ? l10n.planTurnTo('${angle.round()}') : '${angle.round()}°',
+      if (!t.guide) l10n.planNotGuided,
+    ].join(' · ');
+    final row = ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 60),
+      child: Row(
+        children: [
+          if (moving! && onEdit != null)
+            ReorderableDragStartListener(
+              index: i,
+              child: Semantics(
+                label: l10n.planMoveTarget(t.name),
+                child: const SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: Icon(
+                    Icons.drag_indicator,
+                    size: 20,
+                    color: AraColors.textSecondary,
+                  ),
+                ),
+              ),
+            )
+          else
+            const SizedBox(width: 7),
+          Expanded(
+            child: InkWell(
+              key: Key('simple-run-edit-$i'),
+              onTap: onEdit,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                child: Row(
+                  spacing: AraSpace.s12,
+                  children: [
+                    SimpleTargetPicture(
+                      sel: _selectionOf(t),
+                      size: 46,
+                      id: 'simple-run-queue-$i',
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            t.name,
+                            style: kPhoneText.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(takes, style: kSimpleUnit),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (moving!)
+            SizedBox(
+              width: 44,
+              height: 44,
+              child: onRemove == null
+                  ? null
+                  : IconButton(
+                      key: Key('simple-run-remove-$i'),
+                      tooltip: l10n.planRemoveFromQueue(t.name),
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: onRemove,
+                    ),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.only(left: AraSpace.s8, right: 14),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    simpleRunShort(left),
+                    style: kPhoneText.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  Text(when, style: kSimpleUnit),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    // The hairline of a [PhoneGroup].
+    return i == 0
+        ? row
+        : DecoratedBox(
+            decoration: const BoxDecoration(
+              border: Border(top: BorderSide(color: AraColors.border)),
+            ),
+            child: row,
+          );
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final info = ref.watch(sequenceRunStateProvider).value;
     final ours = run.started && info?.sequenceId == run.sequenceId;
     final captured = ours ? info?.framesCaptured ?? 0 : 0;
-    final progress = simpleTargetProgress(run.targets, captured);
-    final cur = simpleCurrentTarget(run.targets, captured);
+    final (rows: progress, current: cur) = simpleProgress(
+      run.targets,
+      captured,
+      block: info?.currentBlockName,
+      done: ours ? ref.watch(simplePlanFramesProvider).value : null,
+    );
     final notifier = ref.read(simpleRunProvider.notifier);
     // A target that hasn't started can be edited, removed and moved.
     bool open(int i) => !run.started || i > cur;
+    bool finished(int i) => run.started && i < cur;
+    // #2344 — where the run will ask for the camera to be turned by hand.
+    final turns = ref.watch(turnsByHandProvider)
+        ? cameraTurnsAt([
+            for (final t in run.targets) t.turnToDeg,
+          ]).where(open).toSet()
+        : const <int>{};
     // The Calibration block has no rows to edit and stays last.
     bool editable(int i) => open(i) && !run.targets[i].calibration;
 
@@ -1755,7 +3041,7 @@ class _QueueList extends ConsumerWidget {
       final l10n = context.l10n;
       // Read before the await: this row may be gone when it returns.
       final container = ProviderScope.containerOf(context, listen: false);
-      await notifier.remove(i);
+      if (!await notifier.remove(i)) return; // the rig said why
       if (container.read(simpleRunProvider).sequenceId == null) return;
       container
           .read(simpleMessagesProvider.notifier)
@@ -1763,7 +3049,10 @@ class _QueueList extends ConsumerWidget {
             SimpleMessageKind.result,
             l10n.planTargetRemoved(t.name),
             actions: [
-              SimpleMessageAction(l10n.planUndo, () => notifier.restore(t, i)),
+              // The Flats and the Calibration block can't be put back
+              // ([SimpleRunNotifier.restore]).
+              if (!t.calibration)
+                SimpleMessageAction(l10n.planUndo, () => notifier.restore(t, i)),
             ],
           );
     }
@@ -1775,7 +3064,25 @@ class _QueueList extends ConsumerWidget {
         for (var r = 0; r < t.steps.length; r++)
           (t.steps[r].frameCount - progress[i][r]) * t.steps[r].exposureSeconds,
       ].fold(0.0, (a, b) => a + b);
-      final content = Row(
+      final content = moving != null
+          ? _sideRow(
+              context,
+              i,
+              t,
+              got: got,
+              left: left,
+              when: finished(i)
+                  ? context.l10n.planDone
+                  : i == cur
+                  ? (run.started
+                        ? context.l10n.planQueueNow
+                        : context.l10n.planQueueFirst)
+                  : context.l10n.planQueueThen,
+              turn: turns.contains(i),
+              onEdit: editable(i) ? () => onEdit(i) : null,
+              onRemove: open(i) && !run.busy ? () => remove(i) : null,
+            )
+          : Row(
         spacing: AraSpace.s8,
         children: [
           // A visible handle: dragging it moves the target in the queue.
@@ -1814,9 +3121,11 @@ class _QueueList extends ConsumerWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    '$got / ${simplePlanTotal(t.steps)} · ${simpleRunDuration(left)}',
+                    '$got / ${simplePlanTotal(t.steps)} · ${simpleRunDuration(left)}'
+                    '${t.positionAngleDeg == null ? '' : turns.contains(i) ? ' · ${context.l10n.planTurnTo('${t.positionAngleDeg!.round()}')}' : ' · ${t.positionAngleDeg!.round()}°'}'
+                    '${t.guide ? '' : ' · ${context.l10n.planNotGuided}'}',
                     style: _dim.copyWith(fontSize: AraFontSize.simpleCaption),
-                    maxLines: 1,
+                    maxLines: turns.contains(i) ? 2 : 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ],
@@ -1896,6 +3205,8 @@ class _QueueList extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // Sideways the little sheet's own title says it.
+        if (moving == null)
         Text(
           context.l10n.planQueueHeader(
             run.targets.length,
@@ -1932,6 +3243,18 @@ class _QueueList extends ConsumerWidget {
   }
 }
 
+/// A queued target as a selection, for its picture.
+PlanetariumSelection _selectionOf(SimpleTarget t) => PlanetariumSelection(
+  name: t.name,
+  kind: '',
+  raHours: t.raDeg / 15,
+  decDeg: t.decDeg,
+  raJ2000Hours: t.raDeg / 15,
+  decJ2000Deg: t.decDeg,
+  maxAltDeg: 90,
+  designations: [?t.tag],
+);
+
 /// Why the last call failed; a missing storage disk offers the full UI's
 /// Storage page, where the drive is set up.
 class _RunError extends ConsumerWidget {
@@ -1945,12 +3268,7 @@ class _RunError extends ConsumerWidget {
       // A pre-flight refusal; a rig failure went out as a pill, and only the
       // storage hint stays here.
       if (run.error case final error?)
-        Text(
-          error,
-          style: kSimpleText.copyWith(color: AraColors.errorText),
-          maxLines: 4,
-          overflow: TextOverflow.ellipsis,
-        ),
+        Text(error, style: kSimpleText.copyWith(color: AraColors.errorText)),
       if (run.noStorage)
         TextButton(
           onPressed: () {
@@ -1978,7 +3296,12 @@ class _NightDone extends ConsumerWidget {
     // else the plan-order estimate, which a queue always uses.
     final multi = run.targets.length > 1;
     final filed = multi ? null : runFramesPerFilter(ref, info);
-    final est = simpleTargetProgress(run.targets, info.framesCaptured);
+    final est = simpleProgress(
+      run.targets,
+      info.framesCaptured,
+      block: info.currentBlockName,
+      done: ref.watch(simplePlanFramesProvider).value,
+    ).rows;
     int done(int t, int r) {
       final s = run.targets[t].steps[r];
       if (filed == null) return est[t][r];
@@ -1997,13 +3320,10 @@ class _NightDone extends ConsumerWidget {
     // frame that would end after dawn, so such a run ends up to a sub early (2
     // min more for the client's sun model and the park). A run waiting for
     // dark started in daylight, so its night begins at dark.
-    final site = ref.watch(siteSettingsProvider).value ?? const SiteSettings();
+    final site = ref.watch(siteSettingsProvider).value;
     final dawn = start == null || run.dawnStop == null
         ? null
-        : nightEnd(
-            site,
-            darkStart(site, start.toUtc()) ?? start.toUtc(),
-          );
+        : restOfNightSpan(site, start)?.to;
     final longestSub = run.steps.fold(
       0.0,
       (s, p) => math.max(s, p.exposureSeconds),
@@ -2020,67 +3340,125 @@ class _NightDone extends ConsumerWidget {
             Duration(seconds: longestSub.round()) + const Duration(minutes: 2),
           ),
         );
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AraSpace.s8,
-      children: [
-        Text(context.l10n.planNightDone, style: _head),
+    final said = <Widget>[
+      Text(context.l10n.planNightDone, style: _head),
+      Text(
+        [
+          if (!multi) run.targetName ?? info.currentTargetName ?? '',
+          if (start != null && end != null) ...[
+            '${_hhmm(start)} – ${_hhmm(end)}',
+            simpleRunDuration(end.difference(start).inSeconds.toDouble()),
+          ],
+          if (atDawn) context.l10n.planStoppedAtDawn,
+          if (info.state == SequenceRunState.stopped)
+            context.l10n.planStopped,
+          if (info.state == SequenceRunState.failed) context.l10n.planFailed,
+        ].where((s) => s.isNotEmpty).join(' · '),
+        style: _dim,
+      ),
+      if (stoppedAt != null && stoppedAt.isNotEmpty)
         Text(
-          [
-            if (!multi) run.targetName ?? info.currentTargetName ?? '',
-            if (start != null && end != null) ...[
-              '${_hhmm(start)} – ${_hhmm(end)}',
-              simpleRunDuration(end.difference(start).inSeconds.toDouble()),
-            ],
-            if (atDawn) context.l10n.planStoppedAtDawn,
-            if (info.state == SequenceRunState.stopped)
-              context.l10n.planStopped,
-            if (info.state == SequenceRunState.failed) context.l10n.planFailed,
-          ].where((s) => s.isNotEmpty).join(' · '),
-          style: _dim,
+          context.l10n.planStoppedAt(stoppedAt),
+          style: kSimpleText.copyWith(color: AraColors.errorText),
         ),
-        if (stoppedAt != null && stoppedAt.isNotEmpty)
+      // A step failed (a go-to refused, say): the night is not a clean
+      // finish, and the daemon's reason says what to do.
+      if (simpleRunHadErrors(info.reasonCode)) ...[
+        Text(
+          context.l10n.planSomeStepsFailed,
+          style: kSimpleText.copyWith(color: AraColors.errorText),
+        ),
+        if (info.reasonText case final why? when why.isNotEmpty)
+          Text(why, style: _dim),
+      ],
+    ];
+    final frames = <Widget>[
+      for (var t = 0; t < run.targets.length; t++) ...[
+        if (multi)
           Text(
-            context.l10n.planStoppedAt(stoppedAt),
-            style: kSimpleText.copyWith(color: AraColors.errorText),
+            run.targets[t].name,
+            style: kSimpleText.copyWith(fontWeight: FontWeight.w600),
           ),
-        for (var t = 0; t < run.targets.length; t++) ...[
-          if (multi)
-            Text(
-              run.targets[t].name,
-              style: kSimpleText.copyWith(fontWeight: FontWeight.w600),
-            ),
-          for (var r = 0; r < run.targets[t].steps.length; r++)
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    run.targets[t].steps[r].filterName.isEmpty
-                        ? context.l10n.planFrames
-                        : run.targets[t].steps[r].filterName,
-                    style: _dim,
-                  ),
+        for (var r = 0; r < run.targets[t].steps.length; r++)
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  run.targets[t].steps[r].filterName.isEmpty
+                      ? context.l10n.planFrames
+                      : run.targets[t].steps[r].filterName,
+                  style: _dim,
                 ),
-                Text(
-                  '${done(t, r)} × ${formatExposure(Duration(milliseconds: (run.targets[t].steps[r].exposureSeconds * 1000).round()))}',
-                  style: kSimpleText,
-                ),
-              ],
-            ),
+              ),
+              Text(
+                '${done(t, r)} × ${formatExposure(context.l10n, Duration(milliseconds: (run.targets[t].steps[r].exposureSeconds * 1000).round()))}',
+                style: kSimpleText,
+              ),
+            ],
+          ),
+      ],
+    ];
+    final calibration = <Widget>[
+      if (info.startedUtc case final from?)
+        if (info.completedUtc case final to?)
+          SimpleNightCalibration(startUtc: from, endUtc: to),
+    ];
+    final foot = SimpleNightFoot(
+      startUtc: info.startedUtc,
+      endUtc: info.completedUtc,
+    );
+    if (PhoneLook.sidewaysOf(context)) {
+      Widget card(List<Widget> lines) => PhoneGroup(
+        rows: [
+          PhoneCell(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: PhoneLines(gap: AraSpace.s8, children: lines),
+          ),
         ],
-        if (info.startedUtc case final from?)
-          if (info.completedUtc case final to?)
-            SimpleNightCalibration(startUtc: from, endUtc: to),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton(
-            key: const Key('simple-run-new-plan'),
-            onPressed: ref.read(simpleRunProvider.notifier).newPlan,
-            child: Text(context.l10n.planNewPlan),
+      );
+      final first = run.targets.firstOrNull;
+      return SideLayout(
+        share: 0.26,
+        picture: first == null
+            ? null
+            : (narrow) => ClipRRect(
+                borderRadius: BorderRadius.circular(AraRadius.pill),
+                child: SideTargetPicture(
+                  id: 'simple-run-done',
+                  sel: _selectionOf(first),
+                  words: SideName(first.name, size: narrow ? 15 : 18),
+                ),
+              ),
+        columns: [
+          card(said),
+          PhoneLines(
+            gap: AraSpace.s8,
+            children: [card(frames), if (calibration.isNotEmpty) card(calibration)],
+          ),
+        ],
+        foot: foot,
+      );
+    }
+    final night = PhoneGroup(
+      rows: [
+        PhoneCell(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AraSpace.s8,
+            children: [...said, ...frames, ...calibration],
           ),
         ),
       ],
+    );
+    return LayoutBuilder(
+      // Large text on a very small phone leaves no room for the two buttons
+      // above each other (130): they scroll with the rows then. They come
+      // first, so a row that comes late doesn't move them.
+      builder: (context, room) => room.maxHeight < 130
+          ? PhoneSheetBody(children: [foot, night])
+          : PhoneSheetBody(foot: foot, children: [night]),
     );
   }
 }
@@ -2099,49 +3477,99 @@ class _TargetFlats extends ConsumerWidget {
         if (s.filterName.isNotEmpty) s.filterName,
     ];
     if (filters.isEmpty) return const SizedBox.shrink();
-    return Column(
+    final choice = SimpleSegments<SimpleTargetFlats>(
+      keyPrefix: 'simple-run-flats',
+      group: l10n.planFlats,
+      options: [
+        (SimpleTargetFlats.none, l10n.planFlatsNone, 'none'),
+        (SimpleTargetFlats.afterTarget, l10n.planFlatsAfterTarget, 'after'),
+        (SimpleTargetFlats.endOfNight, l10n.planFlatsEndOfNight, 'end'),
+      ],
+      selected: ref.watch(simpleRunFlatsProvider),
+      onPick: ref.read(simpleRunFlatsProvider.notifier).set,
+    );
+    final hint = ref.watch(simpleRunFlatsProvider) == SimpleTargetFlats.none
+        ? null
+        : l10n.planFlatsHint;
+    // Sideways a row of the options, its choices in a word each.
+    if (PhoneLook.sidewaysOf(context)) {
+      return PhoneLines(
+        key: const Key('simple-run-flats'),
+        children: [
+          SideChoice<SimpleTargetFlats>(
+            id: 'simple-run-flats',
+            label: l10n.planFlats,
+            options: [
+              (SimpleTargetFlats.none, l10n.deviceOff, 'none'),
+              (SimpleTargetFlats.afterTarget, l10n.planFlatsTargetShort, 'after'),
+              (SimpleTargetFlats.endOfNight, l10n.planFlatsEndShort, 'end'),
+            ],
+            selected: ref.watch(simpleRunFlatsProvider),
+            onPick: ref.read(simpleRunFlatsProvider.notifier).set,
+          ),
+          if (hint != null) PhoneNote(hint),
+        ],
+      );
+    }
+    return PhoneGroup(
       key: const Key('simple-run-flats'),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AraSpace.s8,
-      children: [
-        Row(
-          children: [
-            Text(l10n.planFlats, style: kSimpleText),
-            const SizedBox(width: AraSpace.s8),
-            Expanded(
-              child: Text(
-                l10n.planFlatsFor(filters.join(', ')),
-                style: _dim,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-        SimpleSegments<SimpleTargetFlats>(
-          keyPrefix: 'simple-run-flats',
-          group: l10n.planFlats,
-          options: [
-            (SimpleTargetFlats.none, l10n.planFlatsNone, 'none'),
-            (SimpleTargetFlats.afterTarget, l10n.planFlatsAfterTarget, 'after'),
-            (SimpleTargetFlats.endOfNight, l10n.planFlatsEndOfNight, 'end'),
-          ],
-          selected: ref.watch(simpleRunFlatsProvider),
-          onPick: ref.read(simpleRunFlatsProvider.notifier).set,
-        ),
-        if (ref.watch(simpleRunFlatsProvider) != SimpleTargetFlats.none)
-          Text(l10n.planFlatsHint, style: _dim),
+      head: '${l10n.planFlats} · ${l10n.planFlatsFor(filters.join(', '))}',
+      rows: [
+        PhoneCell.choice(child: choice),
+        if (hint != null) PhoneNote(hint),
       ],
     );
   }
 }
 
-/// Plan's queue panel beside the rail (a plan square tapped, or the chip
-/// while imaging): while imaging the target in hand, its frames, when the
+/// Whether the target is imaged with guiding; only on a rig with a guider.
+class _TargetGuiding extends ConsumerWidget {
+  const _TargetGuiding();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (!guiderConfigured(
+      ref.watch(guiderStatusProvider).value,
+      ref.watch(phd2SettingsProvider).value,
+    )) {
+      return const SizedBox.shrink();
+    }
+    final l10n = context.l10n;
+    final on = ref.watch(simpleRunGuideProvider);
+    final rows = [
+      PhoneRow(
+        label: l10n.planGuiding,
+        trailing: PhoneSwitch(
+          id: 'simple-run-guiding',
+          on: on,
+          words: (l10n.deviceOn, l10n.deviceOff),
+          group: l10n.planGuiding,
+          onChanged: ref.read(simpleRunGuideProvider.notifier).set,
+        ),
+      ),
+      if (!on) PhoneNote(l10n.planGuidingOffHint),
+    ];
+    // Sideways a row of the options, in their group.
+    return PhoneLook.sidewaysOf(context)
+        ? PhoneLines(key: const Key('simple-run-guiding'), children: rows)
+        : PhoneGroup(key: const Key('simple-run-guiding'), rows: rows);
+  }
+}
+
+/// Plan's queue panel (a plan square tapped, or the chip while imaging): while imaging the target in hand, its frames, when the
 /// queue ends and a bar per filter; then the queue, where a tap edits a target
 /// that hasn't started and × deletes it; then Add target. The shutter pauses
 /// and, held, stops.
 class SimpleRunPanel extends ConsumerWidget {
-  const SimpleRunPanel({super.key, required this.onAdd, required this.onEdit});
+  const SimpleRunPanel({
+    super.key,
+    required this.onAdd,
+    required this.onEdit,
+    this.onMonitor,
+  });
+
+  /// Sideways on a phone: opens the Monitor page; null for no button.
+  final VoidCallback? onMonitor;
 
   /// Add target: the plan sheet, to queue another.
   final VoidCallback onAdd;
@@ -2155,30 +3583,34 @@ class SimpleRunPanel extends ConsumerWidget {
     final info = ref.watch(sequenceRunStateProvider).value;
     final ours = info?.sequenceId == run.sequenceId && run.targets.isNotEmpty;
     final allCaptured = info?.framesCaptured ?? 0;
-    final cur = ours ? simpleCurrentTarget(run.targets, allCaptured) : 0;
-    final target = ours ? run.targets[cur] : null;
+    final progress = ours
+        ? simpleProgress(
+            run.targets,
+            allCaptured,
+            block: info?.currentBlockName,
+            done: ref.watch(simplePlanFramesProvider).value,
+          )
+        : null;
+    final target = progress == null ? null : run.targets[progress.current];
     final steps = target?.steps ?? const <FilterPlanStep>[];
-    final done = ours
-        ? simpleTargetProgress(run.targets, allCaptured)[cur]
-        : const <int>[];
+    final done = progress?.rows[progress.current] ?? const <int>[];
     final captured = ours ? done.fold(0, (a, b) => a + b) : allCaptured;
     final remaining = info?.estimatedRemainingSeconds;
     final paused = simpleRunPaused(info?.state);
     final mountStopped = ref.watch(simpleMountStoppedProvider);
     final limitReason = ref.watch(simpleMountLimitProvider);
+    // #2344 — the way to the readout once the question was closed.
+    final asked = ref.watch(cameraTurnProvider);
+    final turn = asked?.sequenceId == run.sequenceId ? asked : null;
     final imaging = info?.state?.isActive ?? false;
     final liveStackShown = ref.watch(
       simpleLiveStackProvider.select(simpleLiveStackRowShown),
     );
-    return SimplePanel(
-      padding: const EdgeInsets.all(AraSpace.s16),
-      child: SizedBox(
-        width: 248,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AraSpace.s8,
-          children: [
+    if (imaging && PhoneLook.sidewaysOf(context)) {
+      return _SideRun(onAdd: onAdd, onEdit: onEdit, onMonitor: onMonitor);
+    }
+    return PanelFrame(
+          lines: [
             if (imaging) ...[
               Text(
                 context.l10n.planImagingTarget(
@@ -2202,7 +3634,7 @@ class SimpleRunPanel extends ConsumerWidget {
                   context.l10n.planMountStopped,
                   style: kSimpleText.copyWith(color: AraColors.accentBusy),
                 ),
-              // #2044 — the meridian stop (flip off) paused it.
+              // #2044 — why the mount stopped at the meridian limit.
               if (paused && limitReason != null)
                 Text(
                   limitReason,
@@ -2272,9 +3704,13 @@ class SimpleRunPanel extends ConsumerWidget {
             ],
             // Under the progress, above the queue; also before Start, to set it.
             // Left out while hidden: an empty child would double the 8 px gap.
+            const Divider(),
             if (liveStackShown) const SimpleLiveStackRow(),
-            // One target imaging is the headline; before that it's the way to edit it.
-            if (run.targets.length > 1 || (run.targets.isNotEmpty && !imaging))
+            // One target imaging is the headline; before that it's the way to edit it,
+            // also while another plan runs (#1185).
+            const Divider(),
+            if (run.targets.length > 1 ||
+                (run.targets.isNotEmpty && (!imaging || !ours && !run.started)))
               _QueueList(run: run, onEdit: onEdit),
             if (run.error != null || run.noStorage) _RunError(run),
             if (imaging && paused) ...[
@@ -2282,94 +3718,727 @@ class SimpleRunPanel extends ConsumerWidget {
                 context.l10n.planHintResume,
                 style: _dim.copyWith(fontSize: AraFontSize.simpleCaption),
               ),
+              // Before the first frame Resume centers and checks by itself.
+              if (turn != null) ...[
+                Text(
+                  cameraTurnWords(context.l10n, turn.turn!).ask,
+                  style: kSimpleText.copyWith(color: AraColors.accentBusy),
+                ),
+                TextButton(
+                  key: const Key('simple-run-turn-camera'),
+                  style: _line,
+                  onPressed: () => unawaited(openCameraTurn(context, turn)),
+                  child: Text(context.l10n.planRotateCamera),
+                ),
+              ] else ...[
               TextButton(
+                style: _line,
                 onPressed: () => ref
                     .read(simpleRunProvider.notifier)
                     .resume(recenter: false),
                 child: Text(context.l10n.planResumeWithoutRecenter),
               ),
               TextButton(
+                style: _line,
                 onPressed: () =>
                     ref.read(simpleRunProvider.notifier).resume(refocus: true),
                 child: Text(context.l10n.planRecenterAndRefocus),
               ),
-            ] else if (imaging)
+              ],
+            ] else if (imaging) ...[
               Text(
                 context.l10n.planHintPause,
                 style: _dim.copyWith(fontSize: AraFontSize.simpleCaption),
               ),
-            // The plan alone, not Emergency Stop: asks in place (#1911).
-            if (imaging) _StopPlan(frames: allCaptured),
-            // Solid like the sheet's Add to queue (user, 2026-11-04).
-            FilledButton(
-              key: const Key('simple-run-add'),
-              style: FilledButton.styleFrom(
-                backgroundColor: AraColors.buttonPrimary,
-                foregroundColor: AraColors.selectionFg,
+              // #2172 — the shutter stops the frame in hand; this keeps it.
+              // Not while a pause is on its way, nor with no frame in hand
+              // (the meridian wait).
+              if (!run.pausing && info?.meridianWaitLeft == null)
+                TextButton(
+                  key: const Key('simple-run-pause-after-frame'),
+                  style: _line,
+                  onPressed: run.busy
+                      ? null
+                      : () => ref
+                            .read(simpleRunProvider.notifier)
+                            .pauseAfterFrame(),
+                  child: Text(context.l10n.planPauseAfterFrame),
+                ),
+            ],
+            if (paused && mountStopped) const _VerifyPosition(),
+            // Only while a target (or the flats) is in hand: not in the plan's
+            // own start and end steps.
+            if (imaging && info?.currentBlockName != null)
+              SimpleAskInPlace(
+                // Another target: a question left open was about the last one.
+                key: ValueKey(info!.currentBlockName),
+                id: 'simple-run-skip',
+                label: context.l10n.planSkipTarget,
+                question: context.l10n.planSkipTargetAsk(
+                  info.currentBlockName!,
+                ),
+                confirm: context.l10n.planSkipTargetConfirm,
+                line: true,
+                onConfirm: ref.read(simpleRunProvider.notifier).skipTarget,
               ),
+            // The plan alone, not Emergency Stop: asks in place (#1911).
+            if (imaging)
+              SimpleAskInPlace(
+                id: 'simple-run-stop',
+                label: context.l10n.planStopPlan,
+                question: context.l10n.planStopPlanAsk(allCaptured),
+                confirm: context.l10n.planStopPlanConfirm,
+                stops: true,
+                line: true,
+                onConfirm: ref.read(simpleRunProvider.notifier).stop,
+              ),
+            PanelFoot(child: FilledButton(
+              key: const Key('simple-run-add'),
               onPressed: onAdd,
               child: Text(context.l10n.planAddTarget),
+            )),
+          ],
+    );
+  }
+}
+
+/// The queue over Plan on a phone held sideways. A tap on a row edits it; Edit
+/// shows the handles that move the targets and the crosses that remove them.
+class _SideQueue extends ConsumerStatefulWidget {
+  const _SideQueue({
+    required this.onEdit,
+    required this.onAdd,
+    required this.onClose,
+  });
+
+  final ValueChanged<int> onEdit;
+  final VoidCallback onAdd;
+  final VoidCallback onClose;
+
+  @override
+  ConsumerState<_SideQueue> createState() => _SideQueueState();
+}
+
+class _SideQueueState extends ConsumerState<_SideQueue> {
+  bool _moving = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final run = ref.watch(simpleRunProvider);
+    final n = run.targets.length;
+    return SideOver(
+      title: l10n.planQueue,
+      about: n == 0 ? null : l10n.planQueueTargets(n),
+      width: 340,
+      onClose: widget.onClose,
+      foot: SideFoot(
+        wide: true,
+        buttons: [
+          if (n > 0)
+            FilledButton(
+              key: const Key('simple-run-queue-edit'),
+              style: SideFoot.quiet,
+              onPressed: () => setState(() => _moving = !_moving),
+              child: Text(_moving ? l10n.planDone : l10n.planQueueEdit),
             ),
+          FilledButton(
+            key: const Key('simple-run-queue-add'),
+            style: SideFoot.main,
+            onPressed: widget.onAdd,
+            child: Text(l10n.planAddTarget),
+          ),
+        ],
+      ),
+      children: [
+        PhoneGroup(
+          rows: [
+            if (n == 0)
+              PhoneNote(l10n.planQueueNothing)
+            else
+              _QueueList(
+                run: run,
+                onEdit: widget.onEdit,
+                moving: _moving,
+              ),
           ],
         ),
+      ],
+    );
+  }
+}
+
+/// Plan while it images, on a phone held sideways: the target in hand with its
+/// frames and the time to go on the left, what can be done about it on the
+/// right. The queue opens from the row of the next target.
+class _SideRun extends ConsumerStatefulWidget {
+  const _SideRun({
+    required this.onAdd,
+    required this.onEdit,
+    required this.onMonitor,
+  });
+
+  final VoidCallback onAdd;
+  final ValueChanged<int> onEdit;
+  final VoidCallback? onMonitor;
+
+  @override
+  ConsumerState<_SideRun> createState() => _SideRunState();
+}
+
+class _SideRunState extends ConsumerState<_SideRun> {
+  bool _queue = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final run = ref.watch(simpleRunProvider);
+    final info = ref.watch(sequenceRunStateProvider).value;
+    final notifier = ref.read(simpleRunProvider.notifier);
+    final paused = simpleRunPaused(info?.state);
+    final mountStopped = ref.watch(simpleMountStoppedProvider);
+    final limitReason = ref.watch(simpleMountLimitProvider);
+    // #2344 — the way to the readout once the question was closed.
+    final asked = ref.watch(cameraTurnProvider);
+    final turn = asked?.sequenceId == run.sequenceId ? asked : null;
+    final at = ref.watch(simpleRunAtProvider);
+    final steps = at.target?.steps ?? const <FilterPlanStep>[];
+    final total = simplePlanTotal(steps);
+    final step = steps.isEmpty ? null : steps[_current(steps, at.rows)];
+    final remaining = info?.estimatedRemainingSeconds;
+    final now = DateTime.now();
+    final target = at.target;
+    final name = target?.name ?? info?.currentTargetName ?? '';
+    // What the target in hand still takes, of what the whole queue does.
+    double takes(SimpleTarget t, [List<int>? done]) => [
+      for (final (i, s) in t.steps.indexed)
+        (s.frameCount - (done?[i] ?? 0)) * s.exposureSeconds,
+    ].fold(0.0, (a, b) => a + b);
+    final later = target == null
+        ? const <SimpleTarget>[]
+        : run.targets.sublist(at.index + 1);
+    final next = later.firstOrNull;
+    final here = target == null ? 0.0 : takes(target, at.rows);
+    final all = here + later.fold(0.0, (t, l) => t + takes(l));
+    final nextAt = next == null || remaining == null || all <= 0
+        ? null
+        : now.add(Duration(seconds: (remaining * here / all).round()));
+
+    Widget picture(bool _) => Material(
+      color: AraColors.bgPanel,
+      borderRadius: BorderRadius.circular(AraRadius.pill),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: SideTargetPicture(
+              id: 'simple-run-now',
+              sel: target == null ? null : _selectionOf(target),
+              words: WholeWords(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SideName(name, size: 18),
+                    Text(
+                      [
+                        total == 0
+                            ? l10n.planFrameCount(at.done)
+                            : l10n.planFramesDone(at.done, total),
+                        if (step != null && step.filterName.isNotEmpty)
+                          step.filterName,
+                        if (step != null)
+                          '${sideSecondsText(l10n, step.exposureSeconds)} s',
+                      ].join(' · '),
+                      key: const Key('simple-run-progress'),
+                      style: kSimpleText,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (remaining != null || total > 0) ...[
+            const Divider(height: 1, color: AraColors.border),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, AraSpace.s8, 12, 10),
+              child: Column(
+                spacing: AraSpace.s8,
+                children: [
+                  if (remaining != null)
+                    Row(
+                      spacing: AraSpace.s8,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            l10n.planToGo(simpleRunShort(remaining)),
+                            style: kSimpleText.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          l10n.planEndsAt(
+                            _hhmm(
+                              now.add(Duration(seconds: remaining.round())),
+                            ),
+                          ),
+                          style: _dim,
+                        ),
+                      ],
+                    ),
+                  if (total > 0)
+                    LinearProgressIndicator(
+                      value: at.done / total,
+                      minHeight: 6,
+                      borderRadius: BorderRadius.circular(3),
+                      color: paused
+                          ? simplePausedColour(ref)
+                          : AraColors.linkText,
+                      backgroundColor: AraColors.border,
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    final pausing = run.pausing && run.pausingAfterFrame;
+    final actions = PhoneGroup(
+      rows: [
+        if (paused && mountStopped)
+          PhoneNote(l10n.planMountStopped, color: AraColors.accentBusy),
+        // #2044 — why the mount stopped at the meridian limit.
+        if (paused && limitReason != null)
+          PhoneCell(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Text(
+              limitReason,
+              key: const Key('simple-run-limit-reason'),
+              style: kSimpleText.copyWith(color: AraColors.errorText),
+            ),
+          ),
+        if (paused) ...[
+          PhoneNote(l10n.planHintResume),
+          // Before the first frame Resume centers and checks by itself.
+          if (turn != null) ...[
+            PhoneNote(
+              cameraTurnWords(l10n, turn.turn!).ask,
+              color: AraColors.accentBusy,
+            ),
+            PhoneRow(
+              key: const Key('simple-run-turn-camera'),
+              label: l10n.planRotateCamera,
+              onTap: () => unawaited(openCameraTurn(context, turn)),
+            ),
+          ] else ...[
+          PhoneRow(
+            label: l10n.planResumeWithoutRecenter,
+            chevron: false,
+            onTap: () => notifier.resume(recenter: false),
+          ),
+          PhoneRow(
+            label: l10n.planRecenterAndRefocus,
+            chevron: false,
+            onTap: () => notifier.resume(refocus: true),
+          ),
+          ],
+          if (mountStopped)
+            const PhoneCell(
+              padding: EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: _VerifyPosition(),
+            ),
+        ]
+        // #2172 — the shutter stops the frame in hand; this keeps it. Not with
+        // no frame in hand (the meridian wait), nor while the shutter's own
+        // pause is on its way. Once asked it shows as on until the run holds.
+        else if (pausing || (!run.pausing && info?.meridianWaitLeft == null))
+          PhoneRow(
+            label: l10n.planPauseAfterFrame,
+            trailing: PhoneSwitch(
+              key: const Key('simple-run-pause-after-frame'),
+              id: 'simple-run-pause-after-frame',
+              on: pausing,
+              words: (l10n.deviceOn, l10n.deviceOff),
+              group: l10n.planPauseAfterFrame,
+              onChanged: pausing || run.busy
+                  ? null
+                  : (_) => notifier.pauseAfterFrame(),
+            ),
+          ),
+        // Only while a target (or the flats) is in hand: not in the plan's
+        // own start and end steps.
+        if (info?.currentBlockName case final block?)
+          SimpleAskInPlace(
+            // Another target: a question left open was about the last one.
+            key: ValueKey(block),
+            id: 'simple-run-skip',
+            label: l10n.planSkipTarget,
+            question: l10n.planSkipTargetAsk(block),
+            confirm: l10n.planSkipTargetConfirm,
+            row: true,
+            onConfirm: notifier.skipTarget,
+          ),
+        // The plan alone, not Emergency Stop: asks in place (#1911).
+        SimpleAskInPlace(
+          key: const ValueKey('stop-plan'),
+          id: 'simple-run-stop',
+          label: l10n.planStopPlan,
+          question: l10n.planStopPlanAsk(info?.framesCaptured ?? 0),
+          confirm: l10n.planStopPlanConfirm,
+          stops: true,
+          row: true,
+          onConfirm: notifier.stop,
+        ),
+        if (run.targets.isNotEmpty)
+          PhoneRow(
+            key: const Key('simple-run-queue-open'),
+            label: next == null ? l10n.planQueue : l10n.planNextTarget(next.name),
+            value: next == null
+                ? l10n.planQueueTargets(run.targets.length)
+                : nextAt == null
+                ? null
+                : _hhmm(nextAt),
+            onTap: () => setState(() => _queue = true),
+          ),
+      ],
+    );
+    return SideLayout(
+      share: 0.52,
+      top: [
+        if (run.error != null || run.noStorage)
+          PhoneGroup(rows: [PhoneCell(child: _RunError(run))]),
+      ],
+      picture: picture,
+      columns: [
+        PhoneLines(
+          gap: AraSpace.s8,
+          children: [
+            actions,
+            // One filter's frames are under its picture already.
+            if (steps.length > 1)
+              PhoneGroup(
+                rows: [
+                  for (final (i, s) in steps.indexed)
+                    PhoneCell(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      child: _FilterFrames(
+                        name: s.filterName.isEmpty ? '—' : s.filterName,
+                        done: at.rows[i],
+                        of: s.frameCount,
+                      ),
+                    ),
+                ],
+              ),
+            if (ref.watch(
+              simpleLiveStackProvider.select(simpleLiveStackRowShown),
+            ))
+              const PhoneGroup(rows: [PhoneCell(child: SimpleLiveStackRow())]),
+          ],
+        ),
+      ],
+      over: _queue
+          ? _SideQueue(
+              onEdit: widget.onEdit,
+              onAdd: widget.onAdd,
+              onClose: () => setState(() => _queue = false),
+            )
+          : null,
+      onCloseOver: () => setState(() => _queue = false),
+      foot: SideFoot(
+        wide: true,
+        buttons: [
+          if (widget.onMonitor != null)
+            FilledButton(
+              key: const Key('simple-run-monitor'),
+              style: SideFoot.quiet,
+              onPressed: widget.onMonitor,
+              child: Text(l10n.planOpenMonitor),
+            ),
+          FilledButton(
+            key: const Key('simple-run-add'),
+            style: SideFoot.main,
+            onPressed: widget.onAdd,
+            child: Text(l10n.planAddTarget),
+          ),
+        ],
       ),
     );
   }
 }
 
-/// Stop plan…: ends the plan after a question in the panel itself, no popup.
-/// The [frames] the whole run took stay and the mount keeps tracking. It is
-/// the plan's own stop; Emergency Stop is the shutters' and the rail-foot
-/// Stop's 2 s hold, and shows no such question (ADR 0013 rule 2).
-class _StopPlan extends ConsumerStatefulWidget {
-  const _StopPlan({required this.frames});
-
-  /// Frames the run took, across all its targets: what Stop keeps.
-  final int frames;
+/// Plan's state beside its name, on a phone held sideways: "Running · guiding
+/// 0.62″" while it images, that the night's polar alignment is not done before.
+class SimplePlanAbout extends ConsumerWidget {
+  const SimplePlanAbout({super.key});
 
   @override
-  ConsumerState<_StopPlan> createState() => _StopPlanState();
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = context.l10n;
+    final run = ref.watch(simpleRunProvider);
+    final info = ref.watch(sequenceRunStateProvider).value;
+    final state = switch (simpleRunPhase(run, info)) {
+      // #1747: no frame in hand while the rig waits out the meridian.
+      SimpleRunPhase.imaging when info?.meridianWaitLeft != null =>
+        l10n.planWaitingForFlip,
+      SimpleRunPhase.imaging => l10n.monitorRunning,
+      SimpleRunPhase.pausing when run.pausingAfterFrame =>
+        l10n.planPausingAfterFrame,
+      SimpleRunPhase.pausing => l10n.planPausing,
+      SimpleRunPhase.paused => l10n.planPaused,
+      SimpleRunPhase.done => '',
+      _ => null,
+    };
+    if (state != null) {
+      final guider = ref.watch(guiderStatusProvider).value;
+      final rms = guider?.isCorrecting ?? false ? guider!.rmsTotalArcsec : null;
+      return Text(
+        rms == null || state.isEmpty
+            ? state
+            : l10n.planRunningGuiding(state, '${l10n.decimal(rms, 2)}″'),
+      );
+    }
+    // The full UI asks before Run; here it only warns (a permanent pier or a
+    // daytime test runs fine unaligned).
+    return ref.watch(nightPolarAlignStateProvider) == SetupStepState.done ||
+            (ref.watch(simplePermanentPierProvider).value ?? false)
+        ? const SizedBox.shrink()
+        : Text(
+            l10n.planNotPolarAligned,
+            style: const TextStyle(color: AraColors.accentBusy),
+          );
+  }
 }
 
-class _StopPlanState extends ConsumerState<_StopPlan> {
+/// A button that asks in the panel itself before it acts, no popup: Stop plan…
+/// (the plan's own stop; the mount keeps tracking), Skip this target and a
+/// device's Remove.
+/// Emergency Stop is the shutters' and Stop's 2 s hold, and
+/// shows no such question (ADR 0013 rule 2).
+class SimpleAskInPlace extends StatefulWidget {
+  const SimpleAskInPlace({
+    super.key,
+    required this.id,
+    required this.label,
+    required this.question,
+    required this.confirm,
+    required this.onConfirm,
+    this.keep,
+    this.stops = false,
+    this.deletes = false,
+    this.line = false,
+    this.row = false,
+  });
+
+  /// A line of a group instead of a button.
+  final bool line;
+
+  /// A line of a sideways phone's group; the two answers share a line under
+  /// the question.
+  final bool row;
+
+  /// The button's key; the two answers add `-confirm` and `-keep`.
+  final String id;
+  final String label;
+  final String question;
+  final String confirm;
+  final VoidCallback onConfirm;
+
+  /// The answer that does nothing; null: Keep imaging.
+  final String? keep;
+
+  /// Ends the whole plan: in red.
+  final bool stops;
+
+  /// Takes something away: the answer that does it is red.
+  final bool deletes;
+
+  Color get _labelColor => stops ? AraColors.errorText : AraColors.textPrimary;
+
+  @override
+  State<SimpleAskInPlace> createState() => _SimpleAskInPlaceState();
+}
+
+class _SimpleAskInPlaceState extends State<SimpleAskInPlace> {
+  static final _stopColors = FilledButton.styleFrom(
+    backgroundColor: AraColors.emergencyStop,
+    foregroundColor: AraColors.onEmergencyStop,
+  );
+
   bool _asking = false;
+
+  Widget _row(BuildContext context) {
+    if (!_asking) {
+      return Semantics(
+        button: true,
+        child: InkWell(
+          key: Key(widget.id),
+          onTap: () => setState(() => _asking = true),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                heightFactor: 1,
+                child: Text(
+                  widget.label,
+                  style: kPhoneText.copyWith(color: widget._labelColor),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    // The answers under it are in view as soon as it asks.
+    return SideRevealed(
+      child: Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, AraSpace.s8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: AraSpace.s8,
+        children: [
+          Text(widget.question, style: kSimpleText),
+          Row(
+            spacing: AraSpace.s8,
+            children: [
+              Expanded(
+                child: FilledButton(
+                  key: Key('${widget.id}-keep'),
+                  style: SideFoot.quiet,
+                  onPressed: () => setState(() => _asking = false),
+                  child: WholeWords(
+                    child: Text(widget.keep ?? context.l10n.planKeepImaging),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: FilledButton(
+                  key: Key('${widget.id}-confirm'),
+                  style: widget.stops || widget.deletes
+                      ? _stopColors.merge(SideFoot.main)
+                      : SideFoot.main,
+                  onPressed: () {
+                    setState(() => _asking = false);
+                    widget.onConfirm();
+                  },
+                  child: WholeWords(child: Text(widget.confirm)),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final l10n = context.l10n;
+    if (widget.row) return _row(context);
     if (!_asking) {
-      return OutlinedButton(
-        key: const Key('simple-run-stop'),
-        style: OutlinedButton.styleFrom(
-          foregroundColor: AraColors.errorText,
-          side: const BorderSide(color: AraColors.emergencyStop),
-        ),
-        onPressed: () => setState(() => _asking = true),
-        child: Text(l10n.planStopPlan),
-      );
+      void ask() => setState(() => _asking = true);
+      final label = Text(widget.label);
+      return widget.line
+          ? TextButton(
+              key: Key(widget.id),
+              style: TextButton.styleFrom(foregroundColor: widget._labelColor),
+              onPressed: ask,
+              child: label,
+            )
+          : OutlinedButton(
+              key: Key(widget.id),
+              onPressed: ask,
+              child: label,
+            );
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AraSpace.s8,
       children: [
-        Text(l10n.planStopPlanAsk(widget.frames), style: kSimpleText),
+        Text(widget.question, style: kSimpleText),
         FilledButton(
-          key: const Key('simple-run-stop-confirm'),
-          style: FilledButton.styleFrom(
-            backgroundColor: AraColors.emergencyStop,
-            foregroundColor: AraColors.onEmergencyStop,
-          ),
+          key: Key('${widget.id}-confirm'),
+          style: widget.stops || widget.deletes ? _stopColors : null,
           onPressed: () {
             setState(() => _asking = false);
-            ref.read(simpleRunProvider.notifier).stop();
+            widget.onConfirm();
           },
-          child: Text(l10n.planStopPlanConfirm),
+          child: Text(widget.confirm),
         ),
-        TextButton(
-          key: const Key('simple-run-stop-keep'),
+        OutlinedButton(
+          key: Key('${widget.id}-keep'),
           onPressed: () => setState(() => _asking = false),
-          child: Text(l10n.planKeepImaging),
+          child: Text(widget.keep ?? context.l10n.planKeepImaging),
         ),
+      ],
+    );
+  }
+}
+
+/// After a mount stop: one 2 s picture, solved, beside the mount's own figures,
+/// so the person sees where the mount points before it moves again. Nothing
+/// moves (the full UI's Mount stopped dialog asks the same route).
+class _VerifyPosition extends ConsumerStatefulWidget {
+  const _VerifyPosition();
+
+  @override
+  ConsumerState<_VerifyPosition> createState() => _VerifyPositionState();
+}
+
+class _VerifyPositionState extends ConsumerState<_VerifyPosition> {
+  bool _busy = false;
+  List<String> _lines = const [];
+  String? _error;
+
+  Future<void> _verify() async {
+    final l10n = context.l10n;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    List<String> lines = const [];
+    String? error;
+    try {
+      final api = ref.read(plateSolveApiProvider);
+      if (api == null) {
+        error = l10n.stopMountVerifyNoServer;
+      } else {
+        lines = (await api.verifyPosition()).lines(l10n);
+      }
+    } catch (e) {
+      error = friendlyError(l10n, e, action: l10n.actionTakeVerification);
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _lines = lines;
+      _error = error;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AraSpace.s8,
+      children: [
+        OutlinedButton(
+          key: const Key('simple-run-verify'),
+          onPressed: _busy ? null : _verify,
+          child: Text(_busy ? l10n.planVerifyingPosition : l10n.planVerifyPosition),
+        ),
+        for (final line in _lines) Text(line, style: _dim),
+        if (_error != null)
+          Text(_error!, style: kSimpleText.copyWith(color: AraColors.errorText)),
       ],
     );
   }
@@ -2389,7 +4458,7 @@ class SimpleSuggestion extends StatelessWidget {
     final o = hit.dso;
     final detail = [
       if (o.magnitude != null)
-        context.l10n.planMagnitude(o.magnitude!.toStringAsFixed(1)),
+        context.l10n.planMagnitude(context.l10n.decimal(o.magnitude!, 1)),
     ].join(' · ');
     return InkWell(
       borderRadius: BorderRadius.circular(AraRadius.container),
@@ -2427,4 +4496,60 @@ class SimpleSuggestion extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A filter of the running plan on a sideways phone: its name, a bar and its
+/// frames on one line; the bar goes under them where they need the width.
+class _FilterFrames extends StatelessWidget {
+  const _FilterFrames({
+    required this.name,
+    required this.done,
+    required this.of,
+  });
+
+  final String name;
+  final int done;
+  final int of;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final beside =
+          box.maxWidth >= MediaQuery.textScalerOf(context).scale(230);
+      final bar = LinearProgressIndicator(
+        value: done / of,
+        minHeight: 6,
+        borderRadius: BorderRadius.circular(3),
+        color: done == of ? AraColors.accentConnected : AraColors.selectionBg,
+        backgroundColor: AraColors.border,
+      );
+      final label = Text(
+        name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: kSimpleText.copyWith(fontWeight: FontWeight.w600),
+      );
+      final line = Row(
+        spacing: AraSpace.s12,
+        children: [
+          if (beside) ...[
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: box.maxWidth * 0.4),
+              child: label,
+            ),
+            Expanded(child: bar),
+          ] else
+            Expanded(child: label),
+          Text('$done / $of', style: _dim),
+        ],
+      );
+      return beside
+          ? line
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AraSpace.s4,
+              children: [line, bar],
+            );
+    },
+  );
 }

@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/sequence/condition_catalog.dart';
 import 'package:openastroara/models/sequence/imaging_run_body.dart';
@@ -8,10 +11,28 @@ import 'package:openastroara/models/sequence/rig_capabilities.dart';
 import 'package:openastroara/models/sequence/trigger_catalog.dart';
 import 'package:openastroara/util/input_coordinates.dart';
 import 'package:openastroara/models/sequence/slew_target_body.dart';
+import 'package:openastroara/util/nina_import.dart';
 
-/// The cadence triggers: every loop also carries the flip, pinned in its own group.
+/// The cadence triggers: the target's one flip trigger (on its single loop, or
+/// on the Imaging group of a multi-filter plan) is pinned in its own group.
 List<Map<String, dynamic>> triggersOf(Map<String, dynamic> node) =>
     [for (final t in dom.triggersOf(node)) if (t[r'$type'] != meridianFlipTriggerType) t];
+
+/// The Imaging group of a multi-filter [block]: the one container that holds
+/// its filter loops and the filter changes between them.
+Map<String, dynamic> imagingGroupOf(Map<String, dynamic> block) =>
+    childrenOf(block).singleWhere((c) => c['Name'] == kImagingGroupName);
+
+/// Every node under [n], [n] first.
+Iterable<Map<String, dynamic>> nodesOf(Map<String, dynamic> n) sync* {
+  yield n;
+  for (final c in childrenOf(n)) {
+    yield* nodesOf(c);
+  }
+}
+
+bool carriesFlip(Map<String, dynamic> n) =>
+    dom.triggersOf(n).any((t) => t[r'$type'] == meridianFlipTriggerType);
 
 void main() {
   group('buildImagingRunBody', () {
@@ -203,6 +224,30 @@ void main() {
       expect(loopTriggers(childrenOf(run).singleWhere((c) => c['Name'] == 'T')), contains(autofocusAfterTempChangeType));
     });
 
+    test('a refocus on bigger stars comes before the temperature one, on every filter loop; none without a focuser', () {
+      Map<String, dynamic> block(double? pct, {RigCapabilities rig = RigCapabilities.everything}) => buildTargetBlock(
+            raDeg: 1, decDeg: 2, exposureSeconds: 60, frameCount: 10, rig: rig,
+            autofocusAfterHfrIncreasePct: pct, autofocusAfterTempChangeC: 1.5,
+            filterPlan: const [
+              FilterPlanStep(filterName: 'Ha', exposureSeconds: 60, frameCount: 5),
+              FilterPlanStep(filterName: 'OIII', exposureSeconds: 60, frameCount: 5),
+            ],
+          );
+      List<List<Map<String, dynamic>>> loops(Map<String, dynamic> b) => [
+            for (final l in childrenOf(childrenOf(b).singleWhere((c) => c['Name'] == kImagingGroupName)))
+              if (isContainer(l)) triggersOf(l),
+          ];
+      final on = loops(block(15));
+      expect(on, hasLength(2));
+      for (final triggers in on) {
+        expect([for (final t in triggers.take(2)) t[r'$type']], [autofocusAfterHfrIncreaseType, autofocusAfterTempChangeType]);
+        expect(triggers.first['Amount'], 15.0);
+      }
+      Iterable<Object?> types(Map<String, dynamic> b) => loops(b).expand((l) => l).map((t) => t[r'$type']);
+      expect(types(block(0)), isNot(contains(autofocusAfterHfrIncreaseType)), reason: '0 = off');
+      expect(types(block(15, rig: RigCapabilities.nothing)), isNot(contains(autofocusAfterHfrIncreaseType)));
+    });
+
     test('a chosen filter emits a SwitchFilter matched by name (slot -1)', () {
       final root = build(filterName: 'Ha');
       final filter = childrenOf(targetBlockOf(root))
@@ -290,6 +335,70 @@ void main() {
       expect(names[names.length - 3], 'M 31');
       expect(types[types.length - 2], contains('.Camera.WarmCamera'));
       expect(types.last, contains('.Telescope.ParkScope'));
+    });
+
+    /// [session] ending in [closing], before its Warm Camera.
+    Map<String, dynamic> closedBy(List<Map<String, dynamic>> closing) {
+      final base = session();
+      return withChildren(base, [...childrenOf(base)]..insertAll(childrenOf(base).length - 1, closing));
+    }
+
+    Map<String, dynamic> container(String name, List<Map<String, dynamic>> steps) => withChildren(
+          instructionForType(sequentialContainerType)!.build()..['Name'] = name,
+          steps,
+        );
+    Map<String, dynamic> step(String type) => instructionForType(type)!.build();
+    List<Object?> names(Map<String, dynamic> root) =>
+        [for (final c in childrenOf(root)) if (isContainer(c)) c['Name']];
+
+    for (final name in ['End', 'Good night']) {
+      test('a target added to an imported NINA plan goes before its end area named $name', () {
+        final nina = jsonDecode(File('test/fixtures/nina/area_containers.json').readAsStringSync()) as Map<String, dynamic>;
+        final plan = ninaSequenceToUpload(nina).body;
+        final areas = childrenOf(plan)..last['Name'] = name;
+        final grown = appendTargetToRunBody(withChildren(plan, areas), block('M 31'));
+        expect(names(grown), ['Start', 'Targets', 'M 31', name]);
+      });
+    }
+
+    test('the flats, the darks and the turn to the panel in an end area do not make it a target', () {
+      final end = container('End', [
+        {r'$type': 'OpenAstroAra.Sequencer.SequenceItem.Telescope.SlewScopeToAltAz, OpenAstroAra.Sequencer'},
+        container('Morning', [step(flatPanelFlatsType), step(takeExposureType)..['ImageType'] = 'DARK']),
+        container('Close', [step(parkScopeType)]),
+      ]);
+      expect(names(appendTargetToRunBody(closedBy([end]), block('M 31'))), ['M 42', 'M 31', 'End']);
+    });
+
+    test('a block that images or goes to a target is no end block, though it warms the camera or parks', () {
+      final frames = container('Frames', [step(takeExposureType)..['ImageType'] = 'LIGHT', step(warmCameraType)]);
+      expect(names(appendTargetToRunBody(closedBy([frames]), block('M 31'))), ['M 42', 'Frames', 'M 31']);
+      for (final goTo in [slewScopeToRaDecType, centerAndRotateType]) {
+        final park = container('Go and park', [step(goTo), step(parkScopeType)]);
+        expect(names(appendTargetToRunBody(closedBy([park]), block('M 31'))), ['M 42', 'Go and park', 'M 31'], reason: goTo);
+      }
+    });
+
+    test('a target goes before the end-of-night Flats and the Calibration block, and two keep their order', () {
+      final calibration = container(kCalibrationBlockName, [step(takeExposureType)..['ImageType'] = 'DARK']);
+      final queue = closedBy([endFlatsBlock(['L'], RigCapabilities.everything), calibration]);
+      final two = appendTargetToRunBody(appendTargetToRunBody(queue, block('M 31')), block('M 33'));
+      expect(names(two), ['M 42', 'M 31', 'M 33', kEndFlatsBlockName, kCalibrationBlockName]);
+      expect(type(childrenOf(two).last), warmCameraType);
+    });
+
+    test('a target goes before a park step that the flats follow', () {
+      final queue = closedBy([step(parkScopeType), endFlatsBlock(['L'], RigCapabilities.everything)]);
+      final grown = childrenOf(appendTargetToRunBody(queue, block('M 31')));
+      expect(grown.indexWhere((c) => c['Name'] == 'M 31'), grown.indexWhere((c) => type(c) == parkScopeType) - 1);
+    });
+
+    test('the Calibration block goes after the Flats block, and the Flats block after the targets', () {
+      final flats = endFlatsBlock(['L'], RigCapabilities.everything);
+      final calibration = container(kCalibrationBlockName, [step(takeExposureType)..['ImageType'] = 'DARK']);
+      final queue = appendTargetToRunBody(appendTargetToRunBody(session(), flats), calibration);
+      expect(names(queue), ['M 42', kEndFlatsBlockName, kCalibrationBlockName]);
+      expect(type(childrenOf(queue).last), warmCameraType);
     });
 
     test('does not mutate the source body', () {
@@ -502,7 +611,7 @@ void main() {
     (int, int, int) clock(Map<String, dynamic> w) => (w['Hours'] as int, w['Minutes'] as int, w['Seconds'] as int);
 
     test('with a cooler: wait until 15 min before, cool, wait until the start, then the rest', () {
-      final b = scheduleRunBody(body(cool: -10), DateTime(2026, 11, 2, 21, 47));
+      final b = scheduleRunBody(body(cool: -10), DateTime(2026, 11, 2, 21, 47), now: DateTime(2026, 11, 2, 18));
       final t = types(b);
       expect(t.take(3), [waitForTimeType, coolCameraType, waitForTimeType]);
       expect(t[3], unparkScopeType);
@@ -511,26 +620,63 @@ void main() {
     });
 
     test('without a cooler: one wait first', () {
-      final b = scheduleRunBody(body(), DateTime(2026, 11, 3, 0, 10));
+      final b = scheduleRunBody(body(), DateTime(2026, 11, 3, 0, 10), now: DateTime(2026, 11, 2, 18));
       expect(types(b).take(2), [waitForTimeType, unparkScopeType]);
       expect(clock(childrenOf(b)[0]), (0, 10, 0));
     });
 
     test('scheduling again replaces the waits; no start time removes them', () {
-      final once = scheduleRunBody(body(cool: -10), DateTime(2026, 11, 2, 21, 47));
-      final again = scheduleRunBody(once, DateTime(2026, 11, 2, 23, 0));
+      final once = scheduleRunBody(body(cool: -10), DateTime(2026, 11, 2, 21, 47), now: DateTime(2026, 11, 2, 18));
+      final again = scheduleRunBody(once, DateTime(2026, 11, 2, 23, 0), now: DateTime(2026, 11, 2, 18));
       expect(types(again).where((t) => t == waitForTimeType), hasLength(2));
       expect(clock(childrenOf(again)[2]), (23, 0, 0));
-      expect(types(scheduleRunBody(again, null)), types(body(cool: -10)));
+      expect(types(scheduleRunBody(again, null, now: DateTime(2026, 11, 2, 18))), types(body(cool: -10)));
     });
 
     test("the waits are in the daemon's wall clock, not the client's", () {
       // Dark at 23:45 UTC; the daemon runs at UTC-4, so it waits for 19:45 on its own clock.
-      final b = scheduleRunBody(body(cool: -10), DateTime.utc(2026, 11, 2, 23, 45), daemonUtcOffsetMinutes: -240);
+      final b = scheduleRunBody(body(cool: -10), DateTime.utc(2026, 11, 2, 23, 45), now: DateTime.utc(2026, 11, 2, 20), daemonUtcOffsetMinutes: -240);
       expect(clock(childrenOf(b)[0]), (19, 30, 0));
       expect(clock(childrenOf(b)[2]), (19, 45, 0));
-      final utc = scheduleRunBody(body(), DateTime.utc(2026, 11, 2, 23, 45).toLocal(), daemonUtcOffsetMinutes: 0);
+      final utc = scheduleRunBody(body(), DateTime.utc(2026, 11, 2, 23, 45).toLocal(), now: DateTime.utc(2026, 11, 2, 20), daemonUtcOffsetMinutes: 0);
       expect(clock(childrenOf(utc)[0]), (23, 45, 0));
+    });
+
+    test('a wait whose time is here or passed is left out: the daemon would hold the run until tomorrow', () {
+      final start = DateTime(2026, 11, 2, 21, 47);
+      final soon = scheduleRunBody(body(cool: -10), start, now: DateTime(2026, 11, 2, 21, 40));
+      expect(types(soon).take(3), [coolCameraType, waitForTimeType, unparkScopeType],
+          reason: 'cooling 15 min before is 8 min ago: cool now');
+      expect(clock(childrenOf(soon)[1]), (21, 47, 0));
+      final here = scheduleRunBody(body(cool: -10), start, now: DateTime(2026, 11, 2, 21, 46));
+      expect(types(here), types(body(cool: -10)), reason: 'the run could get there after 21:47');
+    });
+
+    test('only the waits ahead of the first block are the schedule; a wait for dusk and one later in the plan stay', () {
+      final dusk = instructionForType(waitForTimeType)!.build()
+        ..['SelectedProvider'] = timeProviderValue('Astronomical Dusk');
+      final later = instructionForType(waitForTimeType)!.build()..['Hours'] = 4;
+      final plan = withChildren(body(), [dusk, ...childrenOf(body()), later]);
+      final b = scheduleRunBody(plan, null, now: DateTime(2026, 11, 2, 18));
+      expect(childrenOf(b), childrenOf(plan));
+    });
+
+    test('nothing moves before the start time: a plan that opens with another step waits first', () {
+      final plan = withChildren(body(cool: -10), childrenOf(body(cool: -10))..insert(0, instructionForType(unparkScopeType)!.build()));
+      final b = scheduleRunBody(plan, DateTime(2026, 11, 2, 21, 47), now: DateTime(2026, 11, 2, 18));
+      expect(types(b).take(3), [waitForTimeType, unparkScopeType, coolCameraType]);
+      expect(types(b).where((t) => t == waitForTimeType), hasLength(1));
+    });
+
+    test('scheduledStartOf reads the start back on the rig clock; a time that passed is none', () {
+      final at = DateTime.utc(2026, 11, 2, 23, 45);
+      final b = scheduleRunBody(body(cool: -10), at, now: DateTime.utc(2026, 11, 2, 20), daemonUtcOffsetMinutes: -240);
+      DateTime? read(DateTime now) => scheduledStartOf(b, now: now, daemonUtcOffsetMinutes: -240);
+      expect(read(DateTime.utc(2026, 11, 2, 20))!.toUtc(), at);
+      expect(read(DateTime.utc(2026, 11, 2, 23, 50)), isNull);
+      expect(scheduledStartOf(body(cool: -10), now: at), isNull);
+      final local = scheduleRunBody(body(), DateTime(2026, 11, 3, 0, 10), now: DateTime(2026, 11, 2, 18));
+      expect(scheduledStartOf(local, now: DateTime(2026, 11, 2, 18)), DateTime(2026, 11, 3, 0, 10));
     });
   });
 
@@ -584,7 +730,10 @@ void main() {
       ];
       final panel = kinds(RigCapabilities.everything);
       expect(panel.where((k) => k == flatPanelFlatsType), hasLength(2));
-      expect(panel.indexOf(flatPanelFlatsType), greaterThan(panel.indexOf('Ha Imaging')));
+      // The group holds both filter loops: the flats follow the last frame.
+      expect(panel.indexOf(kImagingGroupName), isNonNegative);
+      expect(panel.indexOf(flatPanelFlatsType), greaterThan(panel.indexOf(kImagingGroupName)));
+      expect(panel, isNot(contains('Ha Imaging')), reason: 'inside the group');
       expect(panel, isNot(contains(waitForUserType)), reason: 'a panel lights itself');
       final noPanel = kinds(RigCapabilities.everything.copyWith(flatPanel: false));
       expect(noPanel.indexOf(waitForUserType), noPanel.indexOf(flatPanelFlatsType) - 2,
@@ -787,7 +936,7 @@ void main() {
       final b = block(const RigCapabilities(focuser: true, filterWheel: true), plan: plan);
       final probe = childrenOf(b).singleWhere((c) => c[r'$type'] == trackingProbeType);
       expect(probe['MaxExposure'], 300.0);
-      final oiii = childrenOf(b).singleWhere((c) => c['Name'] == 'OIII Imaging');
+      final oiii = childrenOf(imagingGroupOf(b)).singleWhere((c) => c['Name'] == 'OIII Imaging');
       final guard = triggersOf(oiii).singleWhere((x) => x[r'$type'] == unguidedExposureGuardType);
       expect(guard['MaxExposure'], 180.0);
       expect(types(b).where((x) => x == trackingProbeType), hasLength(1), reason: 'one probe per block');
@@ -799,8 +948,10 @@ void main() {
         FilterPlanStep(filterName: 'OIII', exposureSeconds: 300, frameCount: 2),
       ];
       final b = block(const RigCapabilities(focuser: true), plan: plan);
-      expect(types(b).where((t) => t == waitForUserType), hasLength(2));
-      expect(types(b), isNot(contains(switchFilterType)));
+      // The first swap before the focus, the second between the loops in the group.
+      expect(types(b).where((t) => t == waitForUserType), hasLength(1));
+      expect(types(imagingGroupOf(b)).where((t) => t == waitForUserType), hasLength(1));
+      expect(nodesOf(b).map((n) => n[r'$type']), isNot(contains(switchFilterType)));
     });
   });
 
@@ -834,20 +985,25 @@ void main() {
         switchFilterType, // Ha, so autofocus runs through it
         startGuidingType,
         runAutofocusType, // the plan's one autofocus (#1875)
+        sequentialContainerType, // the Imaging group
+      ]);
+      final kids = childrenOf(b);
+      expect((kids[1]['Filter'] as Map)['_name'], 'Ha');
+      expect(kids[4]['Name'], kImagingGroupName);
+      expect(types(kids[4]), [
         sequentialContainerType, // Ha Imaging
         switchFilterType, // OIII
         sequentialContainerType, // OIII Imaging
       ]);
-      final kids = childrenOf(b);
-      expect((kids[1]['Filter'] as Map)['_name'], 'Ha');
-      expect(kids[4]['Name'], 'Ha Imaging');
-      expect((kids[5]['Filter'] as Map)['_name'], 'OIII');
-      expect(kids[6]['Name'], 'OIII Imaging');
+      final inGroup = childrenOf(kids[4]);
+      expect(inGroup[0]['Name'], 'Ha Imaging');
+      expect((inGroup[1]['Filter'] as Map)['_name'], 'OIII');
+      expect(inGroup[2]['Name'], 'OIII Imaging');
     });
 
     test('each loop carries its own exposure, count, dither + scaled AF', () {
-      final kids = childrenOf(block());
-      final ha = kids[4];
+      final ha = childrenOf(imagingGroupOf(block())).first;
+      expect(ha['Name'], 'Ha Imaging');
       final exposure = childrenOf(ha).single;
       expect(exposure['ExposureTime'], 300.0);
       expect(conditionsOf(ha).single['Iterations'], 20);
@@ -871,8 +1027,9 @@ void main() {
         filterPlan: plan,
       );
       expect(types(b), isNot(contains(startGuidingType)));
-      final loops = childrenOf(b)
+      final loops = childrenOf(imagingGroupOf(b))
           .where((c) => c[r'$type'] == sequentialContainerType);
+      expect(loops, hasLength(2));
       for (final loop in loops) {
         expect(triggersOf(loop), isEmpty);
       }
@@ -918,7 +1075,7 @@ void main() {
         filterPlan: plan,
         rig: const RigCapabilities(pauseForFilterSwap: false),
       );
-      final types = childrenOf(b).map((c) => c[r'$type'] as String?).toList();
+      final types = nodesOf(b).map((c) => c[r'$type'] as String?).toList();
       expect(types, isNot(contains(waitForUserType)));
       expect(types, isNot(contains(switchFilterType)));
     });
@@ -933,12 +1090,15 @@ void main() {
         filterPlan: plan,
         manualFilterSwap: true,
       );
-      final kids = childrenOf(b);
+      // In run order: the first swap in the block, the second in the group.
+      final kids = nodesOf(b).toList();
       final types = kids.map((c) => c[r'$type'] as String?).toList();
       expect(types, isNot(contains(switchFilterType)));
       final waits =
           kids.where((c) => c[r'$type'] == waitForUserType).toList();
       expect(waits, hasLength(2));
+      expect(childrenOf(b), contains(waits[0]));
+      expect(childrenOf(imagingGroupOf(b)), contains(waits[1]));
       expect(waits[0]['Text'], contains('Ha'));
       expect(waits[1]['Text'], contains('OIII'));
       expect(waits[0]['Text'], contains('Resume'));
@@ -961,15 +1121,149 @@ void main() {
       expect(flips(loop).where((t) => t.contains('MeridianFlipTrigger')), hasLength(1));
     });
 
-    test('a filter plan has one on each loop', () {
-      final block = buildTargetBlock(raDeg: 1, decDeg: 2, exposureSeconds: 60, frameCount: 10, filterPlan: const [
-        FilterPlanStep(filterName: 'L', exposureSeconds: 60, frameCount: 5),
-        FilterPlanStep(filterName: 'R', exposureSeconds: 60, frameCount: 5),
-      ]);
-      final loops = childrenOf(block).where((c) => (c['Name'] as String? ?? '').endsWith('Imaging'));
-      expect(loops, hasLength(2));
-      for (final loop in loops) {
-        expect(flips(loop).where((t) => t.contains('MeridianFlipTrigger')), hasLength(1));
+    const lr = [
+      FilterPlanStep(filterName: 'L', exposureSeconds: 60, frameCount: 5),
+      FilterPlanStep(filterName: 'R', exposureSeconds: 60, frameCount: 5),
+    ];
+
+    test('a filter plan has one flip trigger, on the Imaging group that holds every filter loop', () {
+      final block = buildTargetBlock(raDeg: 1, decDeg: 2, exposureSeconds: 60, frameCount: 10, filterPlan: lr);
+      final group = imagingGroupOf(block);
+      expect(flips(group).where((t) => t.contains('MeridianFlipTrigger')), hasLength(1));
+      final loops = childrenOf(group).where((c) => (c['Name'] as String? ?? '').endsWith(' Imaging'));
+      expect(loops.map((l) => l['Name']), ['L Imaging', 'R Imaging']);
+      expect(nodesOf(block).where(carriesFlip), [group], reason: 'no second trigger on the block or on a loop');
+    });
+
+    // What each caller of the builder asks for: the planner (one filter, a
+    // plan), a guided and an unguided rig, Simple Mode, and several targets.
+    Map<String, dynamic> target(String name,
+            {List<FilterPlanStep>? plan, bool guided = true, bool simple = false, bool flats = false}) =>
+        buildTargetBlock(
+          raDeg: 1,
+          decDeg: 2,
+          targetName: name,
+          exposureSeconds: 60,
+          frameCount: 10,
+          filterPlan: plan,
+          startGuiding: guided,
+          ditherEveryNExposures: 2,
+          autofocusEveryNExposures: 30,
+          rig: guided ? RigCapabilities.everything : const RigCapabilities(focuser: true, filterWheel: true),
+          alwaysCenter: simple,
+          recalibrateGuider: simple,
+          stopAtDawn: simple ? 'Astronomical Dawn' : null,
+          flatsAfter: flats,
+        );
+    const lrgb = [
+      ...lr,
+      FilterPlanStep(filterName: 'G', exposureSeconds: 60, frameCount: 5),
+      FilterPlanStep(filterName: 'B', exposureSeconds: 60, frameCount: 5),
+    ];
+    final built = <String, Map<String, dynamic>>{
+      'one filter, no plan': target('A'),
+      'a plan of one filter': target('B', plan: lr.sublist(0, 1)),
+      'two filters, guided': target('C', plan: lr),
+      'four filters, unguided': target('D', plan: lrgb, guided: false),
+      'one filter, unguided': target('E', guided: false),
+      'Simple Mode, four filters and flats': target('F', plan: lrgb, simple: true, flats: true),
+      'Simple Mode, one filter': target('G', plan: lr.sublist(0, 1), simple: true, flats: true),
+    };
+
+    for (final MapEntry(key: label, value: block) in built.entries) {
+      test('$label: exactly one flip trigger, on the one container that holds every light frame', () {
+        final carriers = nodesOf(block).where(carriesFlip).toList();
+        expect(carriers, hasLength(1));
+        final carrier = carriers.single;
+        expect(flips(carrier).where((t) => t.contains('MeridianFlipTrigger')), hasLength(1));
+        expect(childrenOf(block), contains(carrier), reason: 'a direct child of the target block');
+        final lights = nodesOf(block).where((n) => n[r'$type'] == takeExposureType).toList();
+        expect(lights, isNotEmpty);
+        expect(nodesOf(carrier).where((n) => n[r'$type'] == takeExposureType), lights);
+        expect(dom.triggersOf(carrier).last[r'$type'], meridianFlipTriggerType, reason: 'asked last');
+      });
+    }
+
+    test('several targets: one flip trigger each', () {
+      var run = buildImagingRunBody(
+          raDeg: 1, decDeg: 2, targetName: 'M31', exposureSeconds: 60, frameCount: 10, filterPlan: lrgb,
+          parkAtEnd: true, warmAtEnd: true);
+      run = appendTargetToRunBody(run, target('M42'));
+      run = appendTargetToRunBody(run, target('M33', plan: lr, simple: true));
+      final blocks = childrenOf(run).where(isContainer).toList();
+      expect(blocks.map((b) => b['Name']), ['M31', 'M42', 'M33']);
+      for (final b in blocks) {
+        expect(nodesOf(b).where(carriesFlip), hasLength(1), reason: b['Name'] as String);
+      }
+      expect(nodesOf(run).where(carriesFlip), hasLength(3), reason: 'none on the run itself');
+    });
+
+    // The daemon asks a container's triggers before each of its direct
+    // children and never from outside it, so these steps cannot start a flip:
+    // not the first go-to (from wherever the mount was left), not a focus or a
+    // guiding start on a field that is not ready, not the flats.
+    test('the go-to, guiding start, autofocus and after-target flats are outside the container that carries the flip trigger', () {
+      const outside = {
+        slewScopeToRaDecType, centerAndRotateType, startGuidingType, runAutofocusType,
+        trackingProbeType, coolCameraType, flatPanelFlatsType,
+      };
+      const inside = {sequentialContainerType, takeExposureType, switchFilterType, waitForUserType};
+      final cases = {
+        ...built,
+        'a framing angle': buildTargetBlock(
+            raDeg: 1, decDeg: 2, exposureSeconds: 60, frameCount: 10, filterPlan: lr, positionAngleDeg: 30,
+            startGuiding: true, coolToC: -10, flatsAfter: true),
+        'a hand-swap rig': buildTargetBlock(
+            raDeg: 1, decDeg: 2, exposureSeconds: 60, frameCount: 10, filterPlan: lr, manualFilterSwap: true,
+            flatsAfter: true),
+      };
+      final seenOutside = <String>{};
+      for (final MapEntry(key: label, value: block) in cases.entries) {
+        expect(carriesFlip(block), isFalse, reason: '$label: not on the block that slews');
+        final carrier = nodesOf(block).singleWhere(carriesFlip);
+        final under = nodesOf(carrier).map((n) => n[r'$type'] as String).toSet();
+        expect(under.difference(inside), isEmpty, reason: '$label: only frames and filter changes');
+        final steps = childrenOf(block);
+        final at = steps.indexWhere((c) => identical(c, carrier));
+        expect(at, greaterThan(0), reason: '$label: a direct child of the block');
+        final before = [for (final c in steps.sublist(0, at)) c[r'$type'] as String];
+        final after = [for (final c in steps.sublist(at + 1)) c[r'$type'] as String];
+        seenOutside..addAll(before)..addAll(after);
+        // The frames and the flip trigger come after every step that gets the
+        // target ready, and before its flats.
+        expect(before.first, anyOf(slewScopeToRaDecType, centerAndRotateType), reason: '$label: the go-to comes first');
+        expect(before.toSet().difference(const {
+          slewScopeToRaDecType, centerAndRotateType, switchFilterType, waitForUserType, coolCameraType,
+          startGuidingType, runAutofocusType, trackingProbeType,
+        }), isEmpty, reason: '$label: only the steps that get the target ready run before the frames');
+        expect(after.toSet().intersection(const {
+          slewScopeToRaDecType, centerAndRotateType, coolCameraType, startGuidingType, runAutofocusType,
+          trackingProbeType, sequentialContainerType, takeExposureType,
+        }), isEmpty, reason: '$label: no go-to, guiding start, focus, cool or probe after the frames');
+        expect(before, isNot(contains(flatPanelFlatsType)), reason: '$label: the flats follow the frames');
+      }
+      expect(seenOutside, containsAll(outside), reason: 'every kind of step was built by some case');
+    });
+
+    test("a filter plan's one flip trigger carries RecalibrateGuider for a guided Simple Mode plan", () {
+      Map<String, dynamic> flipOf(Map<String, dynamic> b) =>
+          dom.triggersOf(imagingGroupOf(b)).singleWhere((t) => t[r'$type'] == meridianFlipTriggerType);
+      expect(flipOf(target('M31', plan: lr, simple: true))['RecalibrateGuider'], isTrue);
+      expect(flipOf(target('M31', plan: lr)).containsKey('RecalibrateGuider'), isFalse,
+          reason: "the Full UI's plan follows the profile");
+      expect(flipOf(target('M31', plan: lr, guided: false, simple: true)).containsKey('RecalibrateGuider'), isFalse,
+          reason: 'no guider, nothing to calibrate');
+    });
+
+    // A container loops while its conditions hold: a dawn stop alone would
+    // image every filter again and again until dawn.
+    test('the Imaging group runs once: Loop x1 beside its dawn stop', () {
+      for (final dawn in [null, 'Civil Dawn']) {
+        final group = imagingGroupOf(buildTargetBlock(
+            raDeg: 1, decDeg: 2, exposureSeconds: 60, frameCount: 10, filterPlan: lr, stopAtDawn: dawn));
+        final loop = conditionsOf(group).where((c) => c[r'$type'] == loopConditionType);
+        expect(loop.single['Iterations'], 1, reason: 'dawn: $dawn');
+        expect(conditionsOf(group).where((c) => c[r'$type'] == timeConditionType), hasLength(dawn == null ? 0 : 1));
       }
     });
   });
@@ -1050,6 +1344,7 @@ void main() {
         yield* all(c);
       }
     }
+    // The single loop of a one-filter block.
     List<Map<String, dynamic>> loopsOf(Map<String, dynamic> block) =>
         [for (final c in childrenOf(block)) if ((c['Name'] as String? ?? '').endsWith('Imaging')) c];
 
@@ -1060,15 +1355,18 @@ void main() {
     });
 
     for (final label in ['Civil Dawn', 'Nautical Dawn', 'Astronomical Dawn']) {
-      test('$label: one dawn condition on the target block and on each imaging loop', () {
+      test('$label: one dawn condition on the target block and on the Imaging group, none on the filter loops inside', () {
         final block = childrenOf(session(dawn: label, plan: lrgb)).singleWhere((c) => c['Name'] == 'M31');
-        final loops = loopsOf(block);
-        expect(loops, hasLength(2));
-        for (final n in [block, ...loops]) {
+        final group = imagingGroupOf(block);
+        for (final n in [block, group]) {
           final d = dawnsOf(n);
           expect(d, hasLength(1), reason: n['Name'] as String);
           expect(d.single['SelectedProvider'], {r'$type': timeProviders[label]});
         }
+        // The daemon asks the group's dawn before every frame of every loop in it.
+        final loops = childrenOf(group).where(isContainer).toList();
+        expect(loops.map((l) => l['Name']), ['L Imaging', 'R Imaging']);
+        expect(all(block).where((n) => dawnsOf(n).isNotEmpty), [block, group]);
       });
     }
 
@@ -1107,18 +1405,155 @@ void main() {
                 for (final d in dawnsOf(n)) d['SelectedProvider'],
           ];
       final civil = withDawnStop(two, 'Civil Dawn');
-      // M31's block and its two loops, M42's block and its loop.
-      expect(provs(civil), List.filled(5, {r'$type': timeProviders['Civil Dawn']}));
+      // M31's block and its Imaging group, M42's block and its loop.
+      expect(provs(civil), List.filled(4, {r'$type': timeProviders['Civil Dawn']}));
+      expect(all(civil).where((n) => dawnsOf(n).isNotEmpty), hasLength(4), reason: 'none on a loop inside the group');
       final nautical = withDawnStop(civil, 'Nautical Dawn');
-      expect(provs(nautical), List.filled(5, {r'$type': timeProviders['Nautical Dawn']}), reason: 'replaced, not added');
+      expect(provs(nautical), List.filled(4, {r'$type': timeProviders['Nautical Dawn']}), reason: 'replaced, not added');
       final none = withDawnStop(nautical, null);
       expect(provs(none), isEmpty);
       expect(none, two, reason: 'clearing gives back the body it started from');
     });
 
+    // A run built before the Imaging group: every filter loop sits in the
+    // block and has its own dawn stop. It is set, switched and cleared as before.
+    test('withDawnStop still reaches the filter loops of a run built with one loop per filter in the block', () {
+      final group = imagingGroupOf(buildTargetBlock(
+          raDeg: 10, decDeg: 41, targetName: 'M31', exposureSeconds: 120, frameCount: 10, filterPlan: lrgb));
+      final newShape = session(plan: lrgb);
+      final old = withChildren(newShape, [
+        for (final c in childrenOf(newShape))
+          c['Name'] == 'M31' && isContainer(c)
+              ? withChildren(c, [
+                  for (final k in childrenOf(c))
+                    if (k['Name'] == kImagingGroupName) ...childrenOf(group) else k,
+                ])
+              : c,
+      ]);
+      final block = childrenOf(withDawnStop(old, 'Civil Dawn')).singleWhere((c) => c['Name'] == 'M31');
+      final loops = childrenOf(block).where(isContainer).toList();
+      expect(loops.map((l) => l['Name']), ['L Imaging', 'R Imaging']);
+      for (final n in [block, ...loops]) {
+        expect(dawnsOf(n).single['SelectedProvider'], {r'$type': timeProviders['Civil Dawn']}, reason: n['Name'] as String);
+      }
+      expect(withDawnStop(withDawnStop(old, 'Civil Dawn'), null), old);
+    });
+
+    // A container loops while its conditions hold: a dawn stop alone on a
+    // container that had no Loop would repeat its steps until dawn.
+    test('withDawnStop gives a child container with no Loop condition no dawn stop of its own', () {
+      final plain = withChildren(
+        {r'$type': sequentialContainerType, 'Name': 'Notes'},
+        [{r'$type': waitForUserType, 'Text': 'Check the dew heater.'}],
+      );
+      final body = session();
+      final withPlain = withChildren(body, [
+        for (final c in childrenOf(body))
+          c['Name'] == 'M31' && isContainer(c) ? withChildren(c, [plain, ...childrenOf(c)]) : c,
+      ]);
+      final block = childrenOf(withDawnStop(withPlain, 'Civil Dawn')).singleWhere((c) => c['Name'] == 'M31');
+      expect(dawnsOf(block), hasLength(1));
+      expect(dawnsOf(childrenOf(block).singleWhere((c) => c['Name'] == 'Imaging')), hasLength(1));
+      final notes = childrenOf(block).singleWhere((c) => c['Name'] == 'Notes');
+      expect(conditionsOf(notes), isEmpty);
+    });
+
+    // An older app stamped the dawn on every child container of a block, one
+    // with no Loop included. Left there, it would outlive a daytime start (the
+    // container is skipped) or a switch to another dawn.
+    test('withDawnStop takes an old dawn stop off a child container with no Loop condition', () {
+      final civil = dawnsOf(childrenOf(session(dawn: 'Civil Dawn')).singleWhere((c) => c['Name'] == 'M31')).single;
+      final stamped = withConditions(
+        withChildren(
+          {r'$type': sequentialContainerType, 'Name': 'Notes'},
+          [{r'$type': waitForUserType, 'Text': 'Check the dew heater.'}],
+        ),
+        [civil],
+      );
+      final body = session(dawn: 'Civil Dawn');
+      final old = withChildren(body, [
+        for (final c in childrenOf(body))
+          c['Name'] == 'M31' && isContainer(c) ? withChildren(c, [stamped, ...childrenOf(c)]) : c,
+      ]);
+      Map<String, dynamic> notesOf(Map<String, dynamic> b) =>
+          childrenOf(childrenOf(b).singleWhere((c) => c['Name'] == 'M31')).singleWhere((c) => c['Name'] == 'Notes');
+      expect(dawnsOf(notesOf(old)), hasLength(1), reason: 'control: the old body has it');
+
+      expect(conditionsOf(notesOf(withDawnStop(old, null))), isEmpty, reason: 'cleared with the rest');
+      expect(all(withDawnStop(old, null)).where((n) => dawnsOf(n).isNotEmpty), isEmpty);
+      final nautical = withDawnStop(old, 'Nautical Dawn');
+      expect(conditionsOf(notesOf(nautical)), isEmpty, reason: 'not left on the old dawn, and not given the new one');
+      expect(all(nautical).expand(dawnsOf).map((d) => d['SelectedProvider']),
+          everyElement({r'$type': timeProviders['Nautical Dawn']}));
+    });
+
+    // [body] with [extra] in M31's Imaging group, and with [loopDawn] on its
+    // L loop when given: what a user can add there in the Full UI.
+    Map<String, dynamic> editGroup(
+      Map<String, dynamic> body, {
+      Map<String, dynamic>? loopDawn,
+      Map<String, dynamic>? extra,
+    }) =>
+        withChildren(body, [
+          for (final c in childrenOf(body))
+            c['Name'] == 'M31' && isContainer(c)
+                ? withChildren(c, [
+                    for (final k in childrenOf(c))
+                      k['Name'] == kImagingGroupName
+                          ? withChildren(k, [
+                              ?extra,
+                              for (final l in childrenOf(k))
+                                l['Name'] == 'L Imaging' && loopDawn != null
+                                    ? withConditions(l, [...conditionsOf(l), loopDawn])
+                                    : l,
+                            ])
+                          : k,
+                  ])
+                : c,
+        ]);
+    Map<String, dynamic> dawnOn(String label) =>
+        dawnsOf(childrenOf(session(dawn: label)).singleWhere((c) => c['Name'] == 'M31')).single;
+    Map<String, dynamic> inGroup(Map<String, dynamic> body, String name) =>
+        childrenOf(imagingGroupOf(childrenOf(body).singleWhere((c) => c['Name'] == 'M31')))
+            .singleWhere((c) => c['Name'] == name);
+
+    // #1589 — the Imaging group is a level the dawn helpers must see through:
+    // a stale dawn on a loop inside it would stop that filter at the old dawn.
+    test('withDawnStop switches and clears a dawn stop the user added to a filter loop inside the Imaging group', () {
+      final edited = editGroup(session(dawn: 'Civil Dawn', plan: lrgb), loopDawn: dawnOn('Astronomical Dawn'));
+      expect(dawnsOf(inGroup(edited, 'L Imaging')), hasLength(1), reason: 'control: the user added it');
+
+      final nautical = withDawnStop(edited, 'Nautical Dawn');
+      expect(dawnsOf(inGroup(nautical, 'L Imaging')).single['SelectedProvider'],
+          {r'$type': timeProviders['Nautical Dawn']}, reason: 'switched with the rest');
+      expect(dawnsOf(inGroup(nautical, 'R Imaging')), isEmpty, reason: 'none added to a loop inside the group');
+      expect(all(nautical).expand(dawnsOf).map((d) => d['SelectedProvider']),
+          everyElement({r'$type': timeProviders['Nautical Dawn']}));
+
+      final none = withDawnStop(edited, null);
+      expect(all(none).where((n) => dawnsOf(n).isNotEmpty), isEmpty, reason: 'cleared with the rest');
+      expect(conditionsOf(inGroup(none, 'L Imaging')), hasLength(1), reason: 'its Loop condition stays');
+    });
+
+    test('withDawnStop takes a dawn stop off a container with no Loop condition inside the Imaging group and gives it none', () {
+      final notes = withConditions(
+        withChildren(
+          {r'$type': sequentialContainerType, 'Name': 'Notes'},
+          [{r'$type': waitForUserType, 'Text': 'Check the dew heater.'}],
+        ),
+        [dawnOn('Civil Dawn')],
+      );
+      final edited = editGroup(session(dawn: 'Civil Dawn', plan: lrgb), extra: notes);
+      expect(dawnsOf(inGroup(edited, 'Notes')), hasLength(1), reason: 'control: the old body has it');
+
+      expect(conditionsOf(inGroup(withDawnStop(edited, 'Nautical Dawn'), 'Notes')), isEmpty,
+          reason: 'not left on the old dawn, and not given the new one');
+      expect(conditionsOf(inGroup(withDawnStop(edited, null), 'Notes')), isEmpty);
+    });
+
     test('a scheduled start keeps the park and the dawn conditions', () {
       final b = session(dawn: 'Astronomical Dawn', park: true);
-      final s = scheduleRunBody(b, DateTime(2026, 11, 2, 21, 47));
+      final s = scheduleRunBody(b, DateTime(2026, 11, 2, 21, 47), now: DateTime(2026, 11, 2, 18));
       expect(type(childrenOf(s).first), waitForTimeType);
       expect(childrenOf(s).skip(1).toList(), childrenOf(b));
     });

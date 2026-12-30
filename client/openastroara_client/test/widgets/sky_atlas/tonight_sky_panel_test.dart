@@ -1,8 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/state/settings/loaded_section.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/sequence/imaging_run_body.dart';
 import 'package:openastroara/models/sequence/instruction_catalog.dart';
 import 'package:openastroara/models/sequence/nina_dom.dart';
@@ -17,6 +19,7 @@ import 'package:openastroara/state/sequencer/draft_sequences_state.dart';
 import 'package:openastroara/state/planning/planning_prefs_state.dart';
 import 'package:openastroara/state/sky_atlas/target_preview_state.dart';
 import 'package:openastroara/state/sky_atlas/tonight_sky_state.dart';
+import 'package:openastroara/state/sky_atlas/tonights_best_list_state.dart';
 import 'package:openastroara/state/sequencer/sequence_editor_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
 import 'package:openastroara/state/sky_atlas/sky_atlas_state.dart';
@@ -35,6 +38,7 @@ import 'package:openastroara/theme/ara_colors.dart';
 import 'package:openastroara/util/integration_budget.dart';
 import 'package:openastroara/util/optimal_sub.dart';
 import '../../support/imaging_sections.dart';
+import '../../support/settings_values.dart';
 
 /// Records create()/updateSequence() calls; the append path additionally reads
 /// [runState] (null = no active run) and [detail] (the open sequence's body).
@@ -43,11 +47,19 @@ class _RecordingClient implements SequenceClient {
   int? liveAddedIndex;
   Map<String, dynamic>? liveAddedItem;
 
+  /// The steps that close the night have started: the daemon refuses the place.
+  bool refusesLiveAdd = false;
+
   @override
   Future<SequenceDetail> addRunItem(String id,
       {required List<int> parentPath,
       int? index,
       required Map<String, dynamic> item}) async {
+    if (refusesLiveAdd) {
+      final request = RequestOptions(path: '/run/items');
+      throw DioException(
+          requestOptions: request, response: Response(requestOptions: request, statusCode: 422));
+    }
     liveAddedId = id;
     liveAddedIndex = index;
     liveAddedItem = item;
@@ -117,6 +129,10 @@ class _RecordingClient implements SequenceClient {
   @override
   Future<String> resume(String id,
           {bool recenter = true, bool refocus = false}) => throw UnimplementedError();
+  @override
+  Future<String> skipTarget(String id) => throw UnimplementedError();
+  @override
+  Future<Map<String, List<int>>?> getPlanFrames(String id) async => null;
   @override
   Future<String> skipCurrent(String id) => throw UnimplementedError();
   @override
@@ -223,7 +239,7 @@ Widget _host(_RecordingClient client,
         {List<TonightSkyObject>? objects}) =>
     ProviderScope(
       overrides: [
-        tonightSkyProvider.overrideWith((ref) async => objects ?? [_m31]),
+        tonightsBestProvider.overrideWith((ref) async => objects ?? [_m31]),
         ...imagingSectionsFromRig(),
         sequenceApiProvider.overrideWith((ref) => client),
         // No network in widget tests: the Why? preview renders its placeholder.
@@ -239,7 +255,7 @@ void main() {
   testWidgets('#1622 the framing label shows off 1x1 only', (tester) async {
     final container = ProviderContainer(
       overrides: [
-        tonightSkyProvider.overrideWith((ref) async => [_m31]),
+        tonightsBestProvider.overrideWith((ref) async => [_m31]),
         ...imagingSectionsFromRig(),
         sequenceApiProvider.overrideWith((ref) => _RecordingClient()),
         targetPreviewProvider.overrideWith((ref, key) async => null),
@@ -266,7 +282,7 @@ void main() {
   ) async {
     final container = ProviderContainer(
       overrides: [
-        tonightSkyProvider.overrideWith((ref) async => [_m31]),
+        tonightsBestProvider.overrideWith((ref) async => [_m31]),
         ...imagingSectionsFromRig(),
         sequenceApiProvider.overrideWith((ref) => _RecordingClient()),
         targetPreviewProvider.overrideWith((ref, key) async => null),
@@ -279,7 +295,7 @@ void main() {
         container: container,
         child: const MaterialApp(
           locale: Locale('pt', 'BR'),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: appLocalizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(body: TonightSkyPanel()),
         ),
@@ -333,7 +349,7 @@ void main() {
       ),
     );
     final container = ProviderContainer(overrides: [
-      tonightSkyProvider.overrideWith((ref) async => [_m31]),
+      tonightsBestProvider.overrideWith((ref) async => [_m31]),
       ...imagingSectionsFromRig(),
       sequenceApiProvider.overrideWith((ref) => client),
     ]);
@@ -346,6 +362,31 @@ void main() {
     await tester.pump(); // resolve the tonightSky future
     return container;
   }
+
+  testWidgets('a target that the running plan can no longer take: the panel says why, and nothing is made',
+      (tester) async {
+    final client = _RecordingClient()
+      ..runState = const SequenceRunStateInfo(sequenceId: 'seq-open', state: SequenceRunState.running)
+      ..refusesLiveAdd = true;
+    final container = await pumpWithOpenSequence(tester, client);
+
+    await tester.tap(find.byIcon(Icons.playlist_add));
+    await tester.pump();
+    await tester.pump();
+
+    final why = find.text(
+      "The run is ending; this target can't join it. "
+      'To image again, stop the run, then start a new plan.',
+    );
+    expect(why, findsOneWidget);
+    for (final seconds in [1, 6, 1]) {
+      await tester.pump(Duration(seconds: seconds)); // it opens, stays, would close
+    }
+    expect(why, findsOneWidget, reason: 'two sentences take longer to read than 4 seconds');
+    expect(client.createdName, isNull);
+    expect(client.updatedId, isNull);
+    expect(container.read(selectedSequenceIdProvider), 'seq-open');
+  });
 
   testWidgets('with a sequence open, the add action appends the target to it',
       (tester) async {
@@ -725,7 +766,7 @@ void main() {
       'planetarium command provider', (tester) async {
     // Own container so we can read the provider seam after the tap.
     final container = ProviderContainer(overrides: [
-      tonightSkyProvider.overrideWith((ref) async => [_m31]),
+      tonightsBestProvider.overrideWith((ref) async => [_m31]),
       ...imagingSectionsFromRig(),
       sequenceApiProvider.overrideWith((ref) => _RecordingClient()),
     ]);
@@ -851,24 +892,61 @@ void _upNowTests() {
     expect(find.text('Later Nebula'), findsOneWidget);
   });
 
+  testWidgets('Sort and filter: the panel sorts and filters as Simple Mode does',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(_host(_RecordingClient(),
+        objects: [_m31, _nam, _ngc]));
+    await tester.pump();
+    List<double> tops() => [
+          for (final name in ['Andromeda Galaxy', 'Orion Nebula'])
+            tester.getTopLeft(find.textContaining(name)).dy,
+        ];
+    expect(find.text('3 of 3 Targets'), findsOneWidget);
+    expect(find.byKey(const Key('best-sort-altitude')), findsNothing,
+        reason: 'folded until asked for');
+    await tester.tap(find.byKey(const Key('best-controls-toggle')));
+    await tester.pumpAndSettle();
+    final before = tops();
+    expect(before.first, lessThan(before.last));
+
+    await tester.ensureVisible(find.byKey(const Key('best-type-nebula')));
+    await tester.tap(find.byKey(const Key('best-type-nebula')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Andromeda Galaxy'), findsNothing);
+    expect(find.textContaining('Orion Nebula'), findsOneWidget);
+    expect(find.text('2 of 3 Targets'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('best-type-nebula')));
+    await tester.ensureVisible(find.byKey(const Key('best-type-planetary')));
+    await tester.tap(find.byKey(const Key('best-type-planetary')));
+    await tester.pumpAndSettle();
+    expect(find.text('Your filters hide every Target.'), findsOneWidget);
+    await tester.tap(find.text('Clear filters'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Andromeda Galaxy'), findsOneWidget);
+  });
+
   testWidgets('"Up now" with nothing open explains when the next one opens',
       (tester) async {
     final container = ProviderContainer(overrides: [
-      tonightSkyProvider.overrideWith((ref) async => [_risingLater()]),
+      tonightsBestProvider.overrideWith((ref) async => [_risingLater()]),
       ...imagingSectionsFromRig(),
       sequenceApiProvider.overrideWith((ref) => _RecordingClient()),
       targetPreviewProvider.overrideWith((ref, key) async => null),
     ]);
     addTearDown(container.dispose);
-    container.read(tonightSkyUpNowProvider.notifier).set(true);
+    container.read(tonightsBestChoicesProvider.notifier).setShow(BestShow.upNow);
     await tester.pumpWidget(UncontrolledProviderScope(
       container: container,
       child: const MaterialApp(home: Scaffold(body: TonightSkyPanel())),
     ));
     await tester.pump();
-    expect(find.textContaining('Nothing on tonight\'s list is up right now'),
+    expect(find.textContaining('Nothing on the list is up right now'),
         findsOneWidget);
-    expect(find.textContaining('the next one opens at'), findsOneWidget);
+    expect(find.textContaining('The next one opens at'), findsOneWidget);
   });
 }
 
@@ -878,7 +956,7 @@ void _offlineAddTests() {
       (tester) async {
     final drafts = _MemDrafts();
     final container = ProviderContainer(overrides: [
-      tonightSkyProvider.overrideWith((ref) async => [_m31]),
+      tonightsBestProvider.overrideWith((ref) async => [_m31]),
       ...imagingSectionsFromRig(),
       sequenceApiProvider.overrideWith((ref) => null),
       draftSequenceServiceProvider.overrideWithValue(drafts),
@@ -961,7 +1039,7 @@ void _budgetTests() {
 
   Widget host(TonightSkyObject o, {List<StatsTarget>? stats}) => ProviderScope(
         overrides: [
-          tonightSkyProvider.overrideWith((ref) async => [o]),
+          tonightsBestProvider.overrideWith((ref) async => [o]),
           ...imagingSectionsFromRig(),
           sequenceApiProvider.overrideWith((ref) => _RecordingClient()),
           targetPreviewProvider.overrideWith((ref, key) async => null),
@@ -1050,7 +1128,7 @@ void _budgetTests() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     final container = ProviderContainer(overrides: [
-      tonightSkyProvider.overrideWith((ref) async => [_m31]),
+      tonightsBestProvider.overrideWith((ref) async => [_m31]),
     ]);
     addTearDown(container.dispose);
     await tester.pumpWidget(UncontrolledProviderScope(
@@ -1070,12 +1148,12 @@ void _budgetTests() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     final container = ProviderContainer(overrides: [
-      tonightSkyProvider.overrideWith((ref) async => [_m31]),
-      opticsSettingsProvider.overrideWith(() => _SeededOptics(const OpticsSettings(
+      tonightsBestProvider.overrideWith((ref) async => [_m31]),
+      opticsSettingsProvider.overrideWith(() => _SeededOptics(const TestOpticsSettings(
           focalLengthMm: 447, reducerFactor: 1.0, sensorWidthPx: 6248, sensorHeightPx: 4176, pixelSizeUm: 3.76, apertureMm: 91))),
       // Read noise / full well UNSET: the Tier-0 defaults must seed the rows.
-      cameraElectronicsProvider.overrideWith(() => _SeededElectronics(const CameraElectronics(electronsPerAdu: 0.8, quantumEfficiencyPeak: 0.8))),
-      siteSettingsProvider.overrideWith(() => _SeededSite(const SiteSettings(bortleClass: 4, sqmMagPerArcsec2: 21.3))),
+      cameraElectronicsProvider.overrideWith(() => _SeededElectronics(const TestCameraElectronics(electronsPerAdu: 0.8, quantumEfficiencyPeak: 0.8))),
+      siteSettingsProvider.overrideWith(() => _SeededSite(const TestSiteSettings(bortleClass: 4, sqmMagPerArcsec2: 21.3))),
       filterSetProvider.overrideWith(() => _SeededFilters(const FilterSetSettings(filters: [
         PlanningFilter(name: 'Ha 3nm', kind: FilterKind.ha, bandwidthNm: 3),
         PlanningFilter(name: 'L', kind: FilterKind.l),

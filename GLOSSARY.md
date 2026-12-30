@@ -46,6 +46,14 @@ _Avoid_: tonight's darks (they are the camera's, not the night's)
 Which activity holds the Guide Camera at a given moment, and how it passes from one to the next.
 _Avoid_: lease (the guider program's own word), lock
 
+**Rig Occupancy**:
+What is running on the rig and what each routine holds (the mount, a camera, the focuser, the disk).
+_Avoid_: busy (a question asked of it), lock
+
+**Move Admission**:
+The rig's one answer to "may this asker move the mount there?": every slew to a target, park and home names who asks, and the Telescope service checks it for that asker's rules before anything reaches the mount.
+_Avoid_: guard (one rule of it), pre-check
+
 **Polar Align Routine**:
 The steps that measure the polar alignment error while the mount's polar axis is turned, by the person on the mount's bolts or by a Polar Aligner.
 _Avoid_: Polar Align session, Polar Align run
@@ -65,6 +73,10 @@ The one statement of an event the rig sends to the app: its name and what it car
 _Avoid_: event catalog entry, message type
 
 ### Rig
+
+**SBC**:
+The small computer on the telescope that runs AlpacaBridge, Ara Server and Ara Guider. A **new SBC** runs AlpacaBridge but no Ara Server yet; once Ara Server is on it, the app shows a rig.
+_Avoid_: box (in person-facing text; the code says `box`), Pi, server (for the computer)
 
 **Profile Section**:
 One named part of a profile, such as Storage or Site, read and saved as a whole.
@@ -92,20 +104,20 @@ _Avoid_: retry (for the whole attempt)
 
 ### Presentations
 
-**Advanced Mode**:
-The NINA-like presentation of the app, with every option in view. It is the default.
-_Avoid_: Full UI, NINA Mode, Classic Mode
+**Standard**:
+The NINA-like presentation of the app, with every option in view. It is the default. The code calls it `full`.
+_Avoid_: Full UI, Advanced Mode, NINA Mode, Classic Mode
 
 **Simple Mode**:
 The ASIAir-like presentation of the same app, which hides options without removing them or changing their values.
 _Avoid_: Easy Mode, Beginner Mode
 
 **Companion Mode**:
-The phone presentation of the app, built on Simple Mode, with no Advanced Mode behind it.
+Simple Mode on a phone, with no Standard behind it. Not a layout: Simple Mode has the same layout on every device.
 _Avoid_: Mobile Mode
 
 **Preflight**:
-Simple Mode's ordered walk through the steps before imaging (plan, focus, polar alignment, guide), whose last step starts the Session. Not Advanced Mode's Checklist.
+Simple Mode's ordered walk through the steps before imaging (plan, focus, polar alignment, guide), whose last step starts the Session. Not Standard's Checklist.
 _Avoid_: Night Setup, Guided Run, Autopilot
 
 **Screen**:
@@ -113,7 +125,7 @@ One of Simple Mode's five views (Preview, Focus, Polar align, Guide, Queue). Pre
 _Avoid_: mode, panel, page
 
 **Monitor**:
-Simple Mode's full-screen, read-only view of the Session, opened from the left rail's Monitor item at any window width, or from the phone deck's Monitor word. Not a Screen.
+The full-screen, read-only view of the Session, the same page in both looks: opened from Simple Mode's menu or from Standard's bottom bar. Not a Screen.
 _Avoid_: Cockpit, Night Watch, Dashboard
 
 **Conditions tile**:
@@ -123,12 +135,15 @@ _Avoid_: Weather tile
 **Enlarged tile**:
 A Monitor tile a tap has widened over the whole grid, clear of Emergency Stop; a second tap shrinks it, a long press opens the window that owns it. Widget state of Monitor, not kept when it closes.
 
+**Sky Tonight**:
+For a site and a date, when it is dark and where a Target is during that dark. The Sky Album's **Night** identifies the observing night a light belongs to.
+
 **Tonight's Best**:
-Simple Mode's page of the Targets ranked for the rest of tonight, with sort, filters and Image this, opened from the left rail's Best item, the phone deck's Best word or See all on Plan's Tonight's Best row. A page pushed over the shell like Monitor, not a Screen.
+The Targets ranked for the rest of tonight, one list for both looks, with sort, filters and Why. In Simple Mode it is a page pushed over the shell like Monitor, not a Screen, opened from the menu's Best or from See all in Plan's Tonight's Best list; in Standard it is Planning's Tonight's Sky panel.
 _Avoid_: Suggestions, Best list
 
 **Prompt**:
-Something the rig's state asks or tells the person, shown as a dialog in Advanced Mode and as a pill in Simple Mode. Feedback for something the person just did is not a Prompt.
+Something the rig's state asks or tells the person, shown as a dialog in Standard and as a pill in Simple Mode. Feedback for something the person just did is not a Prompt.
 _Avoid_: notification, alert, toast, message (for a rig-raised one)
 
 ### Sky Album
@@ -188,5 +203,5 @@ A pull request that brings a Stable Branch's fixes into `master` or a newer Stab
 _Avoid_: back-port, forward-port, cherry-pick, sync
 
 **Release Notes**:
-The plain-language page `docs/releases/<version>.md` that is the body of a GitHub Release, written for an astronomer deciding whether to build it tonight. `CHANGELOG.md` is the technical record, not the release notes.
+The plain-language page `docs/releases/<version>.md` that is the body of a GitHub Release, written for an astronomer deciding whether to install it tonight. `CHANGELOG.md` is the technical record, not the release notes.
 _Avoid_: changelog (for the notes), release summary

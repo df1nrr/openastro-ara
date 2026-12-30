@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/services/client_error_log.dart';
@@ -25,7 +25,7 @@ class _MemLog extends ClientErrorLog {
   ValueListenable<ClientErrorLogStatus> get status => statusNotifier;
 
   @override
-  Future<int> exportTo(String path) async {
+  Future<int> exportTo(String path, {bool redactEverything = false}) async {
     if (failExport) throw const FileSystemException('disk full');
     exports.add(path);
     return 42;

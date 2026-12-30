@@ -1,7 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../screens/wizard/wizard_shell.dart';
 import '../../../theme/ara_colors.dart';
+import '../../../widgets/page_with_stop.dart';
 
 /// §37 Re-run profile wizard panel. 12h.2 wires the launcher — the wizard
 /// shell itself already exists from Phase 12b.
@@ -13,7 +14,7 @@ class ProfileWizardPanel extends StatelessWidget {
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 520),
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -25,9 +26,8 @@ class ProfileWizardPanel extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               Text(
-                'Walks through the 18-screen / 7-stage wizard again,'
-                'starting from the current profile values as defaults. '
-                'Useful after swapping equipment or moving site.',
+                'Sets up a new profile, step by step. To change this one, '
+                'open Active profile → Manage profiles and tap its pencil.',
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: AraColors.textSecondary,
                 ),
@@ -36,7 +36,7 @@ class ProfileWizardPanel extends StatelessWidget {
               FilledButton.icon(
                 onPressed: () {
                   Navigator.of(context).push(
-                    MaterialPageRoute(
+                    AraPageRoute(
                       builder: (_) => const WizardShell(),
                       fullscreenDialog: true,
                     ),

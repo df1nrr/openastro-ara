@@ -14,12 +14,27 @@
 
 namespace OpenAstroAra.Server.Contracts.WsEvents;
 
-// ADR 0014 step 2: the typed payload of telescope.limit_reached, tied to its token in WsEventCatalog.Payloads.
+// ADR 0014 step 2, family telescope.*: the typed payloads, tied to their tokens in WsEventCatalog.Payloads.
 // Property names serialize snake_case through AraJsonSerializerContext.
 
+/// <summary>Payload of <c>telescope.slew_started</c>: the target (null for a slew nobody aimed: park, home) and where
+/// the mount points now, in hours and degrees. A position the mount does not give is null.</summary>
+public sealed record TelescopeSlewStartedPayload(
+    double? TargetRaHours, double? TargetDecDegrees, double? RaHours, double? DecDegrees);
+
+/// <summary>Payload of <c>telescope.slew_complete</c>: where the mount ended and how long the slew took.</summary>
+public sealed record TelescopeSlewCompletePayload(double? FinalRaHours, double? FinalDecDegrees, double DurationSeconds);
+
+/// <summary>Payload of <c>telescope.slew_aborted</c>: where the mount stopped, and why (a
+/// <c>MountStopReasons</c> token).</summary>
+public sealed record TelescopeSlewAbortedPayload(double? HaltedRaHours, double? HaltedDecDegrees, string Reason);
+
 /// <summary>Payload of <c>telescope.limit_reached</c> (#2044). <c>limit</c> names the limit that tripped: today only
-/// <c>stop_before_meridian</c> (the flip is off and the meridian is <c>minutes</c> away). <c>tracking_stopped</c> is
+/// <c>stop_before_meridian</c> (the meridian is <c>minutes</c> or less away, and the flip is off or the plan waits for a
+/// person). <c>tracking_stopped</c> is
 /// false when the mount did not take the tracking-off command. <c>runs_paused</c> counts the runs a pause was asked
-/// on (0 with no plan running). <c>detail</c> is the English sentence.</summary>
+/// on (0 with no plan running). <c>detail</c> is the English sentence. <c>plan_waits</c> (#2406): the flip is on and the plan
+/// waits for a person; their Resume turns tracking on and flips first. <c>side_unknown</c> (#2355): with <c>plan_waits</c>, the
+/// stop came past the meridian, because nobody can say on which side the mount is.</summary>
 public sealed record TelescopeLimitReachedPayload(
-    string Limit, int Minutes, bool TrackingStopped, int RunsPaused, string Detail);
+    string Limit, int Minutes, bool TrackingStopped, int RunsPaused, string Detail, bool? PlanWaits = null, bool? SideUnknown = null);

@@ -48,6 +48,7 @@ namespace OpenAstroAra.Test {
             public readonly List<NotificationDto> Notifications = new();
             public readonly List<string> WsTopics = new();
             public readonly Guid RunId = Guid.NewGuid();
+            public int StopsTaken;
             public readonly HeadlessProfileService Profile = new();
             public readonly List<EquipmentFaultEvent> Faults = new();
             public readonly List<EquipmentFaultEvent> Recovered = new();
@@ -142,6 +143,7 @@ namespace OpenAstroAra.Test {
                 fake.BroadcastAsync(PhdEvents.GuidingStopped()).GetAwaiter().GetResult();
                 fake.BroadcastAsync(PhdEvents.AppState("Stopped")).GetAwaiter().GetResult();
                 fake.OnRpc("get_app_state", JsonValue.Create("Stopped"));
+                Interlocked.Increment(ref rig.StopsTaken);
                 return JsonValue.Create(0);
             });
             await rig.Service.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None).ConfigureAwait(false);
@@ -169,10 +171,13 @@ namespace OpenAstroAra.Test {
 
         // Dec walks off 0.5 px a frame with every Dec pulse at the maximum: a runaway on the frame the
         // streak completes, and the frames after it are ignored.
-        private static async Task RunAwayAsync(Rig rig, FakeGuider fake) {
+        private static async Task RunAwayAsync(Rig rig, FakeGuider fake, bool trips = true) {
+            var stops = Volatile.Read(ref rig.StopsTaken);
             for (var n = 1; n <= GuideAxisRunaway.Steps + 2; n++) {
                 await StepAsync(rig, fake, dec: 0.5 * n, decMs: MaxPulseMs).ConfigureAwait(false);
             }
+            // The daemon stops guiding in the background: a restart sent before the guider took that stop is undone by it.
+            Assert.That(!trips || await WaitUntilAsync(() => Volatile.Read(ref rig.StopsTaken) > stops).ConfigureAwait(false), Is.True, "the guider never took the stop");
         }
 
         private static int StopCaptures(FakeGuider fake) => fake.ReceivedMethods.Count(m => m == "stop_capture");
@@ -204,6 +209,8 @@ namespace OpenAstroAra.Test {
             Assert.That(await WaitUntilAsync(() => rig.Paused() == 1).ConfigureAwait(false), Is.True, "on_guider_lost pauses the run");
             rig.Sequencer.Verify(s => s.PauseActiveRunsAsync(true, It.IsAny<CancellationToken>()), Times.Once,
                 "an adoptable pause: the frame in progress stops too (#1891)");
+            rig.Sequencer.Verify(s => s.LeaveToThePerson(It.Is<IReadOnlyCollection<Guid>>(ids => ids.Single() == rig.RunId), true), Times.Once,
+                "Ara does not start guiding again by itself, so the person ends this pause (#2406)");
             Assert.That(await WaitUntilAsync(() => rig.NotificationTitles().Count == 1).ConfigureAwait(false), Is.True);
             Assert.That(rig.NotificationTitles()[0], Is.EqualTo("Dec guiding ran away — sequence paused"));
             lock (rig.Notifications) {
@@ -527,7 +534,7 @@ namespace OpenAstroAra.Test {
             await StartGuidingAsync(fake).ConfigureAwait(false);
             await fake.BroadcastAsync(PhdEvents.Paused()).ConfigureAwait(false);
 
-            await RunAwayAsync(rig, fake).ConfigureAwait(false);
+            await RunAwayAsync(rig, fake, trips: false).ConfigureAwait(false);
 
             AssertNoRunaway(rig, fake);
         }

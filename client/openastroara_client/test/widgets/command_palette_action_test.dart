@@ -1,6 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/services/saved_server_service.dart';
 import 'package:openastroara/state/saved_server_state.dart';
@@ -51,6 +54,12 @@ class _FakeLifecycleClient implements SequenceClient {
   Future<SequenceRunStateInfo?> getRunState(String id) async => null;
   @override
   void close() {}
+  @override
+  Future<SequenceDetail> getSequenceDetail(String id) async =>
+      SequenceDetail(id: id, name: id, body: const {
+        r'$type': 'X.SequentialContainer',
+        'Items': <Object?>[],
+      });
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError('${invocation.memberName}');
 }
@@ -115,10 +124,11 @@ class _FakeMountApi implements EquipmentDeviceClient<MountStatus> {
   Future<void> disconnect() async {}
   @override
   Future<void> command(String subpath, [Map<String, dynamic>? body]) async {
-    if (throwOnCommand) throw Exception('mount offline');
+    if (commandError case final error?) throw error;
     commands.add(body == null ? subpath : '$subpath $body');
   }
-  bool throwOnCommand = false;
+  /// What the rig, or the link to it, answers to a command instead of taking it.
+  Object? commandError;
   @override
   void close() {}
 }
@@ -147,17 +157,28 @@ class _NoSwitches extends SwitchListNotifier {
 /// A palette over a rig with fake mount and camera clients ([connected] false
 /// = no active server, so every notifier action returns false).
 Future<(ProviderContainer, _FakeMountApi, _FakeCameraApi)> _pumpEquipmentPalette(WidgetTester tester,
-    {bool connected = true, bool mountThrows = false}) async {
-  final mountApi = _FakeMountApi()..throwOnCommand = mountThrows;
+    {bool connected = true, Object? mountError, Locale? locale}) async {
+  final mountApi = _FakeMountApi()..commandError = mountError;
   final cameraApi = _FakeCameraApi();
   final container = await _pumpPalette(tester, [
     if (connected) activeServerProvider.overrideWithValue(const AraServer(hostname: 'rig', port: 1)),
     mountApiFactoryProvider.overrideWithValue((_) => mountApi),
+    sequenceApiProvider.overrideWithValue(null), // no plan on the rig
     cameraStatusApiFactoryProvider.overrideWithValue((_) => cameraApi),
     switchListProvider.overrideWith(_NoSwitches.new),
     wsEventsProvider.overrideWith((ref) => const Stream.empty()),
-  ]);
+  ], locale: locale);
   return (container, mountApi, cameraApi);
+}
+
+/// The rig's 409 to a mount command, raw as the mount's API file passes it on.
+DioException _refused(Map<String, Object?> body) {
+  final request = RequestOptions(path: '/api/v1/equipment/telescope/park');
+  return DioException(
+    requestOptions: request,
+    type: DioExceptionType.badResponse,
+    response: Response(requestOptions: request, statusCode: 409, data: body),
+  );
 }
 
 class _FakeSeqClient implements SequenceClient {
@@ -182,7 +203,7 @@ final _m31 = TonightSkyObject(
   score: 90, hoursFreeScore: 60,
 );
 
-Future<ProviderContainer> _pumpPalette(WidgetTester tester, List<Object> extra) async {
+Future<ProviderContainer> _pumpPalette(WidgetTester tester, List<Object> extra, {Locale? locale}) async {
   final container = ProviderContainer(overrides: [
     savedServerServiceProvider.overrideWithValue(_FakeSavedServerService()),
     ...extra,
@@ -191,6 +212,9 @@ Future<ProviderContainer> _pumpPalette(WidgetTester tester, List<Object> extra) 
   await tester.pumpWidget(UncontrolledProviderScope(
     container: container,
     child: MaterialApp(
+      locale: locale,
+      localizationsDelegates: appLocalizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
       home: Scaffold(
         body: Builder(
           builder: (context) => Center(
@@ -317,6 +341,8 @@ void main() {
       expect(find.byType(TextField), findsNothing, reason: 'the palette popped before the dialog');
       await tester.tap(find.text('Run anyway'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Start run'));
+      await tester.pumpAndSettle();
       expect(client.calls, ['start seq-1']);
     });
 
@@ -409,15 +435,47 @@ void main() {
       final (_, mountApi, _) = await _pumpEquipmentPalette(tester, connected: false);
       await _pick(tester, 'park the mount', 'Park the mount');
       expect(mountApi.commands, isEmpty);
-      expect(find.textContaining('Could not park the mount — the device is not connected'), findsOneWidget);
+      expect(find.textContaining("Couldn't park the mount — the device is not connected"), findsOneWidget);
     });
 
-    testWidgets('a failing command is reported with its error', (tester) async {
-      final (_, mountApi, _) = await _pumpEquipmentPalette(tester, mountThrows: true);
+    testWidgets('a failing command says what failed and why, never the raw error text', (tester) async {
+      final (_, mountApi, _) = await _pumpEquipmentPalette(tester,
+          mountError: DioException.connectionError(requestOptions: RequestOptions(), reason: 'RAW TEXT'));
       await _pick(tester, 'park the mount', 'Park the mount');
       expect(mountApi.commands, isEmpty);
-      expect(find.textContaining('Could not park the mount: '), findsOneWidget);
-      expect(find.textContaining('mount offline'), findsOneWidget);
+      expect(find.textContaining("Couldn't park the mount — your rig didn't answer."), findsOneWidget);
+      expect(find.textContaining('RAW TEXT'), findsNothing);
+      expect(find.textContaining('DioException'), findsNothing);
+    });
+
+    testWidgets("a refused Park says why with the words of the app, in the app's language", (tester) async {
+      const locale = Locale('pt', 'BR');
+      await _pumpEquipmentPalette(tester,
+          mountError: _refused({
+            'title': 'Polar Align is moving the mount',
+            'reason': 'polar-align-moving-mount',
+            'detail': 'THE DAEMON SENTENCE',
+          }),
+          locale: locale);
+      await _pick(tester, 'park the mount', 'Park the mount');
+      expect(find.text(lookupAppLocalizations(locale).refusalPolarAlignMovingMount), findsOneWidget);
+    });
+
+    testWidgets('Park refused for an unverified position, and the question cancelled, says why', (tester) async {
+      final l = lookupAppLocalizations(const Locale('en'));
+      final (_, mountApi, _) = await _pumpEquipmentPalette(tester,
+          mountError: _refused({
+            'title': "The mount's position is unverified",
+            'reason': 'mount-position-unverified',
+            'position_unverified_reason': 'at_home_on_connect',
+            'home_is_sensor_search': false,
+            'detail': 'THE DAEMON SENTENCE',
+          }));
+      await _pick(tester, 'park the mount', 'Park the mount');
+      await tester.tap(find.text(l.homeAskCancel));
+      await tester.pumpAndSettle();
+      expect(mountApi.commands, isEmpty);
+      expect(find.text(l.refusalMountPositionUnverified), findsOneWidget);
     });
   });
 
@@ -437,7 +495,7 @@ void main() {
   });
 
   testWidgets('#1170 a Tonight\'s Sky row is a "Go to" entry that centres the planetarium', (tester) async {
-    final container = await _pumpPalette(tester, [tonightSkyProvider.overrideWith((ref) async => [_m31])]);
+    final container = await _pumpPalette(tester, [tonightsBestProvider.overrideWith((ref) async => [_m31])]);
     // The Planning tab keeps the selection alive by watching it; stand in for it.
     container.listen(selectedTonightObjectProvider, (_, _) {});
     await tester.pumpAndSettle();

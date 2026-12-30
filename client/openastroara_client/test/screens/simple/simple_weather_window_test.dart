@@ -2,8 +2,8 @@ import 'dart:io';
 import 'dart:typed_data' show ByteData;
 
 import 'package:clock/clock.dart';
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart' show FontLoader;
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -15,11 +15,13 @@ import 'package:openastroara/state/equipment/weather_state.dart';
 import 'package:openastroara/state/settings/safety_policies_state.dart';
 import 'package:openastroara/state/settings/loaded_section.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/services/profile_api.dart';
 import 'package:openastroara/state/profile_management_state.dart';
 import 'package:openastroara/theme/ara_colors.dart';
 import 'package:openastroara/widgets/equipment/equipment_glyphs.dart';
+import '../../support/settings_values.dart';
 
 class _Weather extends WeatherNotifier {
   _Weather(this.json);
@@ -67,7 +69,7 @@ Future<void> _pump(
   Map<String, dynamic> wire, {
   bool inSettings = false,
   DeviceDriver? driver,
-  SafetyPolicies policies = const SafetyPolicies(
+  SafetyPolicies policies = const TestSafetyPolicies(
     weatherTriggersEnabled: true,
     maxWindKmh: 30,
     maxHumidityPct: 85,
@@ -101,7 +103,7 @@ Future<void> _pump(
       child: MaterialApp(
         locale: locale,
         theme: ThemeData(fontFamily: font),
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        localizationsDelegates: appLocalizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(
           body: Align(
@@ -146,7 +148,6 @@ void main() {
     'a tile for each reading, wind in km/h with its direction and gusts',
     (tester) async {
       await _pump(tester, _wire());
-      expect(find.text('Weather · CloudWatcher'), findsOneWidget);
       expect(_said(tester, 'cloud'), startsWith('Cloud cover 12 %'));
       expect(
         _said(tester, 'sqm'),
@@ -385,19 +386,22 @@ void main() {
   final fonts =
       '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts';
   final hasFonts = File('$fonts/Roboto-Regular.ttf').existsSync();
+  // Loaded once, not inside each test: under Flutter 3.50 a font load in a
+  // test body leaves a system-fonts frame callback pending at teardown.
+  setUpAll(() async {
+    if (!hasFonts) return;
+    final roboto = FontLoader('Roboto');
+    for (final f in ['Roboto-Regular.ttf', 'Roboto-Medium.ttf']) {
+      roboto.addFont(
+        Future.value(ByteData.view(File('$fonts/$f').readAsBytesSync().buffer)),
+      );
+    }
+    await roboto.load();
+  });
   testWidgets(
     'narrow and in Portuguese, the limit is not cut off',
     skip: !hasFonts,
     (tester) async {
-      final roboto = FontLoader('Roboto');
-      for (final f in ['Roboto-Regular.ttf', 'Roboto-Medium.ttf']) {
-        roboto.addFont(
-          Future.value(
-            ByteData.view(File('$fonts/$f').readAsBytesSync().buffer),
-          ),
-        );
-      }
-      await roboto.load();
       await _pump(
         tester,
         _wire(
@@ -424,15 +428,6 @@ void main() {
     'narrow and in Portuguese, a gust past the limit is not cut off',
     skip: !hasFonts,
     (tester) async {
-      final roboto = FontLoader('Roboto');
-      for (final f in ['Roboto-Regular.ttf', 'Roboto-Medium.ttf']) {
-        roboto.addFont(
-          Future.value(
-            ByteData.view(File('$fonts/$f').readAsBytesSync().buffer),
-          ),
-        );
-      }
-      await roboto.load();
       // 22 km/h sustained (under 30), 54 km/h gusts (over): the gust is
       // the amber part of the caption.
       await _pump(
@@ -467,15 +462,6 @@ void main() {
     testWidgets('at ${scale}x text nothing overflows', skip: !hasFonts, (
       tester,
     ) async {
-      final roboto = FontLoader('Roboto');
-      for (final f in ['Roboto-Regular.ttf', 'Roboto-Medium.ttf']) {
-        roboto.addFont(
-          Future.value(
-            ByteData.view(File('$fonts/$f').readAsBytesSync().buffer),
-          ),
-        );
-      }
-      await roboto.load();
       tester.platformDispatcher.textScaleFactorTestValue = scale;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       // The window grows with the text, as the shell sizes it.
@@ -505,7 +491,7 @@ void main() {
   testWidgets('nothing is marked while weather does not trigger safety', (
     tester,
   ) async {
-    await _pump(tester, _wire(), policies: const SafetyPolicies());
+    await _pump(tester, _wire(), policies: const TestSafetyPolicies());
     expect(find.textContaining('past the safety limit'), findsNothing);
     expect(find.textContaining('limit 85 %'), findsNothing);
   });

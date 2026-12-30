@@ -1,13 +1,15 @@
 import 'dart:async';
 import 'dart:developer' as developer;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'l10n/app_localizations.dart';
+import 'l10n/l10n.dart';
+import 'l10n_delegates.dart';
 import 'state/app_locale_state.dart';
 
 import 'app_version.dart';
+import 'smoke_planning.dart';
 import 'screens/app_shell.dart';
 import 'screens/simple/simple_safety_alarm.dart';
 import 'screens/simple/simple_shell.dart';
@@ -15,7 +17,9 @@ import 'state/simple_mode_state.dart';
 import 'screens/first_run_screen.dart';
 import 'screens/launch_profile_screen.dart';
 import 'screens/offline_launch_screen.dart';
+import 'util/app_licenses.dart';
 import 'util/reduce_motion.dart';
+import 'widgets/shutdown_window.dart';
 import 'widgets/simple_snack_bar_messenger.dart';
 import 'widgets/plan_offline_button.dart';
 import 'services/client_error_handlers.dart';
@@ -25,18 +29,22 @@ import 'services/window_mode.dart';
 import 'state/client_gps_state.dart';
 import 'state/album/album_art.dart';
 import 'state/backup/backup_stream_state.dart';
+import 'state/last_place_state.dart';
 import 'state/launch_gate_state.dart';
 import 'state/settings/migrated_sections.dart';
 import 'state/sky_atlas/dso_catalog_state.dart';
 import 'state/saved_server_state.dart';
 import 'state/pending_profile_drafts_state.dart';
 import 'theme/ara_theme.dart';
+import 'widgets/sky_atlas/sky_slot.dart';
+import 'widgets/flip_alert_layer.dart';
 import 'widgets/night_filter.dart';
+import 'widgets/newer_version.dart';
 import 'widgets/night_hotkey.dart';
 import 'widgets/sky_atlas/linux_planetarium_overlay.dart';
 import 'widgets/adaptive_controls.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   startPerfLog();
   // #1111 — the client's own error log. Installed before runApp so the very
@@ -46,13 +54,25 @@ Future<void> main() async {
   ClientErrorHandlers.install(errorLog);
   unawaited(_noteLaunch(errorLog));
   registerAlbumArtLicenses();
-  runApp(
-    ProviderScope(
-      overrides: [clientErrorLogProvider.overrideWithValue(errorLog)],
-      child: const OpenAstroAraApp(),
-    ),
-  );
+  registerBundledAssetLicenses();
+  runApp(rootFor(args, errorLog));
 }
+
+/// What the app starts with. [args] are the command line's, which the
+/// desktop runners pass on; the two there are count in the smoke
+/// build alone ([kSmokeBuild]). In every other build the check is a constant
+/// `false`, so the compiler leaves it and [SmokePlanning] out.
+@visibleForTesting
+Widget rootFor(List<String> args, ClientErrorLog errorLog) =>
+    kSmokeBuild && args.contains('--smoke-planning')
+    ? SmokePlanning(
+        errorLog: errorLog,
+        alarm: args.contains('--smoke-alarm'),
+      )
+    : ProviderScope(
+        overrides: [clientErrorLogProvider.overrideWithValue(errorLog)],
+        child: const OpenAstroAraApp(),
+      );
 
 /// First entry of every run. The VM service URL is included when there is
 /// one (debug/profile) — with it, a `flutter attach` or DevTools can reach a
@@ -81,27 +101,30 @@ Future<void> _noteLaunch(ClientErrorLog log) async {
 class OpenAstroAraApp extends StatelessWidget {
   /// [home] replaces the launch router; tests use it to put a plain page under
   /// the real root (theme, night filter, hotkey) without the router's providers.
-  const OpenAstroAraApp({super.key, @visibleForTesting this.home});
+  const OpenAstroAraApp({super.key, this.home});
 
-  /// Test seam only; production always routes through `_RootRouter`.
-  @visibleForTesting
+  /// For tests and [SmokePlanning] only; the app people get always routes
+  /// through `_RootRouter`.
   final Widget? home;
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
+    final app = MaterialApp(
       title: 'OpenAstro Ara',
       theme: araTheme,
       // The device's language where Ara has it (lib/l10n), English otherwise.
-      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      localizationsDelegates: appLocalizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
+      localeListResolutionCallback: appLocaleFor,
       // The diagonal DEBUG ribbon overlaps top-right app-bar actions (e.g. the
       // first-run Rescan button); it adds nothing for users, so hide it.
       debugShowCheckedModeBanner: false,
       showPerformanceOverlay: kAraPerf,
       // The Linux planetarium overlay subscribes to this so the native GTK
       // webview hides when a route is pushed over the shell (no-op elsewhere).
-      navigatorObservers: [planetariumRouteObserver],
+      navigatorObservers: [planetariumRouteObserver, popupOnTopObserver],
+      // Up to ShutdownSystemEvents, which tells the system.
+      onNavigationNotification: (_) => false,
       // Always the same widget type above the Navigator, on or off — see
       // NightFilter for why the Navigator's parent must never change.
       // The language pick overrides below MaterialApp, so a change never
@@ -112,11 +135,14 @@ class OpenAstroAraApp extends StatelessWidget {
             builder: (context, ref, _) => Localizations.override(
               context: context,
               locale: ref.watch(appLocaleProvider),
-              // Simple Mode's alarm (the one popup kept) and its message
+              // The safety alarm of either look, and Simple Mode's message
               // pills, over every screen; every snackbar there is a pill.
               child: SimpleScaffoldMessenger(
-                child: SimpleSafetyAlarmLayer(
-                  child: child ?? const SizedBox.shrink(),
+                child: SafetyAlarmLayer(
+                  // Under the safety alarm, in both shells.
+                  child: FlipAlertLayer(
+                    child: child ?? const SizedBox.shrink(),
+                  ),
                 ),
               ),
             ),
@@ -125,6 +151,7 @@ class OpenAstroAraApp extends StatelessWidget {
       ),
       home: NightHotkey(child: home ?? const _RootRouter()),
     );
+    return ShutdownSystemEvents(child: app);
   }
 }
 
@@ -167,10 +194,10 @@ class _RootRouter extends ConsumerWidget {
     // profile box, the cache seed and the gear hydration belong to the old rig.
     ref.listen(launchGateRearmProvider, (previous, next) {});
     ref.listen(migratedSectionsResetProvider, (previous, next) {});
+    // Each look opens where it was left, after a switch and a restart.
+    ref.listen(lastPlaceProvider, (previous, next) {});
     // ALP-4890 — a relaunch enters on the rig's active profile.
     ref.listen(launchAutoEnterProvider, (previous, next) {});
-    // #1570 — the full UI goes back to the profile screen after 15 s without the rig.
-    ref.listen(rigUnreachableReturnProvider, (previous, next) {});
     final saved = ref.watch(savedServersProvider);
     final gatePassed = ref.watch(profileGatePassedProvider);
     final offline = ref.watch(offlineModeProvider);
@@ -178,7 +205,7 @@ class _RootRouter extends ConsumerWidget {
     // the profile box: with servers saved the flow would otherwise resume one
     // step in, and "back to the launchpad" should mean screen one.
     final serverChooserRequested = ref.watch(serverChooserRequestedProvider);
-    // ALP-4810 — Simple Mode (behind its experimental toggle) picks the shell.
+    // ALP-4810 — the look this computer chose (a phone: Simple Mode) picks the shell.
     final shell = shellFor(simple: ref.watch(simpleModeActiveProvider));
     final Widget routed = saved.when(
       data: (servers) => offline
@@ -235,7 +262,16 @@ class _RootRouter extends ConsumerWidget {
         inShell ? WindowMode.workstation : WindowMode.launchpad,
       ),
     );
-    return routed;
+    // The app's one sky page loads under the launch screens, and moves into the
+    // shell when it opens.
+    if (inShell) return routed;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        const ParkedSky(),
+        NewerVersionOver(child: routed),
+      ],
+    );
   }
 }
 

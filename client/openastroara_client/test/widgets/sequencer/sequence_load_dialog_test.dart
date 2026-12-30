@@ -1,11 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/sequence/sequence_node.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
 import 'package:openastroara/models/sequence/sequence_share_export.dart';
+import 'package:openastroara/models/sequence/nina_dom.dart';
 import 'package:openastroara/services/sequence_api.dart';
 import 'package:openastroara/state/sequencer/sequence_editor_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
@@ -36,6 +37,10 @@ class _FakeClient implements SequenceClient {
       throw UnimplementedError();
   @override
   Future<SequenceDetail> moveRunItem(String id, List<int> path, int newIndex) =>
+      throw UnimplementedError();
+  @override
+  Future<SequenceDetail> setRunFields(String id, List<FieldChange> changes,
+          {String? baseModifiedUtc}) =>
       throw UnimplementedError();
 
   @override
@@ -79,8 +84,17 @@ class _FakeClient implements SequenceClient {
   @override
   Future<String> pause(String id) async => 'op';
   @override
+  Future<String> pauseAfterFrame(String id) async => 'op';
+  @override
+  Future<String> resumeAtCameraAngle(String id) =>
+      throw UnimplementedError();
+  @override
   Future<String> resume(String id,
           {bool recenter = true, bool refocus = false}) async => 'op';
+  @override
+  Future<String> skipTarget(String id) => throw UnimplementedError();
+  @override
+  Future<Map<String, List<int>>?> getPlanFrames(String id) async => null;
   @override
   Future<String> skipCurrent(String id) async => 'op';
   @override

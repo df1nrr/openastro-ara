@@ -12,6 +12,11 @@
 #                  1.1.0~~nightly202611190317.gabc1234).
 #   output-dir   — where to write the resulting .deb (default: ./dist).
 #
+# Environment:
+#   SEED_CACHE_DIR — optional folder that keeps the downloaded sky catalogs, so
+#                  the next build does not need the network for them. Unset:
+#                  every build downloads them.
+#
 # Produces: <output-dir>/openastroara-server_<version>_arm64.deb
 #
 # CI uses this script after the existing publish step in server-build.
@@ -68,12 +73,28 @@ if [ -f "$SEED_MANIFEST" ]; then
     fname="$(basename "$url")"
     dest="$STAGE/opt/openastroara/seed-data/$pkg_id"
     mkdir -p "$dest"
+    # A kept copy is named after its checksum and checked like a download: a
+    # changed catalog or a damaged copy is downloaded again.
+    kept="${SEED_CACHE_DIR:+$SEED_CACHE_DIR/$sha}"
+    if [ -n "$kept" ] && [ -f "$kept" ] && [ "$(sha256sum "$kept" | cut -d' ' -f1)" = "$sha" ]; then
+      echo "seed: $pkg_id <- $fname (kept copy)"
+      cp "$kept" "$dest/$fname"
+      continue
+    fi
     echo "seed: $pkg_id <- $fname"
-    curl -fsSL --retry 3 -o "$dest/$fname" "$url"
+    # A short outage must not end the build: eight more tries with a pause that
+    # doubles from 1 s, none after 5 minutes. A transfer that stands still for
+    # 60 s counts as failed.
+    curl -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 60 \
+      --retry 8 --retry-all-errors --retry-max-time 300 -o "$dest/$fname" "$url"
     actual="$(sha256sum "$dest/$fname" | cut -d' ' -f1)"
     if [ "$actual" != "$sha" ]; then
       echo "error: seed $pkg_id sha256 mismatch (expected $sha, got $actual)" >&2
       exit 1
+    fi
+    if [ -n "$kept" ]; then
+      mkdir -p "$SEED_CACHE_DIR"
+      cp "$dest/$fname" "$kept"
     fi
   done < "$SEED_MANIFEST"
 fi
@@ -101,8 +122,15 @@ for doc in LICENSE.txt NOTICE.md 3rd-party-licenses.txt; do
     cp "$REPO_ROOT/$doc" "$DOC_DIR/"
 done
 
-# Render the control file from the template + version.
-sed "s/@VERSION@/$VERSION/g" "$STAGE/DEBIAN/control.template" > "$STAGE/DEBIAN/control"
+# Installed-Size, in KiB, the way dpkg counts it: each file rounded up to a whole KiB, and one for each
+# folder. The updater on the rig compares it with the free disk space before it installs anything.
+FILES_KIB="$(find "$STAGE" -path "$STAGE/DEBIAN" -prune -o -type f -exec ls -ln {} + | awk '{ kib += int(($5 + 1023) / 1024) } END { print kib }')"
+FOLDERS="$(find "$STAGE" -path "$STAGE/DEBIAN" -prune -o -type d -print | wc -l)"
+INSTALLED_SIZE=$((FILES_KIB + FOLDERS))
+
+# Render the control file from the template.
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@INSTALLED_SIZE@/$INSTALLED_SIZE/g" \
+  "$STAGE/DEBIAN/control.template" > "$STAGE/DEBIAN/control"
 rm "$STAGE/DEBIAN/control.template"
 
 # Normalize source/publish umasks before applying executable exceptions. `cp -r`
@@ -140,6 +168,7 @@ if command -v systemd-analyze > /dev/null; then
     systemd-analyze verify "$STAGE/etc/systemd/system/openastroara-server.service" \
         "$STAGE/etc/systemd/system/openastroara-storage@.service" \
         "$STAGE/etc/systemd/system/openastroara-poweroff.service" \
+        "$STAGE/etc/systemd/system/openastroara-reboot.service" \
         2>&1 | grep -v 'systemd does not run with system instance' || true
 fi
 

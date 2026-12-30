@@ -35,7 +35,10 @@ The two buckets are not symmetrical, on purpose:
           test or build. Root-level FILES are not covered by that argument:
           `.gitattributes` can rewrite the bytes of `client/**` at checkout,
           so an unrecognised root file sets both buckets.
-          `.github/workflows/ci.yml` is the one directory-path exception.
+          `.github/workflows/ci.yml`, SHARED_FIXTURES and what the Linux
+          smoke of `client-build` reads (its scripts, scripts/version.py,
+          docs/RUNNING.md and packaging/client/, #1202, #1203) are the
+          directory-path exceptions.
 """
 
 from __future__ import annotations
@@ -74,13 +77,26 @@ INERT_DIRS = (
     "changelog.d/",
 )
 
-# Files under an INERT_DIRS prefix that a .NET test reads: they run the dotnet
-# jobs and are not docs_only. SequenceV2FieldTableTest compares the checked-in
+# Files under an INERT_DIRS prefix that a job reads: they run that job's bucket
+# and are not docs_only. SequenceV2FieldTableTest compares the checked-in
 # v2 schema with the one the daemon generates from its tables, and the v2
 # tests read the kind and field rows of the spec through SequenceV2Spec (#2025).
-INERT_DIR_BUILD_INPUTS = frozenset(
-    {"docs/specs/sequence-v2.md", "docs/specs/sequence-v2.schema.json"}
-)
+INERT_DIR_BUILD_INPUTS = {
+    "docs/specs/sequence-v2.md": frozenset({"dotnet"}),
+    "docs/specs/sequence-v2.schema.json": frozenset({"dotnet"}),
+    # The Linux smoke in client-build installs the packages its table names
+    # (#1202). Without this a wrong name would first fail somebody else's PR.
+    "docs/RUNNING.md": frozenset({"client"}),
+}
+
+# What the client uploads for its NINA sample files. The client's
+# nina_import_upload_test.dart and the daemon's NinaImportUploadTest are both
+# held to these files, so a change to one runs both sides.
+SHARED_FIXTURES = "OpenAstroAra.Test/fixtures/nina-import/"
+
+# The Linux app's packages, which client-build makes and installs (#1203). The rest of
+# packaging/ is the server's.
+CLIENT_PACKAGING = "packaging/client/"
 
 # Root-level files that are prose and nothing else. Deliberately short:
 # every other root file falls through to the open `dotnet` default. In
@@ -134,6 +150,18 @@ SCRIPT_RULES = {
     # Produces 3rd-party-licenses.txt, which server-build diffs; server-build
     # runs on docs_only regardless, so this is stated, not load-bearing.
     "scripts/generate-3rd-party-licenses.py": frozenset({"dotnet"}),
+    # The Linux smoke in client-build (#1202).
+    "scripts/linux-smoke.sh": frozenset({"client"}),
+    "scripts/linux-smoke-all.sh": frozenset({"client"}),
+    "scripts/linux-smoke-container.sh": frozenset({"client"}),
+    "scripts/linux-smoke-gbm.c": frozenset({"client"}),
+    "scripts/linux-smoke-close.py": frozenset({"client"}),
+    "scripts/linux-smoke-exit.c": frozenset({"client"}),
+    "scripts/linux-runtime-packages.py": frozenset({"client"}),
+    "scripts/check-linux-smoke.py": frozenset({"client"}),
+    # packaging/client/build.sh in client-build asks it for the version of the packages
+    # (#1203). It also names server-build's .deb, as nightly-version.py below does.
+    "scripts/version.py": frozenset({"client"}),
     # Standalone tooling, unit-tested by the Sanity job, read by nothing else.
     "scripts/check-flutter-release.py": NONE,
     # PR-body and decision-record gates: run by pr-body.yml, decision-records.yml,
@@ -143,6 +171,7 @@ SCRIPT_RULES = {
     "scripts/check-adr-scope.py": NONE,
     "scripts/check-adr-shape.py": NONE,
     "scripts/check-falsified-by.py": NONE,
+    "scripts/check-feature-gaps.py": NONE,
     "scripts/check-pr-template.py": NONE,
     "scripts/check-settings-registry.mjs": NONE,
     "scripts/check-help-registry.mjs": NONE,
@@ -155,11 +184,10 @@ SCRIPT_RULES = {
     "scripts/auto-queue.sh": NONE,
     # Release tooling (#2093, docs/RELEASES.md): run by release.yml,
     # issue-labels.yml, close-linked-issues.yml, pr-body.yml (merge-down.py via
-    # check-falsified-by.py) and the Sanity job's tests. version.py and
-    # nightly-version.py (which reads changelog-fragments.py) also name
-    # server-build's .deb; server-build is gated on docs_only, not dotnet, so
-    # it runs for them regardless. No job gated on dotnet or client reads them.
-    "scripts/version.py": NONE,
+    # check-falsified-by.py) and the Sanity job's tests. nightly-version.py
+    # (which reads changelog-fragments.py) also names server-build's .deb;
+    # server-build is gated on docs_only, not dotnet, so it runs for it
+    # regardless. No job gated on dotnet or client reads them.
     "scripts/release-tag.py": NONE,
     "scripts/release-tag-cases.txt": NONE,
     "scripts/changelog-section.py": NONE,
@@ -167,6 +195,8 @@ SCRIPT_RULES = {
     "scripts/merge-down.py": NONE,
     "scripts/close-linked-issues.py": NONE,
     "scripts/check-issue-labels.py": NONE,
+    # Run by stale.yml once a day, and by the Sanity job's tests.
+    "scripts/stale-issues.py": NONE,
     "scripts/source-archive.sh": NONE,
 }
 
@@ -190,6 +220,7 @@ GITHUB_RULES = {
     # #2093 release workflows: tag pushes, issue events and merged stable PRs only.
     ".github/workflows/release.yml": NONE,
     ".github/workflows/issue-labels.yml": NONE,
+    ".github/workflows/stale.yml": NONE,
     ".github/workflows/close-linked-issues.yml": NONE,
     ".github/dependabot.yml": NONE,
     ".github/FUNDING.yml": NONE,
@@ -210,7 +241,11 @@ def buckets_for(path: str) -> frozenset:
         return SCRIPT_RULES[path]
 
     if path in INERT_DIR_BUILD_INPUTS:
-        return frozenset({"dotnet"})
+        return INERT_DIR_BUILD_INPUTS[path]
+    if path.startswith(SHARED_FIXTURES):
+        return ALL
+    if path.startswith(CLIENT_PACKAGING):
+        return frozenset({"client"})
 
     for prefix in INERT_DIRS:
         if path.startswith(prefix):

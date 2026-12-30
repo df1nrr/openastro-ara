@@ -19,6 +19,7 @@ using OpenAstroAra.Profile.Interfaces;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -115,7 +116,8 @@ namespace OpenAstroAra.Equipment.Equipment.MyGuider.PHD2 {
         /// the tuning-only repush.</summary>
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "Best-effort §63.5 push boundary: each setter RPC may throw (socket drop, a PHD2 build that doesn't expose a param) — it's logged and skipped so a config push can never fail or block the caller.")]
-        private async Task SendEngineConfigMessagesAsync(IReadOnlyList<Phd2Method> messages, string summarySuffix, CancellationToken ct) {
+        private async Task SendEngineConfigMessagesAsync(IReadOnlyList<Phd2Method> messages, string summarySuffix, CancellationToken ct,
+                bool nearestExposure = true) {
             var applied = 0;
             var skipped = 0;
             var notApplied = GuiderAdvancedLimits.Apply(AdvancedSettingsQuietly()).Violations
@@ -142,6 +144,12 @@ namespace OpenAstroAra.Equipment.Equipment.MyGuider.PHD2 {
                         msg = AlgoParam(p.Axis, wire.Name, wire.Value);
                     }
                     var resp = await SendMessage<GenericPhdMethodResponse>(msg, notifyOnError: false);
+                    if (nearestExposure && msg is Phd2SetExposure { Parameters: int[] and [var asked] } && resp?.error is { code: not NoAnswerCode }
+                            && await SetNearestExposureAsync(asked, ct) is int used) {
+                        applied++;
+                        notApplied.Add(new(DescribeSetting(msg), $"The Guider has no {Seconds(asked)} s exposure. Ara uses {Seconds(used)} s."));
+                        continue;
+                    }
                     if (resp?.error != null) {
                         // SendMessage synthesizes an error on socket failure too (code -1), so this covers both
                         // a true PHD2 rejection and a transport failure — "not applied" reads correctly for both.
@@ -168,6 +176,34 @@ namespace OpenAstroAra.Equipment.Equipment.MyGuider.PHD2 {
                 Logger.Warning($"PHD2 §63.5 push - applied {applied} of {attempted} guider-engine setting message(s); {attempted - applied} did not land (see warnings above){summarySuffix}.");
             }
         }
+
+        /// <summary>Told when a push set another guide exposure than the profile's (asked, used; ms), because the guider does not
+        /// offer that one. The profile then has to say what is used.</summary>
+        public Action<int, int>? GuideExposureReplaced { get; set; }
+
+        /// <summary>#2321 — the guider takes only the exposures it lists, and keeps the one it had for any other. Sets the listed
+        /// exposure closest to <paramref name="askedMs"/> and returns it; null when the guider offers that one and refused it for
+        /// another reason, does not say what it offers, or refuses the closest one too.</summary>
+        private async Task<int?> SetNearestExposureAsync(int askedMs, CancellationToken ct) {
+            var offered = await GetExposureDurationsAsync(ct);
+            if (offered.Count == 0 || offered.Contains(askedMs)) {
+                return null;
+            }
+            var nearest = NearestExposureMs(offered, askedMs);
+            var resp = await SendMessage<GenericPhdMethodResponse>(new Phd2SetExposure { Parameters = new int[] { nearest } }, notifyOnError: false);
+            if (resp?.error != null) {
+                return null;
+            }
+            Logger.Warning($"PHD2 §63.5 push - the guider has no {askedMs} ms exposure: {nearest} ms is set.");
+            GuideExposureReplaced?.Invoke(askedMs, nearest);
+            return nearest;
+        }
+
+        /// <summary>The offered exposure closest to the one asked for; of two as close, the longer one. Pure.</summary>
+        private static int NearestExposureMs(IEnumerable<int> offered, int askedMs) =>
+            offered.OrderBy(ms => Math.Abs(ms - askedMs)).ThenByDescending(ms => ms).First();
+
+        private static string Seconds(int ms) => (ms / 1000.0).ToString("0.###", CultureInfo.InvariantCulture);
 
         /// <summary>The builder's name for an axis's aggressiveness; the send step resolves it per algorithm.</summary>
         internal const string LogicalAggressiveness = "aggression";
@@ -234,6 +270,28 @@ namespace OpenAstroAra.Equipment.Equipment.MyGuider.PHD2 {
         }
 
         private const string CameraGainSetter = "set_camera_gain";
+
+        /// <summary>Ara's guiding self-tuning between frames: RA and Dec aggressiveness (0..1) and the guide exposure
+        /// (ms), sent with the runtime-safe RPCs only (set_algo_param, set_exposure), so guiding and its calibration
+        /// carry on and nothing moves the mount. True when every message landed. The profile is not changed, and the
+        /// last full push's "not applied" list is left as the user saw it.</summary>
+        public async Task<bool> ApplyLiveTuningAsync(double raAggressiveness, double decAggressiveness, int exposureMs, CancellationToken ct) {
+            if (!Connected) {
+                return false;
+            }
+            var messages = new List<Phd2Method> {
+                AlgoParam("ra", LogicalAggressiveness, raAggressiveness),
+                AlgoParam("dec", LogicalAggressiveness, decAggressiveness),
+            };
+            if (exposureMs > 0) {
+                messages.Add(new Phd2SetExposure { Parameters = new int[] { exposureMs } });
+            }
+            var userFacing = _lastPushNotApplied;
+            await SendEngineConfigMessagesAsync(messages, " (Ara tunes guiding)", ct, nearestExposure: false);
+            var landed = _lastPushNotApplied.Count == 0;
+            _lastPushNotApplied = userFacing;
+            return landed;
+        }
 
         /// <summary>The guide camera gain as the guider's <c>set_camera_gain</c> expects it (percent of the
         /// camera's range, clamped to 0..100). Sent apart from the engine-config list: the daemon only knows

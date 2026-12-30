@@ -17,11 +17,10 @@ using ASCOM.Common.Alpaca;
 using ASCOM.Common.DeviceInterfaces;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using OpenAstroAra.Equipment.Equipment.MyFocuser;
-using OpenAstroAra.Equipment.Equipment.MyRotator;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Image.ImageAnalysis;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -45,10 +44,9 @@ namespace OpenAstroAra.Server.Services;
 /// save directory and registers the frame in the §28 catalog — at which point the existing
 /// preview/thumbnail/download endpoints serve it like any other frame.
 ///
-/// REST-only: the <c>ICameraMediator</c>/<c>IImagingMediator</c> unification (the
-/// <c>TakeExposure</c> instruction) is the follow-up increment.
+/// The Sequencer's side (<c>ICameraRole</c> and <c>IImagingRole</c>) is in CameraService.Sequencer.cs.
 /// </summary>
-public sealed partial class CameraService : ICameraService, IRetainedDeviceSource, IRecoverableDevice, IDisposable {
+public sealed partial class CameraService : ICameraService, IRetainedDeviceSource, IRecoverableDevice, IBootConnectSource, IDisposable {
 
     /// <summary>The target a Take One (a frame outside any plan) is filed under, in the shared manual-capture session.</summary>
     public const string ManualCaptureTarget = "Manual capture";
@@ -61,6 +59,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     public DesiredConnection? DesiredConnection => _lifecycle.Desired;
 
     public bool TryRecover(DiscoveredDeviceDto device) => _lifecycle.TryRecover(device);
+
+    IBootConnect? IBootConnectSource.BootConnectFor(DiscoveredDeviceDto device) => _lifecycle;
 
     // #1246 — recovered, not just Connected: a refresh tick since the connect read CameraState cleanly (ADR 0011 rule 2).
     public bool IsCleanlyConnected => _lifecycle.HasCleanReadSinceConnect;
@@ -107,6 +107,28 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     private readonly IProfileStore? _profileStore;
     private readonly string? _fallbackFramesDir;
     private CameraCapabilitiesDto? _capabilities;
+    // Readout-mode writes, and the count the capabilities were read at: the electronics belong to the mode, so after a
+    // write a refresh reads them again. The old ones stay in use until then, because a frame still being saved takes
+    // its Bayer pattern from them. Guarded by _gate.
+    private int _readoutModeWrites;
+    private int _capabilitiesReadAtWrite;
+
+    // Abilities with a read that failed are provisional: they are read again a few times, for at most this long, so a
+    // driver that never answers one of them is not asked for ever. As in TelescopeService. Spaced out, because every
+    // frame asks for a refresh and the camera must not get all these questions with each short one.
+    internal TimeSpan CapabilityRereadWindow { get; init; } = TimeSpan.FromSeconds(30);
+    internal TimeSpan CapabilityRereadInterval { get; init; } = TimeSpan.FromSeconds(5);
+    private DateTimeOffset _nextCapabilityReread;
+    private bool _capabilitiesProvisional;
+    private DateTimeOffset? _capabilityRereadsEnd; // set by the first pass in which the camera answered anything
+    private bool _capabilityFailureLogged;
+    // While they are provisional: a read that failed says nothing about a cooler.
+    private bool _coolerUnread;
+    private bool _setTemperatureUnread;
+
+    // Caller holds the gate. Null = not known yet.
+    private bool? HasCoolerLocked => _coolerUnread ? null : _capabilities?.HasCooler;
+    private bool? CanSetTemperatureLocked => _setTemperatureUnread ? null : _capabilities?.CanSetTemperature;
 
     /// <summary>Test seam (#1149): the capabilities are otherwise read only on a real Alpaca connect,
     /// which left the solve-path and autofocus-probe binning/exposure guards untestable.</summary>
@@ -137,7 +159,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     internal bool? CanSetTemperatureNow {
         get {
             lock (_gate) {
-                return _lifecycle.State == EquipmentConnectionState.Connected ? _capabilities?.CanSetTemperature : null;
+                return _lifecycle.State == EquipmentConnectionState.Connected ? CanSetTemperatureLocked : null;
             }
         }
     }
@@ -153,7 +175,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         IFrameRepository? frames = null,
         IProfileStore? profileStore = null,
         string? fallbackFramesDir = null,
-        IFocuserMediator? focuser = null,
+        IFocuserPort? focuser = null,
         EquipmentEventPublisher? events = null,
         ImageHistoryService? imageHistory = null,
         IEquipmentFaultSink? faults = null,
@@ -161,12 +183,14 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         Func<ICoolingFanActuator?>? fan = null,
         Func<OpenAstroAra.Profile.Interfaces.IProfileService?>? legacyProfile = null,
         Func<ITelescopeMediator?>? telescope = null,
-        Func<IFilterWheelMediator?>? filterWheel = null,
+        Func<IFilterWheelPort?>? filterWheel = null,
         IFrameQualitySink? frameQuality = null,
         ISavedLightSink? savedLights = null,
-        Func<IRotatorMediator?>? rotator = null,
-        Func<OpenAstroAra.Equipment.Interfaces.IDomeFollower?>? domeFollower = null) {
+        Func<IRotatorPort?>? rotator = null,
+        Func<OpenAstroAra.Equipment.Interfaces.IDomeFollower?>? domeFollower = null,
+        Func<IDewHeaterSwitch?>? dewHeater = null) {
         _domeFollower = domeFollower;
+        _dewHeater = dewHeater;
         _logger = logger ?? NullLogger<CameraService>.Instance;
         _rotator = rotator;
         _frameQuality = frameQuality;
@@ -206,7 +230,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     // ambient). Optional: no weather station, no headers, no complaints.
     private readonly IObservingConditionsService? _weather;
 
-    private readonly IFocuserMediator? _focuser;
+    private readonly IFocuserPort? _focuser;
     // §28 — the Equipment-layer profile the plate-solve capture's wrapped IImageData carries for
     // render paths the solve loop never takes (RenderImage/Stretch); SaveToDisk does not read it,
     // so it is optional. Func<>: it is registered after this service.
@@ -219,12 +243,15 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     // TakeExposure carries no FilterType (the filter is set by a separate SwitchFilter step), so
     // without this FILTER, the catalog row and the {filter} filename token stay empty on every
     // wheel. Func<>: the filter-wheel mediator is registered after this service in Program.cs.
-    private readonly Func<IFilterWheelMediator?>? _filterWheel;
+    private readonly Func<IFilterWheelPort?>? _filterWheel;
     // The rotator's mechanical angle at capture, for the ROTATOR card and the catalog — matching
-    // flats turn the camera back to it. Func<>: the rotator mediator is registered after this service.
-    private readonly Func<IRotatorMediator?>? _rotator;
+    // flats turn the camera back to it. Func<>: the rotator is registered after this service.
+    private readonly Func<IRotatorPort?>? _rotator;
     // #1689 — waits for the dome to reach the scope before a light, while the dome follows the mount.
     private readonly Func<OpenAstroAra.Equipment.Interfaces.IDomeFollower?>? _domeFollower;
+    // #1545 — the plan's Dew Heater step: Alpaca has the camera's heater on a switch of its own. Func<> for the
+    // same construction cycle as the fan.
+    private readonly Func<IDewHeaterSwitch?>? _dewHeater;
 
     /// <summary>A frame's pointing as written to its header, with the epoch the numbers are in:
     /// J2000 when the transform succeeded, else the mount's native epoch (see
@@ -283,12 +310,12 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     // Snapshotted just after pixel readout (the focuser is stationary during an
     // exposure, so post-readout == shutter-open for this metadata). A focuser
     // fault must never abort a capture whose pixels are already in hand, so a
-    // throwing GetInfo() degrades to "no position recorded".
+    // throwing port degrades to "no position recorded".
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "Recording focuser position is best-effort metadata; a mediator/transport fault must not fail a capture whose image is already downloaded. Log-and-recover boundary.")]
+        Justification = "Recording focuser position is best-effort metadata; a focuser fault must not fail a capture whose image is already downloaded. Log-and-recover boundary.")]
     private int? ReadFocuserPosition() {
         try {
-            return FocuserPositionFrom(_focuser?.GetInfo());
+            return _focuser?.GetPosition();
         } catch (Exception ex) {
             LogFocuserSnapshotFailed(ex);
             return null;
@@ -296,32 +323,23 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     }
 
     // Snapshotted after readout like the focuser: the rotator does not move during an exposure.
+    // Null when nobody knows the angle, so ROTATOR is omitted and the catalog column stays null.
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "Recording rotator angle is best-effort metadata; a mediator/transport fault must not fail a capture whose image is already downloaded. Log-and-recover boundary.")]
-    private double? ReadRotatorMechanical() {
+        Justification = "Recording rotator angle is best-effort metadata; a rotator fault must not fail a capture whose image is already downloaded. Log-and-recover boundary.")]
+    internal double? ReadRotatorMechanical() {
         try {
-            return RotatorMechanicalFrom(_rotator?.Invoke()?.GetInfo());
+            return _rotator?.Invoke()?.GetMechanicalAngle();
         } catch (Exception ex) {
             LogRotatorSnapshotFailed(ex);
             return null;
         }
     }
 
-    // Null when no rotator is connected, so ROTATOR is omitted and the catalog column stays null.
-    internal static double? RotatorMechanicalFrom(RotatorInfo? info) =>
-        info is { Connected: true } && float.IsFinite(info.MechanicalPosition) ? info.MechanicalPosition : null;
-
     // The set-point the cooler was regulating to, or null when it was off (or there is none):
     // SetCCDTemperature still reads back the last target with the cooler off, and flats must
     // not cool a camera whose lights were taken warm.
     internal static double? CoolerSetpointFrom(bool? coolerOn, double? setPoint) =>
         coolerOn == true && setPoint is double sp && double.IsFinite(sp) ? sp : null;
-
-    // §38: the connected focuser's step position at capture, for the §50.4
-    // focus-vs-temperature view. Null when no focuser is connected (or absent),
-    // so FOCUSPOS is simply omitted and the catalog column stays null.
-    internal static int? FocuserPositionFrom(FocuserInfo? info) =>
-        info is { Connected: true } ? info.Position : null;
 
     public Task<CameraDto?> GetAsync(CancellationToken ct) {
         lock (_gate) {
@@ -334,7 +352,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             var connected = state == EquipmentConnectionState.Connected;
             var runtime = connected ? _runtime : IdleRuntime;
             var caps = connected ? _capabilities : null;
-            return Task.FromResult<CameraDto?>(new CameraDto(device.UniqueId, device.Name, state, caps, runtime));
+            return Task.FromResult<CameraDto?>(new CameraDto(device.UniqueId, device.Name, state, caps, runtime, WaitingForDevice: _lifecycle.IsWaitingForDevice));
         }
     }
 
@@ -400,16 +418,16 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         }
         var manualImageType = NormalizeManualImageType(request.ImageType);
         if (client is null) {
-            throw new InvalidOperationException("camera is not connected");
+            throw new RefusalException(RefusalCatalog.NoCamera, "camera is not connected");
         }
         if (_frames is null) {
-            throw new InvalidOperationException("frame catalog is not configured; captures cannot be stored");
+            throw new RefusalException(RefusalCatalog.FrameCatalogUnavailable, "frame catalog is not configured; captures cannot be stored");
         }
         // One capture at a time: two concurrent StartExposure calls against the same ASCOM device
         // are undefined behavior for most drivers (and would corrupt the second download). The flag
         // releases in the pipeline's finally.
         if (Interlocked.CompareExchange(ref _captureInFlight, 1, 0) != 0) {
-            throw new InvalidOperationException("an exposure is already in progress");
+            throw new RefusalException(RefusalCatalog.CameraBusy, "an exposure is already in progress");
         }
 
         var frameId = Guid.NewGuid();
@@ -444,6 +462,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         // already cancelled, which would silently skip the abort — same hazard as the mount's
         // AbortSlew panic stop.
         await Task.Run(() => client.AbortExposure(), CancellationToken.None).ConfigureAwait(false);
+        LogExposureAbortSent();
         // Flag the wait only once the camera accepted the abort: a driver that refuses it
         // (CanAbortExposure false, an HTTP error) keeps exposing, and its frame must still land
         // rather than be discarded as "aborted" while the sensor is busy.
@@ -474,8 +493,10 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         // in browsers as a misleading "network error"). Skipped only when the
         // cached caps haven't been read yet — the write is then attempted and
         // its failure mapped cleanly below.
-        var gateError = CoolerCapabilityError(
-            _capabilities?.CanSetTemperature, _capabilities?.HasCooler, targetTemperatureC);
+        string? gateError;
+        lock (_gate) {
+            gateError = CoolerCapabilityError(CanSetTemperatureLocked, HasCoolerLocked, targetTemperatureC);
+        }
         if (gateError is not null) {
             throw new InvalidOperationException(gateError);
         }
@@ -508,8 +529,10 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         // §42.2 — a commanded cooler change starts a fresh drift baseline BEFORE the write is
         // dispatched (a new set-point legitimately starts far from the sensor; the old episode
         // and accumulation must not carry into it).
+        bool changed;
         lock (_gate) {
             _coolingDrift.Reset();
+            changed = _coolerResponse.Commanded != enabled || (targetTemperatureC is not null && targetTemperatureC != _coolerResponse.TargetC);
         }
         var skipped = false;
         try {
@@ -521,6 +544,10 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
                     }
                     if (!enabled) {
                         Interlocked.Increment(ref _coolerOffs);
+                        // Before the write: even an off the camera refuses must not be undone by a retry.
+                        lock (_gate) {
+                            _coolerResponse.Command(false);
+                        }
                     }
                     if (targetTemperatureC is double target) {
                         client.SetCCDTemperature = target;
@@ -532,8 +559,10 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
                     // the camera did: recorded after the gate, an Emergency Stop's off could land
                     // before an in-flight ramp step's on and leave the watch armed on a cooler
                     // that was switched off, which then warns "12 V?" a minute later.
-                    lock (_gate) {
-                        _coolerResponse.Command(enabled);
+                    if (enabled) {
+                        lock (_gate) {
+                            _coolerResponse.Command(true, targetTemperatureC);
+                        }
                     }
                 }
             }, CancellationToken.None).ConfigureAwait(false);
@@ -546,6 +575,9 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         }
         if (skipped) {
             return;
+        }
+        if (changed) {
+            LogCoolerSet(enabled ? "on" : "off", targetTemperatureC);
         }
         RefreshCacheOnce();
         // §25.5.6 / #1065 — on DISABLE the fan is stopped AFTER the cooler write is committed and
@@ -633,8 +665,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     // §25.5.5 — select a readout mode by driver index. The list is re-read from the device inside
     // the write (not from the cached caps) so the validation matches what the driver will accept
     // even if it changed the list since connect. Per-mode electronics (full-well, e-/ADU) differ by
-    // mode, so a successful set invalidates the cached caps — the next refresh re-reads them along
-    // with the new current-mode name.
+    // mode, so a successful set makes the next refresh re-read the caps along with the new current-mode name.
     public async Task SetReadoutModeAsync(int modeIndex, CancellationToken ct) {
         // Argument validation precedes the connected check (the Slew/Sync precedence): a
         // structurally-bad request is a 400 regardless of connection state.
@@ -651,14 +682,18 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
                 throw new ArgumentOutOfRangeException(nameof(modeIndex), modeIndex,
                     $"readout mode index must be below the driver's {modes.Count}-entry list");
             }
-            client.ReadoutMode = (short)modeIndex; // ASCOM ReadoutMode is a short; index already validated against the list
+            WriteReadoutMode(client, (short)modeIndex); // ASCOM ReadoutMode is a short; index already validated against the list
         }, CancellationToken.None).ConfigureAwait(false);
+        RefreshCacheOnce();
+    }
+
+    private void WriteReadoutMode(ICameraDevice client, short mode) {
+        client.ReadoutMode = mode;
         lock (_gate) {
             if (_lifecycle.IsCurrent(client)) {
-                _capabilities = null; // force a caps re-read: electronics are per-readout-mode
+                _readoutModeWrites++;
             }
         }
-        RefreshCacheOnce();
     }
 
     // ── Capture pipeline ─────────────────────────────────────────────────────────────────────────
@@ -718,8 +753,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         if (!string.IsNullOrWhiteSpace(request.FilterName)) {
             return request;
         }
-        var info = _filterWheel?.Invoke()?.GetInfo();
-        var installed = info is { Connected: true, IsMoving: false } ? info.SelectedFilter?.Name : null;
+        var installed = _filterWheel?.Invoke()?.GetInstalledFilter();
         return string.IsNullOrWhiteSpace(installed) ? request : request with { FilterName = installed };
     }
 
@@ -742,13 +776,14 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Catch-classify-rethrow boundary: any device/driver exception during expose/download is published as the §42.2 op_error fault and rethrown unchanged to the caller's existing boundary; genuine cancellation is filtered first. CA1031's catch-classify-rethrow boundary applies.")]
     private async Task<(ushort[] Pixels, int Width, int Height, DateTimeOffset CapturedAt)?> ExposeAndDownloadAsync(
-            ICameraDevice client, Guid frameId, ExposureRequestDto request, string kind, CancellationToken ct) {
+            ICameraDevice client, Guid frameId, ExposureRequestDto request, string kind, CancellationToken ct, FrameGuidingCapture? guiding = null) {
         // Entry checkpoint: ApplyExposureSettings is up to 18 synchronous Alpaca round-trips with no
         // ct hook, so honor a cancel that arrived before any device work begins. Inert for REST.
         ct.ThrowIfCancellationRequested();
+        await FinishCoolerRetryAsync(ct).ConfigureAwait(false);
         var announced = false;
         try {
-            return await ExposeAndDownloadCoreAsync(client, frameId, request, kind, () => announced = true, ct).ConfigureAwait(false);
+            return await ExposeAndDownloadCoreAsync(client, frameId, request, kind, () => announced = true, ct, guiding).ConfigureAwait(false);
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
             // genuine caller cancellation — not a device fault, but a client holding a timer for
             // the announced exposure still needs to hear it ended.
@@ -768,7 +803,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     }
 
     private async Task<(ushort[] Pixels, int Width, int Height, DateTimeOffset CapturedAt)?> ExposeAndDownloadCoreAsync(
-            ICameraDevice client, Guid frameId, ExposureRequestDto request, string kind, Action markAnnounced, CancellationToken ct) {
+            ICameraDevice client, Guid frameId, ExposureRequestDto request, string kind, Action markAnnounced, CancellationToken ct,
+            FrameGuidingCapture? guiding = null) {
         var timing = System.Diagnostics.Stopwatch.StartNew();
         ApplyExposureSettings(client, request);
         var settingsMs = timing.ElapsedMilliseconds;
@@ -786,6 +822,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         Interlocked.Exchange(ref _abortRequested, 0);
         // #1177 — DARK and BIAS close the shutter (light=false); everything else (light, flat,
         // snapshot, analysis, live view) exposes to the sky. `kind` is the lower-cased image type.
+        // A light's guiding is recorded from the shutter opening to ImageReady (the download is not the exposure).
+        guiding?.Begin();
         client.StartExposure(request.ExposureSec, IsLightExposure(kind));
         // Announce AFTER StartExposure returned: a driver that rejects the exposure throws here and
         // the caller's catch must not have to retract a start that never happened.
@@ -797,8 +835,11 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         try {
             ready = await WaitForImageReadyAsync(client, request.ExposureSec, ct).ConfigureAwait(false);
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-            TryAbortQuietly(client); // sequencer cancel mid-exposure: stop the camera, then propagate
+            // sequencer cancel mid-exposure: stop the camera, then propagate
+            await AbortKeepingCoolerAsync(client).ConfigureAwait(false);
             throw;
+        } finally {
+            guiding?.End();
         }
         switch (ready) {
             case ImageWait.Lost:
@@ -810,6 +851,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
                 // A user's abort is not a device fault: no equipment.fault, no stall ladder.
                 LogCaptureAborted(frameId, request.ExposureSec);
                 _events?.ExposureFailed(frameId, kind, "aborted");
+                await SwitchCoolerOnAgainAsync().ConfigureAwait(false);
                 return null;
             case ImageWait.Timeout:
                 NoteDeviceFailure();
@@ -880,7 +922,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
 
     /// <summary>
     /// The capture pipeline shared by the REST background path and the §14e PRb sequencer path
-    /// (<c>IImagingMediator.CaptureImage</c> on the mediator partial). Caller owns the in-flight
+    /// (<c>IImagingRole.CaptureImage</c>). Caller owns the in-flight
     /// gate and the exception boundary; genuine cancellation (the sequencer token) aborts the
     /// exposure best-effort and propagates. Returns true only when the frame landed in the catalog.
     /// </summary>
@@ -918,7 +960,13 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         if (!IsFilterIndependent(imageType)) {
             request = WithInstalledFilter(request);
         }
-        var exposed = await ExposeAndDownloadAsync(client, frameId, request, imageType.ToLowerInvariant(), ct).ConfigureAwait(false);
+        var guiding = NewFrameGuidingCapture(frameType);
+        (ushort[] Pixels, int Width, int Height, DateTimeOffset CapturedAt)? exposed;
+        try {
+            exposed = await ExposeAndDownloadAsync(client, frameId, request, imageType.ToLowerInvariant(), ct, guiding).ConfigureAwait(false);
+        } finally {
+            guiding?.End(); // a throw before ImageReady must not leave the recording open
+        }
         if (exposed is null) {
             return false; // abandoned (disconnect/supersede) or not-ready — already logged
         }
@@ -933,8 +981,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         var pointing = ReadPointing();
         double? sensorTemp = null, tempSetPoint = null;
         bool? coolerOn = null;
-        try { sensorTemp = client.CCDTemperature; } catch (Exception) { }
-        try { tempSetPoint = client.SetCCDTemperature; } catch (Exception) { }
+        try { sensorTemp = Known(client.CCDTemperature); } catch (Exception) { }
+        try { tempSetPoint = Known(client.SetCCDTemperature); } catch (Exception) { }
         // The cooler state the refresh pass already keeps: not a third bridge round-trip per frame.
         lock (_gate) {
             coolerOn = _runtime.CoolerStateKnown ? _runtime.CoolerOn : null;
@@ -946,6 +994,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             FocuserPosition = focuserPos, RotatorDeg = rotatorDeg, Pointing = pointing, SensorTemp = sensorTemp,
             TempSetPoint = tempSetPoint, CoolerSetpointC = CoolerSetpointFrom(coolerOn, tempSetPoint), Conditions = conditions,
             Night = night, SessionId = CaptureSessionScope.Current, CcdTemperatureC = CachedCcdTemperature(),
+            Tags = WarmSensorTags(frameId, frameType, sensorTemp, tempSetPoint),
+            Guiding = guiding?.Stats, StartedUnsettled = guiding?.StartedUnsettled, SkyNorthImageDeg = frameType == FrameType.Light ? SkyNorthFor(pointing) : null,
         };
         if (saveInBackground) {
             if (frameType == FrameType.Light) {
@@ -1043,6 +1093,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
 
     // Test seam: frame analysis without synthesizing a detectable star field.
     internal Func<ReadOnlyMemory<ushort>, int, int, (double Hfr, int Stars)>? AnalysisMetricOverride { get; set; }
+    // Test seam: the analysis with a star shape (eccentricity and the stars' common long axis).
+    internal Func<ReadOnlyMemory<ushort>, int, int, (double Hfr, int Stars, double Eccentricity, double? ElongationDeg)>? AnalysisShapeOverride { get; set; }
 
     private sealed record AnalysisJob(Guid FrameId, ushort[] Pixels, int Width, int Height, string? FilterName, double ExposureSec);
 
@@ -1098,10 +1150,13 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             double hfr, fwhm = double.NaN, eccentricity = double.NaN;
             int stars;
             int? clipped = null;
-            if (AnalysisMetricOverride is { } metric) {
+            double? elongation = null;
+            if (AnalysisShapeOverride is { } shape) {
+                (hfr, stars, eccentricity, elongation) = shape(pixels, width, height);
+            } else if (AnalysisMetricOverride is { } metric) {
                 (hfr, stars) = metric(pixels, width, height);
             } else {
-                (hfr, stars, fwhm, eccentricity, clipped) = DefaultAnalysisMetric(pixels, width, height);
+                (hfr, stars, fwhm, eccentricity, clipped, elongation) = DefaultAnalysisMetric(pixels, width, height);
             }
             // Before the too-few-stars return: a frame of nothing but clipped stars still reports them.
             if (_frames is not null && clipped is { } clippedStars) {
@@ -1122,6 +1177,10 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             }
             if (!double.IsNaN(eccentricity)) {
                 _frameQuality?.Record(frameId, eccentricity, fwhm, exposureSec);
+                GuidingObserver?.FrameShape(frameId, hfr, eccentricity);
+            }
+            if (_frames is not null && elongation is double axis) {
+                await _frames.UpdateStarElongationAsync(frameId, axis, CancellationToken.None).ConfigureAwait(false);
             }
             // The §59.5 HFR-drift trigger's data feed. The filter is the REQUESTED name — the
             // same name SwitchFilter drives the wheel by, so it matches the trigger's
@@ -1171,20 +1230,26 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     internal static StarDetectionParams AnalysisDetectionParams(int maxStars = 0) =>
         new() { Sensitivity = 8.0, NoiseReduction = 0, IsAutoFocus = false, MaxNumberOfStars = maxStars };
 
-    private static (double Hfr, int Stars, double FwhmPx, double Eccentricity, int ClippedStars) DefaultAnalysisMetric(ushort[] pixels, int width, int height) {
+    private static (double Hfr, int Stars, double FwhmPx, double Eccentricity, int ClippedStars, double? ElongationDeg) DefaultAnalysisMetric(ushort[] pixels, int width, int height) {
         var result = StarDetector.Detect(
             pixels, width, height, AnalysisDetectionParams(), CancellationToken.None);
         var features = FocusFeatureExtractor.Extract(result);
-        return (result.AverageHFR, result.DetectedStars, features.MedianFWHM, TrackingProbeService.Eccentricity(features.MedianRoundness), result.ClippedStars);
+        // The Guiding step: the direction the stars share, if they share one (guiding or tracking error stretches
+        // every star the same way; coma and tilt do not).
+        var elongation = StarElongation.CommonAxisDeg(result.StarList.Select(st => (st.ElongationAngleDeg, st.Roundness)));
+        return (result.AverageHFR, result.DetectedStars, features.MedianFWHM, TrackingProbeService.Eccentricity(features.MedianRoundness), result.ClippedStars, elongation);
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Best-effort cancellation abort: AbortExposure on a cancelled capture can throw driver/HTTP exceptions which must not mask the OperationCanceledException being propagated. CA1031's log-and-recover boundary applies.")]
-    private void TryAbortQuietly(ICameraDevice client) {
+    private bool TryAbortQuietly(ICameraDevice client) {
         try {
             client.AbortExposure();
+            LogExposureAbortSent();
+            return true;
         } catch (Exception ex) {
             LogTeardownIgnored(ex);
+            return false;
         }
     }
 
@@ -1374,7 +1439,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     /// Zstandard when the profile compresses) and return its path. <paramref name="options"/> is a
     /// test seam; null reads the profile.
     /// </summary>
-    internal string WriteFrame(Guid frameId, ushort[] pixels, int width, int height, ExposureRequestDto request, string imageType, DateTimeOffset capturedAt, int? focuserPosition = null, string? targetName = null, double? sensorTemp = null, double? tempSetPoint = null, ObservingConditionsDto? conditions = null, FramePointing? pointing = null, double? rotatorMechanicalDeg = null, DateOnly? night = null, FrameWriteOptions? options = null) {
+    internal string WriteFrame(Guid frameId, ushort[] pixels, int width, int height, ExposureRequestDto request, string imageType, DateTimeOffset capturedAt, int? focuserPosition = null, string? targetName = null, double? sensorTemp = null, double? tempSetPoint = null, ObservingConditionsDto? conditions = null, FramePointing? pointing = null, double? rotatorMechanicalDeg = null, DateOnly? night = null, FrameWriteOptions? options = null, GuidingFrameStats? guiding = null) {
         options ??= ResolveWriteOptions(imageType);
         var dir = ResolveFramesDir();
         Directory.CreateDirectory(dir);
@@ -1424,6 +1489,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             fits.SetHeader("YBAYROFF", 0, "Bayer Y offset (baked into BAYERPAT)");
         }
         WriteStandardHeaders(fits, request, targetName, sensorTemp, tempSetPoint, conditions, capturedAt, pointing);
+        WriteGuidingHeaders(fits, guiding);
         fits.Complete(); // §28.7 atomic finish
         return path;
     }
@@ -1722,12 +1788,13 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     }
 
     /// <inheritdoc />
-    public string? StoreRefusal() {
+    public RefusalException? StoreRefusal() {
         if (StoreEjected(out var ejectedDir)) {
-            return StoreEjectedRefusal(ejectedDir);
+            return new RefusalException(RefusalCatalog.StorageUnavailable, StoreEjectedRefusal(ejectedDir));
         }
         if (PreCaptureDiskBlocked(out var freeBytes)) {
-            return DiskFullRefusal(freeBytes);
+            return new RefusalException(RefusalCatalog.StorageFull, DiskFullRefusal(freeBytes),
+                new Dictionary<string, object?> { ["free_gb"] = Math.Round(freeBytes / 1e9, 1) });
         }
         return null;
     }
@@ -1883,7 +1950,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     // appliedBin: the binning the driver ACTUALLY used (read back after the exposure, like XBINNING in
     // the header), not the requested one — a driver can coerce a 2 to 1, and the #1140 pixel scale
     // must follow the frame. Null = no read-back available (the request's value is the best we have).
-    internal async Task RegisterFrameAsync(Guid frameId, ExposureRequestDto request, FrameType frameType, string targetName, DateTimeOffset capturedAt, string filePath, int width, int height, int? focuserPosition = null, int? appliedBin = null, double? rotatorMechanicalDeg = null, double? coolerSetpointC = null, Guid? sessionId = null, double? ccdTemperatureC = null, FramePointing? pointing = null) {
+    internal async Task RegisterFrameAsync(Guid frameId, ExposureRequestDto request, FrameType frameType, string targetName, DateTimeOffset capturedAt, string filePath, int width, int height, int? focuserPosition = null, int? appliedBin = null, double? rotatorMechanicalDeg = null, double? coolerSetpointC = null, Guid? sessionId = null, double? ccdTemperatureC = null, FramePointing? pointing = null, IReadOnlyList<string>? tags = null) {
         // §40/§50 — a capture that runs INSIDE a sequence run carries the run's
         // catalog session via the ambient CaptureSessionScope (AsyncLocal set by
         // the run worker); everything else — the REST snapshot path — falls back
@@ -1923,7 +1990,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             Hfr: null, StarCount: null, Eccentricity: null, GuidingRmsArcsec: null, SnrEstimate: null,
             QualityScore: null,
             Rating: 0,
-            Tags: Array.Empty<string>(),
+            Tags: tags ?? [],
             FocuserPosition: focuserPosition,
             Bin: bin,
             RotatorMechanicalDeg: rotatorMechanicalDeg,
@@ -1946,11 +2013,20 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     // (ReadRuntime reports no error for ASCOM.NotImplementedException); any other failure counts toward degraded.
     private DeviceRead ReadTick(ICameraDevice client) {
         bool needCaps;
+        int readoutModeWrites;
+        bool sameMode;
+        CameraCapabilitiesDto? lastCaps;
         lock (_gate) {
-            needCaps = _capabilities is null;
+            readoutModeWrites = _readoutModeWrites;
+            sameMode = _capabilitiesReadAtWrite == readoutModeWrites;
+            lastCaps = _capabilities;
+            needCaps = lastCaps is null || !sameMode || (_capabilitiesProvisional && DateTimeOffset.UtcNow >= _nextCapabilityReread);
         }
+        var exposing = Volatile.Read(ref _captureInFlight) == 1;
         var runtime = ReadRuntime(client, _heatSink, out var readError);
-        var caps = needCaps ? ReadCapabilities(client) : null;
+        var reads = new CapabilityReads();
+        var caps = needCaps ? ReadCapabilities(client, reads, lastCaps, sameMode) : null;
+        var capsFailureToLog = false;
         var driftVerdict = CoolingDriftVerdict.Idle;
         var responseVerdict = CoolerResponseVerdict.Idle;
         var responseSymptom = CoolerResponseSymptom.None;
@@ -1958,13 +2034,32 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         return new DeviceRead(readError,
             CommitLocked: () => {
                 // #2076 — the cooler-response watch, on the same commit lock as the drift monitor.
-                responseVerdict = _coolerResponse.Observe(runtime.CoolerOn, runtime.CoolerStateKnown,
-                    runtime.CoolerPowerPct, runtime.CcdTemperature, runtime.CoolerSetpointC, _clock());
+                // Not during a warm-up: a cooler that stops then has nothing left to do.
+                if (!SequencerWarmingLocked) {
+                    responseVerdict = _coolerResponse.Observe(runtime.CoolerOn, runtime.CoolerStateKnown,
+                        runtime.CoolerPowerPct, runtime.CcdTemperature, runtime.CoolerSetpointC, _clock(), exposing);
+                }
                 responseSymptom = _coolerResponse.Symptom;
-                runtime = runtime with { CoolerNotResponding = _coolerResponse.NotResponding };
+                runtime = runtime with { CoolerNotResponding = _coolerResponse.ShownNotResponding };
                 _runtime = runtime;
                 if (caps is not null) {
                     _capabilities = caps;
+                    _capabilitiesReadAtWrite = readoutModeWrites;
+                    var now = DateTimeOffset.UtcNow;
+                    if (reads.AnyAnswered) {
+                        _capabilityRereadsEnd = sameMode ? _capabilityRereadsEnd ?? now + CapabilityRereadWindow : now + CapabilityRereadWindow;
+                    }
+                    _nextCapabilityReread = now + CapabilityRereadInterval;
+                    _capabilitiesProvisional = reads.Failed.Count > 0 && !(now >= _capabilityRereadsEnd);
+                    _coolerUnread = _capabilitiesProvisional && !caps.HasCooler && reads.Failed.Contains(nameof(client.CoolerOn));
+                    _setTemperatureUnread = _capabilitiesProvisional && !caps.CanSetTemperature && reads.Failed.Contains(nameof(client.CanSetCCDTemperature));
+                    capsFailureToLog = reads.Failed.Count > 0 && !_capabilityFailureLogged;
+                    _capabilityFailureLogged |= capsFailureToLog;
+                }
+                if (runtime.CoolerStateKnown && _capabilities is { HasCooler: false }) {
+                    // The camera has just said whether its cooler is on, so it has one: the read at the connect had failed.
+                    _capabilities = _capabilities with { HasCooler = true };
+                    _coolerUnread = false;
                 }
                 // §42.2 — cooling-drift monitor, observed under the same commit lock so the
                 // liveness check and the observation are one critical section (the #789
@@ -1975,6 +2070,9 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
                 watchedDevice = _lifecycle.Device;
             },
             AfterCommit: () => {
+                if (capsFailureToLog) {
+                    LogCapabilitiesUnread(watchedDevice?.Name ?? "?", string.Join(", ", reads.Failed), reads.FirstReason ?? "no reason given");
+                }
                 if (driftVerdict == CoolingDriftVerdict.Drifted) {
                     var actual = runtime.CcdTemperature ?? double.NaN;
                     var setpoint = runtime.CoolerSetpointC ?? double.NaN;
@@ -1988,6 +2086,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
                 }
                 if (responseVerdict == CoolerResponseVerdict.NotResponding) {
                     PublishCoolerNotResponding(watchedDevice, responseSymptom, runtime);
+                } else if (responseVerdict == CoolerResponseVerdict.Retry) {
+                    _ = RetryCoolerAsync();
                 } else if (responseVerdict == CoolerResponseVerdict.Recovered) {
                     LogCoolerResponding(watchedDevice?.Name ?? "?");
                 }
@@ -2004,6 +2104,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     // Caller holds the gate (adopt, disconnect and trip): a fresh, ended or tripped session forgets the last one's reads.
     private void ResetSessionLocked() {
         _capabilities = null;       // re-read for the new device
+        _capabilitiesProvisional = _coolerUnread = _setTemperatureUnread = _capabilityFailureLogged = false;
+        _capabilityRereadsEnd = null;
         _runtime = IdleRuntime;     // don't serve a prior device's runtime
         _coolingDrift.Reset();      // §42.2 — no drift accumulation carries across sessions
         _coolerResponse.Reset();    // #2076 — nor a cooler-on command
@@ -2136,18 +2238,18 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         catch (ASCOM.NotImplementedException) { state = CameraState.Idle; } // not a fault: the driver has no CameraState
         catch (Exception ex) { state = CameraState.Idle; readError = ex.Message; }
         double? temp;
-        try { temp = c.CCDTemperature; } catch (Exception) { temp = null; }
+        try { temp = Known(c.CCDTemperature); } catch (Exception) { temp = null; }
         bool coolerOn;
         var coolerStateKnown = true;
         try { coolerOn = c.CoolerOn; } catch (Exception) { coolerOn = false; coolerStateKnown = false; }
         double? coolerPower;
-        try { coolerPower = coolerOn ? c.CoolerPower : null; } catch (Exception) { coolerPower = null; }
+        try { coolerPower = coolerOn ? Known(c.CoolerPower) : null; } catch (Exception) { coolerPower = null; }
         double? progress;
         try { progress = state == CameraState.Exposing ? c.PercentCompleted : null; } catch (Exception) { progress = null; }
         // §25.5.5 — cooler set-point read-back ("cooling to −10°C") + the current readout-mode
         // name (driver index → display name; an out-of-range index or no mode support → null).
         double? setpoint;
-        try { setpoint = c.SetCCDTemperature; } catch (Exception) { setpoint = null; }
+        try { setpoint = Known(c.SetCCDTemperature); } catch (Exception) { setpoint = null; }
         string? readoutMode = null;
         try {
             var modes = c.ReadoutModes;
@@ -2163,6 +2265,9 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             CoolerSetpointC: setpoint, ReadoutMode: readoutMode, CoolerStateKnown: coolerStateKnown,
             HeatSinkTemperatureC: heatSink);
     }
+
+    // A driver that answers NaN or infinity did not say the value.
+    private static double? Known(double value) => double.IsFinite(value) ? value : null;
 
     /// <summary>#1185 — the wire rule for ASCOM's discrete Gains / Offsets name lists: a null or empty
     /// list means "the camera uses the Min..Max range" and goes out as null; a non-empty one goes out
@@ -2187,82 +2292,55 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
         _ => "idle",
     };
 
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "Per-field read boundary: each capability falls back to a safe default (zeroed range / false flag) rather than failing the whole capability read; ranges of zero defer validation to the device. CA1031's log-and-recover boundary applies.")]
-    private static CameraCapabilitiesDto ReadCapabilities(ICameraDevice c) {
-        int w = 0, h = 0;
-        try { w = c.CameraXSize; h = c.CameraYSize; } catch (Exception) { }
-        double pixelSize = 0;
-        try { pixelSize = c.PixelSizeX; } catch (Exception) { }
-        bool canSetTemp = false;
-        try { canSetTemp = c.CanSetCCDTemperature; } catch (Exception) { }
-        bool canAbort = false;
-        try { canAbort = c.CanAbortExposure; } catch (Exception) { }
-        bool canCoolerPower = false;
-        try { _ = c.CoolerPower; canCoolerPower = true; } catch (Exception) { }
+    /// <summary>The camera's abilities. <paramref name="last"/>: what an earlier pass of this connection read, for a property whose
+    /// read fails now. <paramref name="sameMode"/>: it was read in the readout mode the camera is in, so its electronics count too.</summary>
+    private static CameraCapabilitiesDto ReadCapabilities(ICameraDevice c, CapabilityReads reads, CameraCapabilitiesDto? last, bool sameMode) {
+        var (w, h) = reads.Read(nameof(c.CameraXSize), () => (c.CameraXSize, c.CameraYSize), (0, 0), (last?.SensorWidth ?? 0, last?.SensorHeight ?? 0));
+        var pixelSize = reads.Read(nameof(c.PixelSizeX), () => c.PixelSizeX, 0, last?.PixelSizeUm ?? 0);
+        var canSetTemp = reads.Read(nameof(c.CanSetCCDTemperature), () => c.CanSetCCDTemperature, false, last?.CanSetTemperature ?? false);
+        var canAbort = reads.Read(nameof(c.CanAbortExposure), () => c.CanAbortExposure, false, last?.CanAbortExposure ?? false);
+        var canCoolerPower = reads.Read(nameof(c.CoolerPower), () => { _ = c.CoolerPower; return true; }, false, last?.CanGetCoolerPower ?? false);
         // §25.5.5 dumb-cooler probe: ASCOM's contract is that CoolerOn throws
         // PropertyNotImplementedException on a camera with no cooler, so a successful read —
         // regardless of the value — means a cooler exists even when there's no TEC set-point
         // (CanSetCCDTemperature=false).
-        bool hasCooler = false;
-        try { _ = c.CoolerOn; hasCooler = true; } catch (Exception) { }
-        int minGain = 0, maxGain = 0;
-        try { minGain = c.GainMin; maxGain = c.GainMax; } catch (Exception) { }
-        int minOffset = 0, maxOffset = 0;
-        try { minOffset = c.OffsetMin; maxOffset = c.OffsetMax; } catch (Exception) { }
-        int maxBinX = 1, maxBinY = 1;
-        try { maxBinX = c.MaxBinX; maxBinY = c.MaxBinY; } catch (Exception) { }
-        double minExp = 0, maxExp = 0;
-        try { minExp = c.ExposureMin; maxExp = c.ExposureMax; } catch (Exception) { }
+        var hasCooler = reads.Read(nameof(c.CoolerOn), () => { _ = c.CoolerOn; return true; }, false, last?.HasCooler ?? false);
+        var (minGain, maxGain) = reads.Read(nameof(c.GainMin), () => (c.GainMin, c.GainMax), (0, 0), (last?.MinGain ?? 0, last?.MaxGain ?? 0));
+        var (minOffset, maxOffset) = reads.Read(nameof(c.OffsetMin), () => (c.OffsetMin, c.OffsetMax), (0, 0), (last?.MinOffset ?? 0, last?.MaxOffset ?? 0));
+        var (maxBinX, maxBinY) = reads.Read(nameof(c.MaxBinX), () => ((int)c.MaxBinX, (int)c.MaxBinY), (1, 1), (last?.MaxBinX ?? 1, last?.MaxBinY ?? 1));
+        var (minExp, maxExp) = reads.Read(nameof(c.ExposureMin), () => (c.ExposureMin, c.ExposureMax), (0, 0), (last?.MinExposureSec ?? 0, last?.MaxExposureSec ?? 0));
         // Bayer pattern (OSC): only SensorType.RGGB delivers a raw 2D Bayer mosaic we can debayer —
         // its effective pattern at the image origin is RGGB shifted by ASCOM's BayerOffsetX/Y.
         // SensorType.Color returns an already-debayered 3-plane array (rejected by ConvertImageArray),
         // and Monochrome / exotic CMYG/LRGB layouts leave this null → no debayer.
-        string? bayerPattern = null;
-        try {
-            if (c.SensorType is SensorType.RGGB) {
-                int ox = 0, oy = 0;
-                try { ox = c.BayerOffsetX; oy = c.BayerOffsetY; } catch (Exception) { }
-                bayerPattern = EffectiveBayerPattern(ox, oy);
-            }
-        } catch (Exception) { }
+        // #1185 — the sensor-type name goes to the client as it is.
+        var sensorType = reads.Read(nameof(c.SensorType), () => c.SensorType.ToString(), null, last?.SensorType);
+        var bayerPattern = sensorType == nameof(SensorType.RGGB)
+            ? reads.Read(nameof(c.BayerOffsetX), () => EffectiveBayerPattern(c.BayerOffsetX, c.BayerOffsetY),
+                EffectiveBayerPattern(0, 0), last?.BayerPattern ?? EffectiveBayerPattern(0, 0))
+            : null;
         // NEXTGEN §3/§4 exposure-planning electronics — ASCOM reports these for the CURRENT
         // readout mode; optional properties on many drivers, so each read falls back to
         // "unset" (0 / null / -1) rather than failing the caps read.
-        double fullWell = 0;
-        try { fullWell = c.FullWellCapacity; } catch (Exception) { }
-        double ePerAdu = 0;
-        try { ePerAdu = c.ElectronsPerADU; } catch (Exception) { }
-        string? sensorName = null;
-        try { sensorName = c.SensorName; } catch (Exception) { }
-        int currentGain = -1;
-        try { currentGain = c.Gain; } catch (Exception) { }
+        var lastInThisMode = sameMode ? last : null;
+        var fullWell = reads.Read(nameof(c.FullWellCapacity), () => c.FullWellCapacity, 0, lastInThisMode?.FullWellCapacityE ?? 0);
+        var ePerAdu = reads.Read(nameof(c.ElectronsPerADU), () => c.ElectronsPerADU, 0, lastInThisMode?.ElectronsPerAdu ?? 0);
+        var sensorName = reads.Read(nameof(c.SensorName), () => c.SensorName, null, last?.SensorName);
+        var currentGain = reads.Read(nameof(c.Gain), () => (int)c.Gain, -1, lastInThisMode?.CurrentGain ?? -1);
         // §25.5.5 — readout-mode display names in driver index order (the selection endpoint
         // addresses by index into this list); unsupported → null. Y pixel pitch for
         // asymmetric-pixel sensors; unreported → 0 (assume square).
-        IReadOnlyList<string>? readoutModes = null;
-        try {
-            var modes = c.ReadoutModes;
-            if (modes is { Count: > 0 }) {
-                readoutModes = modes.Cast<object?>().Select(m => m?.ToString() ?? "").ToList();
-            }
-        } catch (Exception) { }
-        double pixelSizeY = 0;
-        try { pixelSizeY = c.PixelSizeY; } catch (Exception) { }
-        // #1185 — §25.5.5 DTO gaps the device layer can answer: the sensor-type name, a mechanical
+        var readoutModes = reads.Read<IReadOnlyList<string>?>(nameof(c.ReadoutModes), () => c.ReadoutModes is { Count: > 0 } modes
+            ? modes.Cast<object?>().Select(m => m?.ToString() ?? "").ToList()
+            : null, null, last?.ReadoutModes);
+        var pixelSizeY = reads.Read(nameof(c.PixelSizeY), () => c.PixelSizeY, 0, last?.PixelSizeUmY ?? 0);
+        // #1185 — §25.5.5 DTO gaps the device layer can answer: a mechanical
         // shutter, and a discrete gain list (empty from the driver → null, "use the range").
-        string? sensorType = null;
-        try { sensorType = c.SensorType.ToString(); } catch (Exception) { }
-        bool hasShutter = false;
-        try { hasShutter = c.HasShutter; } catch (Exception) { }
-        IReadOnlyList<string>? gains = null;
-        try { gains = NamesOrNull(c.Gains); } catch (Exception) { }
-        IReadOnlyList<string>? offsets = null;
-        try { offsets = NamesOrNull(c.Offsets); } catch (Exception) { }
-        double exposureResolution = 0;
-        try { exposureResolution = c.ExposureResolution; } catch (Exception) { }
-        int maxAdu = 0;
-        try { maxAdu = c.MaxADU; } catch (Exception) { }
+        var hasShutter = reads.Read(nameof(c.HasShutter), () => c.HasShutter, false, last?.HasShutter ?? false);
+        var gains = reads.Read(nameof(c.Gains), () => NamesOrNull(c.Gains), null, last?.Gains);
+        var offsets = reads.Read(nameof(c.Offsets), () => NamesOrNull(c.Offsets), null, last?.Offsets);
+        var exposureResolution = reads.Read(nameof(c.ExposureResolution), () => c.ExposureResolution, 0, last?.ExposureResolutionSec ?? 0);
+        var maxAdu = reads.Read(nameof(c.MaxADU), () => c.MaxADU, 0, lastInThisMode?.MaxAdu ?? 0);
         return new CameraCapabilitiesDto(
             SensorWidth: w, SensorHeight: h, PixelSizeUm: pixelSize,
             CanSetTemperature: canSetTemp, CanAbortExposure: canAbort, CanGetCoolerPower: canCoolerPower,
@@ -2285,6 +2363,9 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
             ExposureResolutionSec: exposureResolution,
             MaxAdu: maxAdu);
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Camera '{Device}': could not read {Properties} ({Reason}); asking again for a short time")]
+    private partial void LogCapabilitiesUnread(string device, string properties, string reason);
 
     // RGGB native + ASCOM BayerOffsetX/Y → the effective 2×2 pattern at the image (0,0) origin,
     // so the FITS BAYERPAT can be written with XBAYROFF/YBAYROFF = 0.
@@ -2339,9 +2420,8 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     private partial void LogCoolingRecovered(string device);
 
     /// <summary>#2076 — the one warning per episode, from the refresh pass or from a Cool Camera
-    /// step that counted the minute first. Notify-only: ValueMismatch is "a commanded value read
-    /// back wrong", a Warning with no retry, pause or escalation (FaultPolicyMatrix,
-    /// OpFaultEscalator). Nothing re-sends the cooler write.</summary>
+    /// step that counted the minute first. The fault pauses an active run for the user
+    /// (<see cref="FaultReactionService"/>).</summary>
     private void PublishCoolerNotResponding(DiscoveredDeviceDto? device, CoolerResponseSymptom symptom, CameraStateDto runtime) {
         var detail = CoolerNotRespondingDetail(symptom, runtime);
         LogCoolerNotResponding(device?.Name ?? "?", detail);
@@ -2380,7 +2460,7 @@ public sealed partial class CameraService : ICameraService, IRetainedDeviceSourc
     /// <summary>#2076 — the one user-facing sentence (the client's pill says the same).</summary>
     internal const string CoolerNotRespondingSentence = "Cooler not responding: is the camera's 12 V connected?";
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Camera '{Device}': {Detail} — #2076 fault published; the cooler write is not retried")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Camera '{Device}': {Detail} — #2076 fault published")]
     private partial void LogCoolerNotResponding(string device, string detail);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Camera '{Device}' cooler responds again — cooler-response watch re-armed (#2076)")]

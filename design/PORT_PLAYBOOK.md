@@ -229,7 +229,7 @@ Three of the four tracking files this section created (`PORT_DECISIONS.md`, `POR
 | Secure storage | `flutter_secure_storage` reserved for future remote-access tokens (§67.4); not used in the initial release |
 | File picker | `file_picker` plugin |
 | Image rendering | Flutter's built-in `Image` widget for JPEG previews; FITS handled by a Dart FITS package (or inline parser if no suitable package exists) |
-| Build outputs | macOS `.app` + `.dmg`, iOS `.ipa`, Android `.apk`/`.aab`, Windows `.exe`/`.zip`, Linux AppImage |
+| Build outputs | macOS `.app` + `.dmg`, iOS `.ipa`, Android `.apk`/`.aab`, Windows `.exe`/`.zip`, Linux `.tar.gz` + `.deb`/`.rpm`/Arch packages (§75.4) |
 | App icons | placeholder during AI port; user supplies real assets pre-release |
 
 ### 2.3 Wire protocol
@@ -293,8 +293,8 @@ Phase 13  — Image preview pipeline end-to-end (server JPEG gen + client displa
             §12.5, §40.2
 Phase 14  — Tests + GitHub Actions CI matrix
             §14, §14.3
-Phase 15  — TODO sweep + RPi smoke test + first release (now v1.0.0-beta.1, source only: docs/RELEASES.md)
-            §22, docs/DEPLOY.md + README written, .deb published, .dmg/.exe/.AppImage on GitHub Releases (desktop only per §18.G; mobile deferred — see the `P1`–`P5` issue backlog)
+Phase 15  — TODO sweep + RPi smoke test + first release (now a beta: docs/RELEASES.md)
+            §22, docs/DEPLOY.md + README written, .deb published, .dmg/.exe on GitHub Releases, Linux packages per §75.4 (desktop only per §18.G; mobile deferred — see the `P1`–`P5` issue backlog)
 ```
 
 **Sub-PR rhythm (Phase 0.5 + Phase 12):** Each sub-PR is opened as a separate GitHub PR targeting `master`. AI runs `scripts/pre-pr-check.sh` (§14.4) → opens PR with screenshots if user-visible UI changed → review poll-and-fix loop runs (per COMMIT-PR-RULES.md) → PR merges to `master` (branch deleted) → AI pulls updated `master` and starts the next sub-PR automatically.
@@ -347,7 +347,7 @@ Delete unconditionally:
 - All `NINA/External/<vendor>/` folders containing bundled DLLs
 - `Accord.Imaging/` — audit first; if anything kept truly references it, vendor only the specific source files needed and delete the rest. *(Audited and deleted in #1386: nothing referenced it; the three Accord.Math/Statistics calls were replaced by System.Numerics, a twelve-line interpolation and Box-Muller.)*
 
-For each deleted equipment device class, **leave the abstraction interface** (`ICamera`, `ITelescope`, `IFocuser`, `IFilterWheel`, `IRotator`, `IFlatPanel`, `ISwitch`, `IWeatherData`, `IDome`, `ISafetyMonitor`, `IGuider`) intact in `OpenAstroAra.Equipment` — only concrete implementations are deleted.
+For each deleted equipment device class, **leave the abstraction interface** (`ICamera`, `ITelescope`, `IFocuser`, `IFilterWheel`, `IRotator`, `IFlatPanel`, `ISwitch`, `IWeatherData`, `IDome`, `ISafetyMonitor`, `IGuider`) intact in `OpenAstroAra.Equipment` — only concrete implementations are deleted. *(Superseded for `ICamera`, `ITelescope`, `IFocuser`, `IFilterWheel`, `IRotator`, `IWeatherData` and `ISafetyMonitor`: nothing used them, and #1546 deleted them. Also for `IFlatPanel` (in the code `IFlatDevice`), deleted under #1545.)*
 
 Update `OpenAstroAra.sln` to remove deleted project references.
 
@@ -636,7 +636,7 @@ NINA's `CompositionRoot.cs` is deeply WPF-entangled (UI VMs, dispatcher-affinity
 | `IWeatherDataMediator` / `IObservingConditionsMediator` | → `IObservingConditionsService` | Singleton | Reading events + unsafe transitions for §35 safety policy |
 | `ISafetyMonitorMediator` | → `ISafetyMonitorService` | Singleton | Safe/unsafe state |
 | `IFlatDeviceMediator` | → `IFlatDeviceService` | Singleton | Cover + light events for §48 |
-| `IGuiderMediator` | → `IGuiderService` | Singleton | Wraps PHD2 JSON-RPC per §63; calibration + guide-step + dither events |
+| `IGuiderMediator` | → `IGuiderService` | Singleton | Wraps PHD2 JSON-RPC per §63; calibration + guide-step + dither events (interface retired, #1545: `IGuiderRole` and `IGuiderPort`) |
 
 **Domain services — kept (most are already thread-safe):**
 
@@ -1084,7 +1084,7 @@ sudo chown root:openastroara /etc/openastroara
 sudo chmod 750 /etc/openastroara
 ```
 
-Releases are source only (#2093): `release.yml` publishes the notes and `openastro-ara-<version>-source.tar.gz` with its `.sha256`, and users build the server themselves (`docs/RELEASES.md`, `docs/RUNNING.md`). CI's `.deb` is a dev artifact and is never published.
+On a release tag, `release.yml` builds the server `.deb` as a check, installs and starts it on a clean Debian trixie, and publishes the notes and `openastro-ara-<version>-source.tar.gz` with its `.sha256`. The `.deb` that people install is built from the same tag by the apt repository and published only there (`docs/RELEASES.md`). `ci.yml` builds a dev `.deb` on every push only to prove it builds; it keeps no copy and never publishes it.
 
 systemd unit at `/etc/systemd/system/openastroara-server.service` (installed by .deb postinst per §34.3):
 
@@ -1203,17 +1203,17 @@ As it is on `master` (reconciled 2026-09-19, #1026 — this table describes the 
 | `alpaca-sim-integration` | `Alpaca discovery integration test` | `ubuntu-latest` | simulators + `dotnet test` of the discovery integration test | `docs_only`, `dotnet` |
 | `analyzer-gate` | `Analyzer gate (full solution, warnings = errors)` | `ubuntu-latest` | `dotnet build OpenAstroAra.sln -c Release` with warnings as errors; astrometry natives; `dotnet test` (non-Integration) | `docs_only`, `dotnet` |
 | `bench-arm64` | `Bench (linux-arm64, native)` | `ubuntu-24.04-arm` | build the test project; `dotnet test --filter TestCategory=bench` natively on arm64 Linux (the §42.2 virtual-observatory bench on the Pi's platform, #1173; `bench/run.sh` is the same lane under QEMU from a Mac) | `docs_only`, `dotnet` |
-| `server-build` | `Server (build + cross-publish + Docker)` ✅ required | `ubuntu-latest` | third-party licenses freshness gate; build Server + Fits; test Fits + Stretch; runtime smoke (`/healthz`); `dotnet publish linux-arm64`; QEMU arm64 Docker image + health probe; build + upload the arm64 `.deb`. The qemu build of `astap_cli` is cached on the submodule commit and `scripts/build-astap-cli.sh` | `docs_only` only |
+| `server-build` | `Server (build + cross-publish + Docker)` ✅ required | `ubuntu-latest` | third-party licenses freshness gate; build Server + Fits; test Fits + Stretch; runtime smoke (`/healthz`); `dotnet publish linux-arm64`; QEMU arm64 Docker image + health probe; build the arm64 `.deb` (not uploaded; stored artifacts are billed). The qemu build of `astap_cli` is cached on the submodule commit and `scripts/build-astap-cli.sh` | `docs_only` only |
 | `registry-gate` | `Settings + Help registry gate` ✅ required | `ubuntu-latest` | `node scripts/check-settings-registry.mjs`; `node scripts/check-help-registry.mjs` | `docs_only` only |
 | `client-test-shard` | `Client (analyze + test) — ubuntu-latest, shard <n>/3` | `ubuntu-latest` (shard matrix 1-3) | `flutter pub get`; `flutter test` on every third test file; shard 1 also runs `flutter analyze`, the l10n freshness check and the page-logic tests | `docs_only` |
 | `client-test-linux` | `Client (analyze + test) — ubuntu-latest` ✅ required | `ubuntu-latest` | passes only when every shard passed (or the shards skipped a docs-only change) | never skipped |
 | `client-test-desktop-shard` | `Client (analyze + test) — <os>, shard <n>/3` | `macos-latest`, `windows-latest` (os matrix × shard matrix 1-3) | `flutter pub get`; `flutter test` on every third test file; shard 1 also runs the page-logic tests (no `flutter analyze`: `client-test-shard` 1 runs it on Linux) — on a pull request, on `master` and on a manual run, not in the merge queue | `docs_only` and the event (skipped on a merge group; `merge-gate.sh` holds the queue to their result on the PR head) |
 | `client-test` | `Client (analyze + test) — <os>` ✅ required ×2 | `ubuntu-latest` (os matrix `macos-latest`, `windows-latest`) | passes only when every desktop shard passed (or the shards skipped a merge group or a docs-only change) | never skipped — the job always expands so its two required contexts report (#1025) |
-| `client-build` | `Client (native build) — <target>` | `macos-latest` / `ubuntu-24.04` / `windows-latest` / `ubuntu-latest` / `macos-latest` (target matrix `macos` / `linux` / `windows` / `android` / `ios`; the linux leg is pinned to 24.04, #1202) | the linux leg first installs the desktop build dependencies and the android leg caches the NDK and CMake; `flutter build <target> --release` (`apk` for android, up to 3 tries; `ios --no-codesign` for ios); the linux leg then prunes `libdartjni.so`, fails if any bundle ELF needs `libjvm.so` or a `GLIBC_` version above 2.39 (`objdump -T`), uploads the bundle as the `linux-x64-bundle` artifact, and checks the launcher icons match `icon_sources/` | `docs_only`, `client`, and skipped on `merge_group` (the merge gate checks it on the PR head) |
+| `client-build` | `Client (native build) — <target>` | `macos-latest` / `ubuntu-24.04` / `windows-latest` / `windows-11-arm` / `ubuntu-latest` / `macos-latest` (target matrix `macos` / `linux` / `windows` / `windows-arm64` / `android` / `ios`; the linux leg is pinned to 24.04, #1202) | the linux leg first installs the desktop build dependencies and the android leg caches the NDK and CMake; the windows-arm64 leg gets Flutter from a git clone of its tag, because Flutter has no archive for it (#2398); `flutter build <target> --release` (`apk` for android, up to 3 tries; `ios --no-codesign` for ios; `windows` for both Windows legs); both Windows legs then make the installer (`packaging/client/windows/build.ps1`), install it, update it, start the app and uninstall it (`try.ps1`); the linux leg then prunes `libdartjni.so`, fails if any bundle ELF needs `libjvm.so` or a `GLIBC_` version above 2.39 (`objdump -T`), and checks the launcher icons match `icon_sources/` | `docs_only`, `client`, and skipped on `merge_group` (the merge gate checks it on the PR head) |
 
 A new push to a branch cancels the run it replaces (`concurrency`, 2026-11-12); a merge group's run is never cancelled.
 
-Not in `ci.yml`: the `claude[bot]` review (`claude-review.yml`, `review` / `review-fork` contexts — a merge-gate item under §19.1, not a required context), CodeQL (`codeql.yml`, C# — skips prose-only PRs via a workflow-level `paths-ignore`, safe there because it is not a required context, #1022), the weekly Flutter-version check (`check-flutter.yml`), and trusted-author labelling. `release.yml` runs on a `vX.Y.Z` or `vX.Y.Z-beta.N` tag and publishes the source-only GitHub Release; `issue-labels.yml` keeps the type/priority/size reminder on issues; `close-linked-issues.yml` closes the issues a PR merged into `stable/**` names (`docs/RELEASES.md`, #2093).
+Not in `ci.yml`: the `claude[bot]` review (`claude-review.yml`, `review` / `review-fork` contexts — a merge-gate item under §19.1, not a required context), CodeQL (`codeql.yml`, C# — skips prose-only PRs via a workflow-level `paths-ignore`, safe there because it is not a required context, #1022), the weekly Flutter-version check (`check-flutter.yml`), and trusted-author labelling. `release.yml` runs on a `vX.Y.Z` or `vX.Y.Z-beta.N` tag and publishes the source-only GitHub Release; `issue-labels.yml` keeps the type/priority/size reminder on issues; `stale.yml` marks and closes issues with no activity (`docs/agents/issue-tracker.md`); `close-linked-issues.yml` closes the issues a PR merged into `stable/**` names (`docs/RELEASES.md`, #2093).
 
 The matrix reached this shape progressively through the `prep-ci` placeholder (§19.1's pre-Phase-14 exception) rather than in one `port(ci)` commit.
 
@@ -1632,7 +1632,7 @@ Delete `crowdin.yml`. Delete non-English `Locale.*.resx`. No language picker. Ha
 - Client: unsigned macOS/Windows desktop. README documents per-OS bypass:
   - macOS: right-click → Open, or `xattr -d com.apple.quarantine "/Applications/OpenAstro Ara.app"`
   - Windows: SmartScreen → More info → Run anyway
-  - Linux: `chmod +x` the AppImage and run
+  - Linux: nothing to bypass; the package manager installs the package file (§75.5)
 - iOS/Android out of scope for the initial release (per §18.G + §41 mobile-deferred decision (ROADMAP))
 - `TODO(signing): revisit when project has funding` in release workflow
 
@@ -1641,7 +1641,7 @@ Delete `crowdin.yml`. Delete non-English `Locale.*.resx`. No language picker. Ha
 - **Client (desktop only for now)**:
   - macOS: `.dmg` via `create-dmg`, unsigned (per §18.F)
   - Windows: `.zip` of release build (later `.msix`), unsigned
-  - Linux desktop: AppImage (Flatpak optional)
+  - Linux desktop: a tarball, a `.deb`, a `.rpm` and an Arch package, plus an AUR `-bin` recipe (#1203, §75.4). No Flatpak; the AppImage planned here first was superseded
 - **Client mobile (iOS / Android): deferred — see the `P1`–`P5` issue backlog.** Mobile distribution requires:
   - Apple Developer Program account ($99/yr) for any iOS distribution including TestFlight
   - Google Play Console account ($25 one-time) for Play Store distribution
@@ -1799,7 +1799,7 @@ AUTHORS=$(gh pr list --state all --limit 100 --head "chore/<name>" --json author
    - Run a 2-target sequence with simulator camera + simulator mount; openastro-phd2 connects and dithers.
    - Disconnect the client mid-sequence; wait 5 minutes; reconnect; verify session continued and frames were captured.
    - Open every section of the app. Note regressions.
-4. **Version, changelog and release.** The `0.0.1-ara.N` scheme is retired (#2093). The version lives in the root `VERSION` file, and releases are source-only tags cut from `stable/X.Y` branches: see [docs/RELEASES.md](../docs/RELEASES.md) and `/bump-release`.
+4. **Version, changelog and release.** The `0.0.1-ara.N` scheme is retired (#2093). The version lives in the root `VERSION` file, and releases are tags on `stable/X.Y` branches: see [docs/RELEASES.md](../docs/RELEASES.md) and `/bump-release`.
 
 ---
 
@@ -2003,7 +2003,7 @@ Order (left-to-right, the most used first, then the rest in device-type order):
 Two vertical sections:
 
 **Profile selector** (top, fixed-height):
-- Dropdown listing all profiles from `~/.config/openastroara/profiles/`
+- Dropdown listing all profiles that the daemon has (`GET /api/v1/profiles`)
 - "Active profile: <name>" label
 - Gear icon → opens profile editor in a modal
 
@@ -2750,7 +2750,7 @@ Goes in platform-default app data directory:
 - iOS: app sandbox documents
 - Android: app sandbox files dir
 - Windows: `%APPDATA%\OpenAstroAra\`
-- Linux: `~/.local/share/openastroara/`
+- Linux: `~/.local/share/org.openastro.openastroara/`
 
 Contents:
 | Sub-directory | Contents | Size budget |
@@ -3185,7 +3185,7 @@ No user-facing knobs for rotation cadence / size cap in the initial release — 
 
 Splash → network scan → the last rig connects on its own when the scan finds it (no auth per §67) → main app on the rig's active profile (the last one loaded). **No taps from cold-launch to imaging** (ALP-4890); a rig the client hasn't used before is one tap. The profile box still shows when the rig has no profile, or the active one is missing, or the profile list can't load (Retry / Plan offline); a Retry that succeeds goes straight in too. Only a session's first entry is automatic: the shell's Launchpad action shows the box, so switching profile stays one action away.
 
-No rig address is stored on the client (#1129): its address and even its name can change between nights (backyard, remote site, a new DHCP lease), so every launch scans (mDNS plus the subnet sweep; on iOS the system's Bonjour browse via NWBrowser, then the subnet sweep if it finds nothing, since iOS refuses raw multicast without Apple's multicast entitlement). A typed address is used for that session only. Versions before #1129 saved the list with addresses; the first launch of a newer client deletes it. The scan never picks a rig on its own, even when only one answers: a site can have four or five rigs, some not up yet, so the user taps the one they mean. The one exception is the last rig this client connected to (ALP-4890): the client keeps its name (not its address) and connects when the scan finds a rig by that name. Launchpad and *Choose a different rig* always show the list. Once connected, a dropped link (Wi-Fi blip, Pi reboot) reconnects to that same rig automatically, with backoff.
+No rig address is stored on the client (#1129): its address and even its name can change between nights (backyard, remote site, a new DHCP lease), so every launch scans (mDNS plus the subnet sweep; on iOS the system's Bonjour browse via NWBrowser, then the subnet sweep if it finds nothing, since iOS refuses raw multicast without Apple's multicast entitlement). A typed address is used for that session only. Versions before #1129 saved the list with addresses; the first launch of a newer client deletes it (not on Linux, where the app does not ask the password store). The scan never picks a rig on its own, even when only one answers: a site can have four or five rigs, some not up yet, so the user taps the one they mean. The one exception is the last rig this client connected to (ALP-4890): the client keeps its name (not its address) and connects when the scan finds a rig by that name. Launchpad and *Choose a different rig* always show the list. Once connected, a dropped link (Wi-Fi blip, Pi reboot) reconnects to that same rig automatically, with backoff.
 
 ### 30.4 Add a Profile
 
@@ -3475,7 +3475,7 @@ WILMA preferences that are *user-global* (theme, font size, reduce-motion, ⌘K 
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/v1/server/info` | GET | Lightweight identity probe — returns `{server_uuid, nickname, version, mDNS_name, started_at}`. Called by the scan (the subnet sweep's identity check) and the first-run handshake |
+| `/api/v1/server/info` | GET | Lightweight identity probe — returns `{server_uuid, server_uuid_saved, nickname, version, mDNS_name, started_at}`. Called by the scan (the subnet sweep's identity check) and the first-run handshake |
 
 WebSocket events from background-watcher mode use the same shapes as §46 notification events; WILMA's client-side routing distinguishes them by the connection they arrived on, not by event structure.
 
@@ -3936,6 +3936,8 @@ POST /api/v1/server/update            raw body, Content-Type application/vnd.deb
    optional X-Update-Sha256           checked against the received bytes (catches a truncated upload)
      ↓
 Daemon (unprivileged):
+  0. Refuse unless the owner switched it on — 403 pushed_updates_off (OPENASTROARA_PUSHED_UPDATE=1 in
+     /etc/openastroara/server.env; off by default since 2026-12-24)
   1. Refuse unless openastroara-update@.service exists (packaged install) — 409 not_packaged
   2. Stream to /var/lib/openastroara/updates/<id>.deb, 256 MiB cap (413)
   3. dpkg-deb -f: Package must be openastroara-server, Architecture must match dpkg --print-architecture
@@ -3968,13 +3970,15 @@ GET /api/v1/server/update/{id} on the restarted daemon reads <id>.result:
 { status: applied | rolled_back | failed | pending, from_version, to_version, rollback_available, output }
 ```
 
-Not built yet (client side, separate work): the WILMA download-ahead cache and the
-[Update Ara Core] button that drives these three calls.
+**Off by default (2026-12-24).** The route installs whatever package it is given, as root, for anyone on the
+LAN, and no client was ever built for it. Both POST calls answer 403 `pushed_updates_off` until the owner
+sets `OPENASTROARA_PUSHED_UPDATE=1` on the box; reading an outcome with GET always works. Installing with
+`apt` or `dpkg` over ssh does not use the route.
 
 ### 33.4 Trust & integrity (current)
 
 - No auth on the endpoint per §67 (trusted-LAN posture); same as every other ARA endpoint
-- **SHA-256 match when the client declares one** (`X-Update-Sha256`). As built (#1122) this is a transfer-integrity check, not an authenticity gate: the uploader declares the hash, so it proves the bytes arrived intact, nothing more. Authenticity is the §33.6 Ed25519 signature work (#1167); until then the trust model is the §67 trusted LAN plus the explicit user click. In plain words: **anyone who can reach the daemon on the LAN can install a package that runs as root**, the same as every other unauthenticated endpoint that already controls the rig — keep the rig off untrusted networks until #1167 lands
+- **SHA-256 match when the client declares one** (`X-Update-Sha256`). As built (#1122) this is a transfer-integrity check, not an authenticity gate: the uploader declares the hash, so it proves the bytes arrived intact, nothing more. Authenticity is the §33.6 Ed25519 signature work (#1167); until then the trust model is the §67 trusted LAN plus the explicit user click. In plain words: with the route switched on, **anyone who can reach the daemon on the LAN can install a package that runs as root**. That is why it is off by default (§33.3). Whoever switches it on keeps the rig off untrusted networks until #1167 lands
 - WILMA's UX requires the user to click [Update Ara Core] — opportunistic API access can't trigger an update silently
 - **Future addition (with remote-access mode)**: Ed25519 signature verification with Open Astro's pinned public key (so the user can't push a tampered binary to their own Pi by accident or malice; provides strong integrity even on hostile networks once remote-access mode ships)
 
@@ -4141,7 +4145,7 @@ WILMA's Help menu adds "Release notes" → opens the side panel with the full ch
 
 - A stable release adds its dated `## [X.Y.Z] - <date>` section to CHANGELOG.md with `--release` (betas do not; `docs/RELEASES.md`)
 - Any PR with user-visible changes adds a `changelog.d/` fragment; the Sanity job's `scripts/changelog-fragments.py --check` validates every fragment (#1812)
-- Release tags (manual, user-driven, `/bump-release`): push the tag on `stable/X.Y`, and `release.yml` publishes the notes and the source tarball (no binaries)
+- Release tags (manual, user-driven, `/bump-release`): push the tag on `stable/X.Y`, and `release.yml` tries the server package and publishes the notes, the source tarball and the Linux and Windows apps (no Mac or phone app yet, #2400); the apt repository publishes the package
 - Cross-ref with COMMIT-PR-RULES "Things still to decide" — release cadence post-release entry (future-scope section) inherits the changelog discipline
 
 **Cross-references:**
@@ -4175,7 +4179,7 @@ sudo apt install openastroara-server
 
 - Name: `openastroara-server` (lowercase, hyphens per Debian convention)
 - Arch: **arm64** (RPi 4/5, Orange Pi 5, RockChip SBCs — any ARM64 Debian-family **Trixie or newer**; Bookworm's glibc 2.36 fails the `libc6` floor, #1130)
-- Depends: `libc6 (>= 2.38)`, `libgcc-s1`, `libstdc++6`, `libcfitsio10`, `exfatprogs`, `polkitd`, `curl` (the §33 update helper's `/healthz` probe); the ASTAP solver is bundled (§18.I), not a Depends (authoritative list: `packaging/debian/DEBIAN/control.template`)
+- Depends: `libc6 (>= 2.38)`, `libgcc-s1`, `libstdc++6`, `libcfitsio10`, `libfontconfig1` (SkiaSharp, for the image previews), `adduser` (postinst), `exfatprogs`, `polkitd`, `curl` (the §33 update helper's `/healthz` probe); the ASTAP solver is bundled (§18.I), not a Depends (authoritative list: `packaging/debian/DEBIAN/control.template`)
 - Recommends: `alpacabridge`, `openastro-guider` (pulled in by default; opt-out with `--no-install-recommends`)
 - Suggests: `gpsd` (power-user clock discipline with no client attached, §31.4.1 — Ara itself never reads a receiver on the Pi)
 
@@ -4231,7 +4235,7 @@ If a camera doesn't enumerate, the troubleshooting flow in docs/DEPLOY.md (§34.
 | Path | Internet required on Pi | Use case |
 |---|---|---|
 | **APT (primary)** | Yes | Home / observatory with internet — `sudo apt upgrade` |
-| **WILMA push (§33)** | No | Field / offline — binary streamed from app |
+| **WILMA push (§33)** | No | Field / offline — binary streamed from app. Off by default since 2026-12-24 (§33.3), and no app has it |
 
 Both coexist via `dpkg-divert` (§33.5). User can flip back to APT-managed state by clearing the divert.
 
@@ -4256,7 +4260,7 @@ apt.openastro.net/
             └── openastro-phd2_X.Y.Z_arm64.deb
 ```
 
-GitHub Actions builds the .deb and publishes to the apt repo via `reprepro` (or `aptly`) on every `v0.0.1-*` tag push.
+The .deb is published only here, never on a GitHub Release. The apt repository builds it from the release tag, betas into its beta area and stable releases into its main one; it has no Ara release yet (`docs/RELEASES.md`, "The package and the apt repository"). The tree above is the original sketch.
 
 ### 34.6 docs/DEPLOY.md becomes lean
 
@@ -4382,7 +4386,7 @@ After successful restart, server boots on the new version, deletes `.needs-resta
 |---|---|---|
 | `/api/v1/server/state` | GET | Existing — now includes `pending_restart` field |
 | `/api/v1/server/restart` | POST | Immediate restart (with optional `reason` for telemetry). Returns 200 immediately; server schedules restart 5 s out |
-| `/api/v1/server/restart-on-idle` | POST | Sets in-memory `auto_restart_on_idle=true`. Returns 202 with `status`: `queued` while a run that is not terminal holds the restart, `restarting` when no run is on. Idempotent. |
+| `/api/v1/server/restart-on-idle` | POST | Sets in-memory `auto_restart_on_idle=true`. Returns 202 with `status`: `queued` while something on the rig holds the restart (all that `GET /server/busy` counts but a mount that only tracks), `restarting` when nothing does. Idempotent. |
 | `/api/v1/server/restart-on-idle` | DELETE | Cancels a queued restart-on-idle; `pending_restart` goes back to null. Returns 204; a no-op when nothing is queued or the restart notice has started. |
 | `/api/v1/server/release-notes` | GET | Query: `?version=<v>`. Returns bundled `CHANGELOG.md` section for that version (per the in-app changelog viewer gap — Tier 2). |
 
@@ -4392,7 +4396,7 @@ After successful restart, server boots on the new version, deletes `.needs-resta
 |---|---|---|
 | `server.pending_restart` | `{current_version, pending_version, reason}` | Emitted once on WS connect if flag is set; emitted again when postinst sets the flag on an already-connected WILMA |
 | `server.restart_imminent` | `{in_seconds, reason}` | 5 s before a planned graceful restart |
-| `server.restart_pending` | `{reason, requested_utc}` | A "Restart when idle" request arrived while a run is on; not the update flag of `server.pending_restart` |
+| `server.restart_pending` | `{reason, requested_utc}` | A "Restart when idle" request waits for work on the rig; sent again when new work starts inside the restart notice; not the update flag of `server.pending_restart` |
 | `server.restart_cancelled` | `{reason, cancelled_utc}` | A queued "Restart when idle" request was cancelled (`DELETE /api/v1/server/restart-on-idle`) |
 
 **§61 search registry entries** (added in 12h Settings sub-PR):
@@ -4464,7 +4468,7 @@ Server shutdown sequence, numbered by device. It runs in this order, so a hung s
 Step 0, before the `safety.emergency_stop` event and every rung (#2066): the stop is latched in the mount's stop count (`AbortEpoch`), with no command to the mount. A rung can take up to 10 s (the dome, the run abort); meanwhile a polar alignment that read the count at its Start fails at its next check (`slew_aborted_externally`) and starts no turn and turns no tracking on, a routine's leased motor renewal is refused (the lease then runs out and stops the axis), and a queued GoTo, Park or Find Home is dropped.
 
 1. Camera: abort current exposure
-1a. Guide-camera focus loop, Bahtinov readout, autofocus, polar alignment: stop if running (failed rungs `stop_guide_focus`, `stop_bahtinov`, `cancel_autofocus`, `stop_polar_align`). Polar alignment is told the ladder takes the mount over (#2066): its first stop round goes out, but its exit confirms no stop of its own (up to 8 s, past the rung's 10 s with the unwind) and writes no tracking; step 3 and step 3a run again after it
+1a. Every routine in Rig Occupancy (#2142, #2143, record 0025) that runs, the mount's holders first: polar alignment, Center, End Night and the Guiding step, then the plate-solve position check, filter-offset calibration, autofocus, the Bahtinov readout, guide-camera focus, the rotation readout, Live View and a storage copy. Each is named when its stop does not return within the rung's bound, or throws (failed rungs `stop_polar_align`, `stop_centering`, `stop_end_night`, `stop_guiding_step`, `stop_position_check`, `stop_filter_offset_calibration`, `cancel_autofocus`, `stop_bahtinov`, `stop_guide_focus`, `stop_rotation_assist`, `stop_live_view`, `stop_storage_copy`). A guide dark build has no stop there: the guider cannot cancel it, so the build goes on, nothing waits for it, and a cover that Ara closed opens at its end. Center is cancelled, so its next attempt does not slew. Polar alignment is told the ladder takes the mount over (#2066): its first stop round goes out, but its exit confirms no stop of its own (that check can take 46 s, past the rung's 10 s) and writes no tracking; step 3 and step 3a run again after a routine that holds the mount
 2. Guider (PHD2): stop guiding
 3. Mount: abort any slew or manual move, then switch tracking off, so it stops where it is. Never a park, a home or a slew: if the slew or park code is at fault, parking would repeat the fault. A parked mount gets neither call. Reported as `mount_stopped`; a fault in either call is the failed rung `stop_mount`, and tracking off is still attempted when the abort faults
 3a. Polar Aligner (#1971): stop both axes, when the rig has one. A Polar Align Routine that is moving it has its motor loop ended first, so no move follows the stop; the routine itself is stopped in step 1a. A fault is the failed rung `stop_polar_aligner`
@@ -5675,9 +5679,9 @@ Multi-select frames via Shift+Click (desktop) or long-press + tap (mobile):
 
 ## 41. Mobile companion mode (iOS / Android)
 
-**Scope status: spec, being built (#1772). Store distribution is deferred.** iOS and Android builds can be side-loaded from a local build (CI compiles both, unsigned, but publishes no installable build). Store distribution is still deferred (see the `P1`–`P5` issue backlog per §18.G): it needs funded Apple Developer and Play Console accounts, signing and a per-platform review workflow. The server API surface (WebSocket event shapes, single-client policy semantics, mDNS discovery, GPS-push endpoint, emergency-stop authentication-free semantics) already covers this section, so no server change is needed.
+**Scope status: built (#1772). Store distribution is deferred.** iOS and Android builds can be side-loaded from a local build (CI compiles both, unsigned, but publishes no installable build). Store distribution is still deferred (see the `P1`–`P5` issue backlog per §18.G): it needs funded Apple Developer and Play Console accounts, signing and a per-platform review workflow. The server API surface (WebSocket event shapes, single-client policy semantics, mDNS discovery, GPS-push endpoint, emergency-stop authentication-free semantics) already covers this section, so no server change is needed.
 
-**Companion Mode is Simple Mode on a phone.** It is not a second app, a second shell or a reduced desktop client. On an iPhone or Android phone, Ara opens straight into Simple Mode (the Simple shell, DESIGN.md "Simple Mode: Image First"), laid out for a portrait screen. There is no toggle, and there is no way into the full UI. Everything Simple Mode does on an iPad works the same way on the phone: the same sections, the same Stop hold, the same message pills, the same night colours.
+**Companion Mode is Simple Mode on a phone.** It is not a second app, a second shell or a reduced desktop client. On an iPhone or Android phone, Ara opens straight into Simple Mode (the Simple shell, DESIGN.md "Simple Mode: Image First"). There is no toggle, and there is no way into the full UI. Simple Mode has one layout on every device, designed for the phone (§41.3), so everything it does on a tablet or a computer looks and works the same way on the phone: the same sections, the same Stop hold, the same message pills, the same night colours.
 
 ### 41.1 What the phone does
 
@@ -5687,14 +5691,14 @@ Multi-select frames via Shift+Click (desktop) or long-press + tap (mobile):
 | **Setup wizard** | Same wizard as desktop (§37), laid out for phone screens, so a new rig can be set up from the phone alone |
 | **Location and time push** | When the rig reports no recent time sync, a question pill (Not now, Send) offers the phone's location and time (§31, §41.5). Not now holds until the next session |
 | **Sky Atlas + Tonight's Sky + Simple search** | The embedded Stellarium Web Engine planetarium (§36); Simple search finds sky objects, Simple Settings, modes and imaged targets |
-| **Every Simple Mode section** | Preview, Focus, P.A., Guider and Plan (the deck's words), and the device windows, reachable on the phone: the device icons in the strip swipe, each a 44 px target |
+| **Every Simple Mode section** | Preview, Focus, P.A., Guider and Plan (the menu button's words), and the device windows, reachable on the phone: behind the strip's Gear button upright, as icons in the banner sideways, each a 44 px target |
 | **Preflight and Autopilot** | Preflight runs step by step; Autopilot (Image this) starts the night from the phone |
-| **Checking a running night** | The plan square, the latest frame, the pills and pause/stop on one portrait screen; Monitor (#1724) as the read-only view, opened by a sixth word, Monitor, at the end of the section row (board pick, 2026-11-12). The screen stays awake only while Monitor shows |
+| **Checking a running night** | The plan square, the latest frame, the pills and pause/stop on one screen; Monitor (#1724) as the read-only view. The menu holds every mode and page. The screen stays awake only while Monitor shows |
 | **Frame viewing** | Pinch to zoom the latest frame; HFR, star count and temperature as Simple Mode shows them |
-| **Emergency Stop** | The 60 px STOP, visible and holdable (2 s) from every section, including Monitor (108 pt is the iPad's), and over every open panel; same flow as desktop (§35.3). Only on first run, before any rig has ever been connected, it is drawn disabled in the same place, next to the "Rig not connected" banner (board pick, 2026-11-12). After a dropped link, or while planning offline, it stays enabled and answers a press as under DESIGN.md "No rig connected" |
+| **Emergency Stop** | The 60 px STOP, visible and holdable (2 s) from every section, including Monitor, and beside every open panel; same flow as desktop (§35.3). Only on first run, before any rig has ever been connected, it is drawn disabled in the same place, next to the "Rig not connected" banner (board pick, 2026-11-12). After a dropped link, or while planning offline, it stays enabled and answers a press as under DESIGN.md "No rig connected" |
 | **Safety alarm** | Simple Mode's alarm (`safety.unsafe`, §35.5) with sound and vibration on a phone; Emergency Abort (a 2 s hold with the same fill as STOP, board pick 2026-11-12) or Override (a tap) |
 | **Ara sheet and Simple Settings** | Change rig and profile, versions (the Ara button in the strip); Storage and Logs & bug report under Settings › Rig |
-| **Plate-solve and autofocus** | No settings of their own on the phone (decided 2026-11-11, #1779 closed as not planned). The phone uses the profile's plate-solve and autofocus settings and the Focuser window's Autofocus controls |
+| **Plate-solve and autofocus** | The Focuser window has the Autofocus controls. The profile's plate-solve and autofocus settings are in All settings, behind the gear, on the same pages as in the full UI (record 0027) |
 
 ### 41.2 What the phone does not do
 
@@ -5702,9 +5706,10 @@ The sequence editor and sequence templates are absent, not blocked: Simple Mode 
 
 ### 41.3 Mobile-specific behaviour
 
-- **One switch.** `companionModeProvider` is true when the platform is iOS or Android and the view's shortest side is under 600 logical px. The shortest side is used so rotation never flips it. When it is true, "Simple Mode is showing" is true whatever the experimental toggle or the saved mode preference says, and neither is written. Tests override the provider.
-- **Tablets are unchanged.** An iPad or Android tablet (shortest side 600 px or more) keeps Simple Mode with the full UI behind it. There is no tablet Companion Mode.
-- **Portrait arrangement** (DESIGN.md "Simple Mode on a phone"): the frame fills the screen and Stop stays in reach. Landscape uses the narrow layout (an icon-only left rail whose labels are the accessible names, a right rail with the section name, shutter and chip, STOP floating below it), and the phone stays in Companion Mode.
+- **One switch.** `companionModeProvider` is true when the platform is iOS or Android and the view's shortest side is under 600 logical px. The shortest side is used so rotation never flips it. When it is true, "Simple Mode is showing" is true whatever the saved look says, and nothing is written. Tests override the provider.
+- **One layout on every device (maintainer, 2026-12-24: "rebuild simple mode so it matches the phone version on tablet and pc, I want all versions to mirror one another").** Simple Mode has two arrangements, upright and sideways, on phones, tablets and computers alike; the separate layout for wide windows is gone. The upright one is for phones and for tablets that are rotated: it shows while their window is higher than wide. A computer always has the sideways one, in a window of any shape (`phoneIsSideways`).
+- **Companion Mode is still a phone's alone.** An iPad or Android tablet (shortest side 600 px or more) and a computer keep the full UI behind Simple Mode, and its Switch look button. There is no tablet Companion Mode: what the switch above adds is the rules of this chapter (Simple Mode forced, the location pill, the alarm's vibration), not a layout.
+- **Upright and sideways** (DESIGN.md "Simple Mode's layout"): the frame fills the screen and Stop stays in reach. Upright one deck along the bottom has the menu, Sky Map, shutter, settings chip and STOP, and panels are sheets on it. Sideways the device banner is on top and one bar down the right has the same controls with STOP at its foot. Turning a phone never leaves Companion Mode.
 - **No popups.** Simple Mode's no-popups rule applies unchanged: questions and results are message pills, confirmations sit inline in the block that owns them, combo boxes open in place. This replaces full-screen modals.
 - **Targets** are at least 44 px tall; text follows the user's size from 1x to 2x with nothing cut short, in English and Brazilian Portuguese.
 - **Background caveat.** iOS suspends backgrounded apps harder than Android. On return to the foreground the app refreshes the rig state from the REST snapshot before showing live values, so nothing stale is shown.
@@ -5718,7 +5723,7 @@ final companion = (Platform.isIOS || Platform.isAndroid) && view.shortestSide < 
 final simpleShowing = companion || simpleModePreference; // companion forces Simple Mode
 ```
 
-There is no `CompanionShell`: the phone layout is Simple Mode's code with one switch, so a fix to Simple Mode reaches phones. Shared with the desktop client: the API client (generated from OpenAPI), Riverpod providers, the WebSocket connection and event handlers, saved-server state (no auth tokens per §67; the storage layer is reserved for future remote-access tokens) and the common widgets.
+There is no `CompanionShell`: every device runs Simple Mode's one shell, and the switch adds only what a phone alone needs, so a fix to Simple Mode reaches all of them. Shared with the desktop client: the API client (generated from OpenAPI), Riverpod providers, the WebSocket connection and event handlers, saved-server state (no auth tokens per §67; the storage layer is reserved for future remote-access tokens) and the common widgets.
 
 ### 41.5 Phone-only entry point
 
@@ -5727,7 +5732,7 @@ There is no `CompanionShell`: the phone layout is Simple Mode's code with one sw
 
 ### 41.6 Versioning + acronym
 
-WILMA (Windows / iOS / Linux / Mac / Android) is preserved. iOS and Android phones run Companion Mode, which is Simple Mode (§41.3). Windows, macOS, Linux and tablets run the client with the full UI behind Simple Mode.
+WILMA (Windows / iOS / Linux / Mac / Android) is preserved. iOS and Android phones run Companion Mode, which is Simple Mode (§41.3). Windows, macOS, Linux and tablets run the client with the full UI behind Simple Mode, in Simple Mode's same layout.
 
 ---
 
@@ -5769,9 +5774,9 @@ Per-fault action is configurable in profile safety policies (§35 extension), wi
 | **EFW (filter wheel) jam / position not reached** | Commanded slot not reached within timeout | Retry → Notify | User must intervene physically |
 | Rotator (CAA) runaway / position drift | Reported angle differs from commanded > tolerance (default 0.5°) | Re-issue → Notify | Mechanical issues |
 | Guider (PHD2): loses calibration | PHD2 calibration-failed event | Recalibrate → Pause if persistent | Common after meridian flip |
-| Guider (PHD2): loses guide star | PHD2 star-lost event for > 30s | Pause (the frame in progress stops and is taken again) → wait for recovery (clouds passing) → after 3 min, probe the guide frame once a minute (`get_star_centroids`); stars back → stop guiding, re-center by plate solve, restart guiding, resume once guiding has settled (SettlePixels for SettleTime), as a relock does; a failed attempt retries after 5/10/15 min, never parks | Often transient. This is the safety-policy fault for a guided run; a dither that meets the lost star has its own handling in the dither row below. The long-outage half (2026-10-20): a star that returns outside the search box never relocks, so the relock-only resume left the run paused all night. The recovery defers to the safety engine, hands over on any user action, skips the slew below the horizon limit, and the resumed run's flip trigger evaluates on its next tick |
+| Guider (PHD2): loses guide star | PHD2 star-lost event for > 30s | Pause (the light in progress stops and is taken again; a dark or bias finishes) → wait for recovery (clouds passing) → after 3 min, probe the guide frame once a minute (`get_star_centroids`); stars back → stop guiding, re-center by plate solve, restart guiding, resume once guiding has settled (inside `SettleArcsec` for `SettleTimeSec`; the tolerance is in arc-seconds since #2249 and becomes guide-camera pixels with the guide image scale), as a relock does; a failed attempt retries after 5/10/15 min, never parks | Often transient. This is the safety-policy fault for a guided run; a dither that meets the lost star has its own handling in the dither row below. The long-outage half (2026-10-20): a star that returns outside the search box never relocks, so the relock-only resume left the run paused all night. The recovery defers to the safety engine, hands over on any user action, skips the slew below the horizon limit, and the resumed run's flip trigger evaluates on its next tick |
 | Guider (PHD2): Dec runs away (#1589) | 10 guide frames in a row with the Dec pulse at (within 5 % of) the largest the run has sent, the Dec distance never shrinking, and ending at least 3x and 1 px above where the streak began (`GuideAxisRunaway`, the polar alignment residual's rule), with PHD2 reporting the tripping frame's Dec pulse cut to its Max Dec Duration (`DecLimited`, so growing pulses in Dec backlash do not count); settle frames count; dithers, star loss or a new calibration restart the streak; while the guider is paused the watch skips its frames, and the resume clears the streak | Stop guiding → `on_guider_lost` → resume once guiding is started again and has settled | A wrong Dec direction after a meridian flip. One trip per guided run. Dec only: RA running away is the mount not tracking. Calibrating again is the user's step (#1716) |
-| Guider (PHD2): link down / guide camera dropped | The socket dropped or the ping streak failed (link down); the guider reports `EquipmentDisconnected` for the guide camera | `on_guider_lost` (default `pause_and_retry`) | Same shared path as every other device: the guider publishes `equipment.fault` (`device_type` `guider`, details `link_down` / `equipment_disconnected` / `star_lost` / `dec_runaway`) and the reaction service runs the plan below; the guider service keeps its own recoveries (§63.3 process restart, star-lost re-center) and reports the recovery to the hub, which resumes exactly the runs the reaction paused. The retired `guider.fault_action_taken` event is gone |
+| Guider (PHD2): link down / guide camera dropped | The socket dropped or the ping streak failed (link down); the guider reports `EquipmentDisconnected` for the guide camera | `on_guider_lost` (default `pause_and_retry`) | Same shared path as every other device: the guider publishes `equipment.fault` (`device_type` `guider`, details `link_down` / `equipment_disconnected` / `star_lost` / `dec_runaway`) and the reaction service runs the plan below; the guider service keeps its own recoveries (§63.3 process restart, star-lost re-center) and reports the recovery to the hub, which resumes exactly the runs the reaction paused. A link down while guiding, or a guide camera drop while guiding with a run there (#2169), also stops the light in progress (not saved, not counted), and once the guider is back guiding is started again and must settle before the runs resume and the light is taken again; a start that fails or never settles leaves the runs paused and is tried again after 30 s, 1 min, then every 2 min (one notice, waits out a safety hold) until it works, the user takes the runs or the guider over, or the daemon stops. A guide camera drop is over only when real frames come (a guide step, two different frames of the guider's own loop, a calibration step when no guided run is paused for it, or a guide frame Ara takes to check, after 30 s, 1 min, then every 2 min, with or without a sequence running): the guider's `EquipmentReconnected` is only a hint to check now, and a guider reconnect does not end it, so the runs stay paused until the camera is back too. With no sequence running, the user is told about the drop only if the camera is still gone after 40 s; a run started meanwhile is paused then, and resumes without a guiding start. A guider loss during that restart is waited out like the first, and its recovery restarts guiding again. Darks, bias and flats always finish. The retired `guider.fault_action_taken` event is gone |
 | Guider (PHD2): dither timeout | Dither not settled within the settle timeout | Warning, then the next frame starts | A settle timeout is never a reason to pause: no second dither, no pause (2026-11-15, #1894); a lost star or runaway is the star-lost watch's. A dither refused with the star lost waits up to 20 s for it (2026-10-18); one refused because the guider is stopped restarts guiding once (re-centering by plate solve first when guiding has been off for 3 min or more, whatever stopped it: a star loss, a park, or a plan that left guiding off between targets, 2026-10-20) and dithers when that works, and parks the run only when the restart fails; Resume restarts guiding itself. A guider that is calibrating or deliberately paused is never restarted: the run parks with that reason |
 | Plate solve failure | After §28.2 retries (3 attempts) | Pause + notify | User can re-frame target or skip |
 | ASTAP / Astrometry.net executable crash | Process exit code != 0 | Retry once → Notify | Re-invoke; bad images usually cause this |
@@ -6251,17 +6256,13 @@ This gives ARA users iPolar-quality alignment WITHOUT requiring a dedicated PA c
 1. User taps "Polar Align" in WILMA
 2. Server prompts: "Roughly point your mount at the celestial pole"
    (Polaris in N hemisphere, Sigma Octantis area in S hemisphere)
-3. User confirms rough alignment. As built (#2048, NINA's start): the
-   app reads GET /polaralign/start-plan (the RA turn direction from the
-   mount's pointing, the step, the most the run turns) and shows "tube
-   near the pole, counterweights down; RA will turn ~10° twice toward
-   <direction>; keep a hand on power". POST /polaralign/start carries
-   confirmed + that direction, or the daemon refuses
-   (polar-align-unconfirmed). A parked mount is refused
-   (polar-align-mount-parked), never unparked. No stage sends the
-   mount Home or slews it: every stage starts where the mount points.
-   One measurement per Start (#2082): no stage leads into another,
-   and a tube within 3° of the pole is refused (polar-align-on-axis)
+3. As built (§45.18, §45.19): the user taps Home, then Start once the
+   mount reads AtHome (a mount that can find Home and is elsewhere is
+   refused, polar-align-not-home; one that cannot find Home starts
+   where it is). Start takes no confirmation; a parked mount is
+   refused (polar-align-mount-parked), never unparked. A start at the
+   pole is accepted. Done sends the mount Home, verifies, and sends it
+   Home again
 4. Server: runs autofocus on main camera (fast — uses bundled exposure
    defaults from profile)
 5. Server: captures 1 dark frame at the PA exposure/bin/temp (~3 sec)
@@ -6280,14 +6281,16 @@ This gives ARA users iPolar-quality alignment WITHOUT requiring a dedicated PA c
      - Live frame preview in corner (small)
 8. User adjusts mount alt/az knobs while watching bullseye live
 9. When error is within user's target tolerance (default 1 arcmin),
-   user taps [Done] — server logs the achieved error to session DB
-   and the polar-alignment workflow ends
+   user taps [Done] — server logs the achieved error to session DB,
+   stops the mount, sends it Home, verifies the alignment with a second
+   three-point measurement, sends the mount Home again and reports the
+   verdict (§45.19)
 10. If user aborts or backs out: server kills the loop, mount stops
-    where it is (no slewing back to "home" or anything). Every end of a
-    run (Stop, Done, failure, the check's verdict, shutdown) sends
-    AbortSlew when a motor move may run, then MoveAxis 0
-    on both axes, confirms the stop on fresh reads, and leaves tracking off
-    (`stop_tracking_when_done`, #2048)
+    where it is (a Find Home in flight is aborted). Every end of a
+    run (Stop, failure, the verdict, shutdown), and Done before the
+    mount goes Home, sends AbortSlew when a motor move or the run's
+    Find Home may run, then MoveAxis 0 on both axes, confirms the stop on
+    reads the mount took after it, and leaves tracking off
 ```
 
 ### 45.4 Binning per camera
@@ -6357,7 +6360,9 @@ To find `P_mount_axis`, server captures three frames with the mount's RA motor t
 
 Once `P_mount_axis` is known (after the initial 3-frame seed), subsequent single frames update the estimate via plate-solve + reverse-projection (no need to re-rotate the mount continuously).
 
-The reverse projection holds only while the camera is fixed in alt/az, so the live loop needs tracking off (#2072): the routine confirms the mount reports tracking off and not slewing before the first live frame (within `TrackingConfirmTimeout`) and checks both on every frame; a mount still or again tracking, one that reads slewing (an iOptron reads tracking off while it slews), or one not connected when tracking off is sent (a disconnected mount reads tracking off, which confirms nothing) ends the run with `tracking_not_off`. A mount that drops its connection mid-loop is read again on the first frame after the reconnect. The projection divides the altitude shift by cos ψ (ψ = the camera's azimuth from the pole's at the seed, floored at |cos ψ| = 0.1); under |cos ψ| = 0.2 the status and each `polar_align.progress` carry `readout_caution: "altitude_weak"` and the client says to trust Verify (the check stage). Each live frame logs its solved RA/Dec and the tracking state (EventId 4529); each seed logs the seed pointing and cos ψ (4594).
+The reverse projection holds only while the camera is fixed in alt/az, so the live loop needs tracking off (#2072): the routine confirms the mount reports tracking off and not slewing before the first live frame (within `TrackingConfirmTimeout`) and checks both on every frame; a mount still or again tracking, one that reads slewing (an iOptron reads tracking off while it slews), or one not connected when tracking off is sent (a disconnected mount reads tracking off, which confirms nothing) ends the run with `tracking_not_off`. A mount that drops its connection mid-loop is read again on the first frame after the reconnect. The two knob turns are worked out from the two pointings without a small-turn formula (`PolarAlignGeometry.KnobTurns`, since 2026-12-22): the camera's altitude gives the altitude knob's tilt, about the level line square to the mount axis's own azimuth, and the azimuth left over is the azimuth knob's turn. It is exact for turns of up to a degree on each knob with the camera up to 75° high and |cos ψ| at least 0.1 (ψ = the camera's azimuth from the mount axis's at the seed); nearer the zenith a big turn can be read as another one. Under |cos ψ| = 0.1 a small altitude turn is held back until it stands out from solve noise, and under 0.05 it is misread whatever its size (short, or even the wrong way), and the azimuth reading with it; under |cos ψ| = 0.2 the status and each `polar_align.progress` carry `readout_caution: "altitude_weak"` and the client says to trust Verify (the check stage). Each live frame logs its solved RA/Dec and the tracking state (EventId 4529); each seed logs the seed pointing and cos ψ (4594).
+
+The readout also takes the RA axis, the tripod and the camera's holder to stand still. The solve's position angle shows when they do not (since 2026-12-25): with it a photo gives the camera's whole attitude, so the axis can be carried from the seed to the photo by the camera's own turn (`PolarAlignGeometry.AxisCarriedByCamera`), and the distance between that axis and the readout is what the shift does to the readout (`PolarAlignService.ShiftOfReadout`). It is judged there, in arcminutes, and not by the raw angle: a slip of the RA axis with the camera near the pole leaves the readout right and raises nothing. `PolarAlignShiftWatch` takes the median of five photos against the larger of 5′ and four times its noise, and says it once per measurement. The watch is off under |cos ψ| = 0.2, where the readout already carries `altitude_weak`, and with a solver that gives no angle. §45.11 says what follows.
 
 This is the same math iPolar uses internally; we're just running it on the main camera at lower resolution instead of a dedicated PA cam.
 
@@ -6383,7 +6388,7 @@ WebSocket events broadcast continuously while PA loop is active:
     "altitude_error_arcmin": 14.2,
     "total_error_arcmin": 27.3,
     "direction_arrow_deg": 247,
-    "zone": "yellow",       // red | yellow | green
+    "zone": "yellow",       // red | yellow | green; null while readout_caution is mount_shifted
     "preview_jpeg_url": "/api/v1/polar-align/preview/47",
     "last_solve_seconds": 0.13,
     "stars_detected": 32
@@ -6441,17 +6446,17 @@ Failure events:
 | Failure | Handling |
 |---|---|
 | Plate solve fails (clouds, no stars) | Loop pauses; WILMA shows "No solve — check sky and try again" with retry counter. After 5 consecutive failures, suggest user check focus / point closer to pole |
-| Mount can't turn in RA for a seed step (10° by default) | The motor move stops after 10 s without progress, or after three times its travel time, and the run fails with `slew_failed` (no partial-turn estimate) |
+| A turn goes wrong: the mount does not turn, turns too far, the other way or past the pole, or its readings stall (§45.18) | No mount reading steers a turn: the plate solves judge it. The photo after each turn judges it before the motor starts again (#2067): a solved turn under 0.3 or over 3 times the told one (too far: 20° over at least) is `turn_not_as_told`, a turn about something else than an axis near the pole is `turn_off_axis`, and from here a turn the other way is `turn_wrong_way` (from Home it still fits). Two points closer than 20″, or a turn the photos could not judge that the fit finds out of those bounds, fail the fit (`axis_fit_failed`). A refused motor command is `slew_failed`. The turn guards that read the mount (`slew_stalled`, `slew_timeout`, `turn_mismatch`, `dec_moved`, `pier_changed`, `pier_flip`, `turn_wrong_way`, `pointing_unknown`) and the start refusals `polar-align-on-axis`, `polar-align-unconfirmed`, `polar-align-sweep-limit` and `polar-align-pointing-unknown` were removed 2026-11-24 |
+| The mount does not stop after a turn (#2067) | As NINA waits while the mount slews: after the stop, two fresh readings 1.5 s apart must say not slewing and the same place, inside the 2.5 s settle, after a stop the mount took; a driver's old sample served again is no new reading, and the readings of a driver that does not stamp them must be 4.5 s apart, and a mount that says slewing for 6 s at one place is taken as still. The stop is sent again until the mount took one (at once after one that got no answer within 3 s), then when a reading shows it turning or nobody can see it (two failed readings in a row, or no new sample for 6 s), at most every 2 s; a late or failed reading is read again. A mount still turning after three stops, not seen still within 25 s of the first stop, that took no stop within 8 s, or that the daemon connected to anew since the turn began, ends the run `failed` (`slew_failed`, or `mount_did_not_stop` when the exit cannot confirm its stop either) and no frame is taken. A motor start with no answer within 10 s is stopped and ends the run `slew_failed`. After a command with no answer the mount is moved again only once it has answered a newer stop. Only the change between readings counts, never where the mount says it is |
+| The mount's Dec readings across the three points | Not looked at: the Dec spread warning (#2081, `dec_spread_arcsec`) was removed 2026-11-24 (§45.18), since a mount at the pole can report a Dec past 90° |
+| Something besides the knobs moved while the user adjusts: the RA axis slipped, the tripod leaned, the camera turned in its holder (2026-12-25) | `readout_caution: "mount_shifted"` on the status and each `polar_align.progress` until the axis is measured again: the numbers stay in view, faded and without a rating, both UIs say what may have happened and offer **Measure again** (`POST /polaralign/remeasure`). Nothing moves by itself, as hands are on the knobs. The Polar Aligner's motors stop with the cause `mount_shifted`, Resume is refused, and Measure again starts them. Motors that did not confirm that stop get it again after each photo, and then wait for Resume. The number is in no `zone`, is no `last_result` (an earlier one is dropped too) and no `complete` row, the Setup checklist does not count it as aligned, during the run or after a Stop, and the verdict after Done is not compared with it. Done stays possible |
+| The mount does not turn cleanly during the verify measurement (2026-12-25) | The four points are off one circle: what is beyond the solves' noise goes into the stated σ (`misfit_arcsec`), and from 6″, three times the noise and 1′ of result on the check result carries `turn_not_clean` and both UIs say so beside the verdict. A clean slip of the RA axis alone moves a point along the circle: it changes no result and shows no misfit |
 | Mount is parked at Start (#2048) | Refused before anything moves (`polar-align-mount-parked`: "Mount is parked — unpark it and point near the pole first"); the routine never unparks |
-| The scope points within 3° of the pole at Start (#2082) | Refused before anything moves (`polar-align-on-axis`: "point it 2–5° from the pole, counterweights down, then start again"); no Dec motor tilts it off any more. A mount moved there after the confirmed start fails the run as `on_axis` before any turn |
-| No fresh reading of the mount, or a reading past the pole (#2066, ARA-5) | Every pointing Polar Align plans or moves from is read through the `IMountMotionControl` seam (`ReadNowAsync`: RA, Dec, Slewing, pier side, the time the read began and the mount session), never the daemon's refresh cache. A start whose reading is missing, the (0, 0) placeholder or older than 2 s is refused before anything moves (`polar-align-pointing-unknown`); one whose Dec is past ±90° is refused as `polar-align-pose-ambiguous` (the #1536 fold is gone; it stays only in the turn arithmetic). In a run the same readings, or one from another mount session than the run's, fail it with `pointing_unknown` (`pose_ambiguous` past the pole) before the next motor command: the motor is stopped and the exit confirms it. The run-wide watch fails the run with `pointing_unknown` when the mount session changes (a reconnect), adjusting included. The stop's confirmation does not count a missing, placeholder or stale reading as still |
-| Start without the user's confirmation, or with a direction that changed since (#2048) | Refused before anything moves (`polar-align-unconfirmed`, with the direction the run would turn now) |
-| A start whose turns would take the RA axis more than 30° from the session's sweep origin (#2089) | Refused before anything moves (`polar-align-sweep-limit`, with `offset_deg` and `limit_deg`): "slew it back near the pole (counterweights down) and confirm again". The origin is the first confirmed start after the mount connects; later starts turn back toward it; it is reset on reconnect, daemon restart, or a mount moved by other means since Polar Align last turned it (the start plan then says `new_origin`, which the start must confirm) |
 | Mount reads tracking on in the live loop (#2072) | Tracking off (and not slewing) is confirmed, on a connected mount, before the first live frame and checked every frame; a mount that keeps or resumes tracking, or slews, ends the run `failed` with `tracking_not_off` (its sentence names which), before the readout can mistake the mount's turn for a knob move |
 | A stop Polar Align did not raise (#2066, #2067, #2107): Stop Mount, Emergency Stop, the meridian-flip watchdog, a park, a Find Home, a pad stop (a rate-0 `/moveaxis`) during a turn, or the fault or safety reaction stopping the mount when its park is refused (`fault_reaction`, `pose_unverified`) | The run reads the mount's stop count once, when Start is called, and checks it before every motor move, Polar Aligner move and tracking switch-on, after every seed frame and each live frame, between the stages and on every poll of a move. Any count it did not raise fails the run with `slew_aborted_externally`, worded by what stopped it (Stop Mount, Emergency Stop, the watchdog, a park, a Find Home, the direction pad, the fault reaction, the safety reaction); the event's `stopped_by` names it, and the app words it in its own language (en, pt-BR): no further turn, no tracking on. Only the counts tagged `polar_align` are Polar Align's own: a Stop Mount that lands while one of its AbortSlew sends is refused stays a stop from outside. A pad stop is counted (`pad_stop`) before the axis stops, so the routine's next lease renewal is refused and the motor is not started again. After Stop Mount, the watchdog or a pad stop the exit stops the mount and confirms it as on any end. After Emergency Stop, a park or a Find Home the mount is the sender's: the exit sends no stop of its own (it would abort the park) and writes no tracking |
 | A GoTo, Center, Home or Park while Polar Align runs; a pad move while it turns the mount (#2066, ARA-2) | Polar Align holds the mount's single motion owner (`IMountMotionControl.AcquireMotion`) for its whole run, its solves and the adjust loop included (Joey, 2026-11-20 on #2048), and gives it back once the run's exit has stopped the mount. Meanwhile the REST GoTo, sync, Park, Home and `/plate-solve/center` are refused (`polar-align-moving-mount`, 409), a sync too because it shifts the RA reading a turn steers by; every mediator GoTo (the sequencer's, Center's, the flip's) fails before anything reaches the mount, the mediator sync (Center's) is a clean "not synced", and a REST sync accepted before the run took the owner is dropped when it would go out. A pad move is refused only while a motor move runs or its stop is not confirmed yet. A pad stop (rate 0), Stop Mount, Emergency Stop, AbortSlew, tracking off and the safety, fault and shutdown parks are never refused. The safety park and the equipment-fault park stop Polar Align (handing them the mount, as Emergency Stop does) and the Polar Aligner first, each bounded at 10 s. Polar Align answers a takeover within 9 s: past that it fences the run, and no stop of that run (a stuck run's, an earlier Stop's still confirming) goes out after the park has started. An end that abandons a run stuck past its 15 s grace fences it the same way, so the run's exit sends nothing whenever it unwinds |
-| The mount slews, moves by other means, or the guider guides when Polar Align is to start or turn (#2066 ARA-2, #2065 ARA-7) | A start whose fresh reading says Slewing (or no Slewing answer), or whose guider guides or calibrates, is refused before anything moves (`polar-align-mount-busy`). Before each turn, two fresh readings 1 s apart must both say not slewing and agree within 0.05° in RA and Dec, and the guider must not guide or calibrate (Guiding, Calibrating, Paused, LostLock); otherwise the run fails with `mount_busy` before the motor starts, and its exit stops the mount |
-| Mount does not confirm it stopped (any end of a run the routine does not hand to Emergency Stop, a park or a Find Home, #2048, #2066) | The stop (AbortSlew, MoveAxis 0 on both axes) is sent three times, 2 s apart; a mount that is not connected gets it once it connects again (a round that cannot reach it is not a send and is retried on every poll), inside the same window; after 8 s without two still, not-slewing fresh reads 1.5 s apart, the daemon logs a Critical line and the run ends `failed` with `mount_did_not_stop` (or its own failure reason with the same sentence): "cut the mount's power". When Emergency Stop, the safety park or the fault park takes the mount over, or the run fails on a park, Find Home or Emergency Stop count, the exit sends no stop round and waits for no confirmation (the mount is the sender's), so that run never ends `mount_did_not_stop`. An unconfirmed stop, or a mount session that changed while the run was open (a reconnect, a power cycle), marks the mount's position unverified (`stop_unconfirmed`, #2066, #2065 ARA-10): GoTo, Park, Find Home and the next polar alignment are refused until the user confirms Home. A "not confirmed" the run's exit finds after the stop path read its finding is still reported, once |
+| The guider guides or calibrates, or another routine holds the mount, when Polar Align is to start (#2066 ARA-2, #2065 ARA-7) | Refused before anything moves (`polar-align-mount-busy`). The mount's own Slewing is not asked at Start, and the two readings before each turn (`mount_busy`) were removed 2026-11-24 (§45.18) |
+| Mount does not confirm it stopped (any end of a run the routine does not hand to Emergency Stop, a park or a Find Home, #2048, #2066) | The stop (AbortSlew, MoveAxis 0 on both axes) is sent, and sent again on the rules of a turn's stop (the row above on a turn): until the mount took one, then when a new sample shows it moving or nobody can see it, at most every 2 s. A mount that is not connected gets its first round once it connects again, within 8 s (a round that cannot reach it is not a send and is retried on every poll). Two still, not-slewing fresh reads 1.5 s apart (4.5 s for a driver that does not stamp them), at least 2 s after the mount took a stop, confirm it; a mount that took none must stand for 6 s. With no confirmation within 20 s of the end of the first round, with no connection for those 8 s, or as soon as new samples show the mount moving on after three rounds, the daemon logs a Critical line and the run ends `failed` with `mount_did_not_stop` (or its own failure reason with the same sentence): "cut the mount's power". When Emergency Stop, the safety park or the fault park takes the mount over, or the run fails on a park, Find Home or Emergency Stop count, the exit sends no stop round and waits for no confirmation (the mount is the sender's), so that run never ends `mount_did_not_stop`. An unconfirmed stop, or a mount session that changed while the run was open (a reconnect, a power cycle), marks the mount's position unverified (`stop_unconfirmed`, #2066, #2065 ARA-10): GoTo, Park and the next polar alignment are refused. Since #2173 the user's Home (Find Home) runs while unverified on a mount whose `CanFindHome` is true (`POST /home` answers 202, not 409), and a Home that is seen to run and ends at Home on two still reads clears `stop_unconfirmed` by itself, with no confirm-home (ADR 0024 rule 4); a later power-loss or jump reading replaces it with a reason that still needs confirm-home after Home. A "not confirmed" the run's exit finds after the stop path read its finding is still reported, once |
 | Camera reports cooler instability mid-PA | Notify, recapture dark, continue |
 | User's site latitude too far from pole (extreme polar latitudes) | Workflow allows; bullseye math still works; just narrower workable window |
 | Southern hemisphere | Same workflow, just plate-solving against SCP region instead of NCP — no code difference; the math uses lat/long from profile |
@@ -6463,11 +6468,11 @@ Polar Alignment section of profile (default values shown):
 - Exposure time: 1 s (the 0.5 s first planned was too little signal for a guide scope at the pole)
 - Binning: auto (`0`, per §45.4; 1–4 overrides)
 - Target tolerance: 1 arcmin (controls when [Done] enables)
-- Seed turns: 10° each (`seed_rotation_deg`; the two RA-motor turns between the seed's three solves, as NINA's Three Point Polar Alignment — §45.16 Revisited again 2026-11-19; clamped to 5–30°)
-- Check turns: 10° each (`check_step_deg`, 5–30°; the three-point check's two RA turns, so a Check turns the mount 2 × the step)
+- Measurement spread: 60° in all (`turn_spread_deg`, which replaced `seed_rotation_deg` in #2249; the total RA spread of a measurement's solves, the align measurement's and the verify measurement's alike: three solves with two RA-motor turns of half of it each, or, when the verify measurement takes a fourth point, four solves with three turns of a third. NINA's Three Point Polar Alignment spreads 20° in all; a wider spread fits the axis about nine times more surely. Clamped to 20–90°, and cut further when a turn that wide could lift the counterweight above level — `PolarAlignSettingsClamp`)
+- ~~Check turns~~ (`check_step_deg`): removed 2026-11-24 (§45.19). A stored value is ignored.
 - Rough-stage main-camera exposure: 3 s (`coarse_exposure_seconds`, up to 60 s)
-- ~~Use Home~~ (`use_home`): retired by #2048. Polar Align never sends the mount Home; every run starts from where the user pointed it, after the confirm step. A stored `use_home` is ignored.
-- Stop tracking when done: on (`stop_tracking_when_done`, NINA's StopTrackingWhenDone, #2048; every end of a run turns tracking off; off gives back the tracking the run found after Done or the check's verdict, never after a Stop or a failure)
+- ~~Use Home~~ (`use_home`): retired by #2048. Every run starts from the mount's Home position (§45.18) and goes Home by itself after Done (§45.19). A stored `use_home` is ignored.
+- ~~Stop tracking when done~~ (`stop_tracking_when_done`): removed 2026-11-24 (§45.19). Every end of a run turns tracking off. A stored value is ignored.
 - Loop cadence (target): 1000 ms (a 500 ms loop never fit a capture + fetch + solve on the Pi 4, §45.7)
 - Save PA dark to library: off
 
@@ -6553,7 +6558,7 @@ second slew + settle + solve (≈ 20–40 s on the Pi 4), doubles the ways a see
 and does nothing for the live loop, where all the time is spent. The seed error it would remove
 (≈ 1′) is already inside the §45.12 1′ Done tolerance and under the §63 cross-check's own
 uncertainty (± 1.8′ on 2026-10-18). Decision: keep the 2-point seed with **Δ = 30° default**;
-users with a jittery mount raise `seed_rotation_deg` (60° halves the amplification) rather than
+users with a jittery mount raise `seed_rotation_deg` (since #2249 `turn_spread_deg`, the total spread, 60° by default; 60° halves the amplification) rather than
 wait for a third point. Revisit only if a rig shows the bullseye and the §63 residual disagreeing
 by more than 2′ with the seed at 60°.
 
@@ -6605,7 +6610,7 @@ measurements (coarse → fine → check), each with its own turns, a Next tap ap
 per Start. Now a Start runs one: `fine` by default (the guide camera), `coarse` only as "Rough first
 (main camera)" after the guide camera could not solve the pole field, or `check`. Next answers 409.
 The in-run turn-back (`PlanStageTurns`) is gone: every Start, a Check included, goes through the
-session's sweep plan (`PlanSweep`, #2089) and its confirm step, so the 30° limit holds across repeated
+session's sweep plan (`PlanSweep`, #2089) and its confirm step, so the sweep limit (max(30°, 2 × step + 2°)) holds across repeated
 Checks. Check on the adjust screen ends the live loop like Stop, then starts the confirmed check; the
 check compares with the last run's readout. The Dec tilt is gone too: a start within 3° of the pole is
 refused before anything moves, and the user points the tube 2–5° off it, as NINA's start does.
@@ -6617,6 +6622,123 @@ still, are averaged as unit vectors and their rms scatter is logged; a point ove
 then the result is flagged noisy (`measurement_noisy`, the check's `noisy`); a retake with no solve keeps the first
 set, flagged noisy. The scatter feeds #2072's σ. Each turn first checks the axis's offset from the sweep origin
 (the tracking turn while the frames were taken included): past the run's limit plus 2° fails it as `sweep_limit`.
+
+**Revisited 2026-11-21 (#2081): East/West and a saved motor direction.** The first turn's direction no
+longer comes from Ara's hour-angle model (`AwayFromMeridianSign`, from LST − RA: arbitrary with a wrong
+mount clock, #2071, or a false zero, #2070, and always east with no longitude). It is
+`polar_align.east_direction` (NINA's EastDirection; null = east in the north, west in the south),
+and it picks the way only when a run starts a new sweep origin: later runs of the session turn back
+toward the origin (#2089), so repeated Starts never walk the mount one way (Joey, 2026-11-21). The
+confirm step names the direction and the turns before anything moves; that is the "shown before
+motion" (no Start-card line). The mid-move reversal is gone: ASCOM leaves the sign of a positive
+MoveAxis rate to the driver (AlpacaBridge #2424), so the first run on a mount, and the first after its
+driver name or version changes, turns 0.5° through the guarded move (rates matched, stall, bound, Dec
+and pier checks, arrival), confirmed and inside the sweep limit, and saves the sign per profile and
+driver. A turn that then reads more than 0.5° the wrong way fails as `turn_wrong_way`. Merge gate: the
+rig check P0-6 (+rate primary MoveAxis direction from Home, AB #2424) posted on #2048.
+
+### 45.17 Motion safety: NINA parity plus the guards that landed (2026-11-21, #2048, ADR 0024)
+
+*(Superseded in part by §45.18, 2026-11-24: the rows marked "removed" below are gone from the code.)*
+
+ADR 0024 is the rule; this section is the map. Polar Align moves the mount the way NINA's Three Point
+Polar Alignment does (`isbeorn/nina.plugin.polaralignment` at `e5afbf54`, `PolarAlignment.cs`
+`MoveToNextPoint`, 985-1042): one East/West setting, `MoveAxis(Primary, ±rate)` at the fastest rate at
+or below the request, RA polled until the distance is turned, a failsafe of 2 × distance / rate, then
+`MoveAxis 0`, a wait while `Slewing`, the settle and tracking on; `MoveAxis 0` on any error. Ara keeps
+that and adds only the guards below, each merged on `stable/1.0`.
+
+| Guard | Where | Pull request |
+|---|---|---|
+| No Find Home, GoTo or unpark; a parked mount refused; a daemon-checked confirm step; the sweep bound from a session origin, max(30°, 2 × step + 2°) | `PolarAlignService.cs`, `PolarAlignService.SweepOrigin.cs` | #2089 | *(§45.18: the confirm step and the sweep bound are removed)*
+| Emergency Stop latches first; any stop Polar Align did not raise ends the run (`slew_aborted_externally`) | `EmergencyStopService.cs`, `PolarAlignService.MountStop.cs` | #2097 |
+| Stop-contract holes: a lost mount gets its stop on reconnect, a pad stop ends the run, a takeover fences a stuck run, a GoTo raced by a stop is aborted again | `PolarAlignService.MountStop.cs`, `TelescopeService.cs` | #2112 (plan PR 1) |
+| Named stop reasons; an unconfirmed stop leaves the position unverified (`stop_unconfirmed`) | `PolarAlignService.cs`, `TelescopeService.PoseTrust.cs` | #2118 (PR 2) |
+| One measurement per Start; Check is its own confirmed Start; no Dec tilt, a start within 3° of the pole refused; the camera and frames per point | `PolarAlignService.cs`, `PolarAlignService.Stages.cs` | #2116, #2124 (PR 3, 5) | *(§45.18: no confirmation, and a start at the pole is accepted)*
+| The settings section loads before it saves | client `polar_align_settings_state.dart` | #2114 (PR 4) |
+| Fresh, timestamped mount reads only (`pointing_unknown`, `pose_ambiguous`) | `PolarAlignService.FreshReads.cs`, `TelescopeService.FreshReads.cs` | #2119 (PR 6) | *(removed, §45.18)*
+| One motion owner for the whole run (`polar-align-moving-mount`, `mount_busy`); stops and safety parks always get through | `TelescopeService.MotionOwner.cs`, `PolarAlignService.MotionOwner.cs` | #2123 (PR 7) | *(§45.18: the readings before each turn and `mount_busy` are removed)*
+| Move guards: matched rates never rounded up, `slew_timeout`, `slew_stalled`, `dec_moved`, `pier_changed`, the arrival check, ARA-13's field-rotation check (`pier_flip`), the 2″ Dec-spread warning | `PolarAlignService.MoveGuards.cs`, `PolarAlignService.Stages.cs` | #2128 (PR 8) | *(removed, §45.18)*
+| East/West setting and a saved RA motor direction (`turn_wrong_way`, never reversed) | `PolarAlignService.SweepOrigin.cs`, `PolarAlignService.MotorDirection.cs` | #2157 (PR 9) | *(§45.18: the setting stays; the saved direction and its test are removed)*
+| The mount clock gate (`mount-clock-not-verified`) | `TelescopeService.MountClock.cs` | #2087, #2120 (PR 10) |
+| The pre-flight list; Start refuses on its first fail; the per-mount clearance confirm (`polar-align-clearance-not-confirmed`) | `PolarAlignPreflightEvaluator.cs`, `PolarAlignService.Preflight.cs` | #2129 (PR 11) | *(removed, §45.18)*
+| Site, alt-az and CanMoveAxis refusals (`polar-align-site-not-set`, `polar-align-alt-az-mount`, `polar-align-cannot-move-axis`) | `PolarAlignPreflightEvaluator.cs` | #2159 (PR 13) | *(removed, §45.18)*
+| The Polar Aligner's verified stop, follow check and caps | `PolarAligner.cs`, `PolarAlignerService.cs`, `PolarAlignService.Aligner.cs` | #2115 (PR 14) |
+| Each fit's 1σ; "aligned" and the Check's verdict rate error + 2σ | `PolarAlignService.Uncertainty.cs` | #2131 (PR 15) |
+
+**Dropped on 2026-11-21 as beyond NINA parity:** plan PR 12 (the counterweight limit and the start
+band, #2065) and the rest of the old PR 13 (the pose envelope, the motion budget, the fork-mount
+opt-in, the pier-side checks, the `motionsafety` marker). Their five placeholder pre-flight rows were
+removed by #2159.
+
+**No flag lifts a guard.** `force` on `POST /equipment/telescope/slew` lifts only `run_in_progress`;
+it does not lift `mount_held`, `polar-align-moving-mount`, `below-horizon-limit`, `above-clearance-limit`
+or `counterweight-limit` (the GoTo refusal of #2073, not the dropped #2065 limit; Move Admission, ADR 0026). A
+Polar Align start has no `force`. There is no manual (hand-turn) mode: #2174 (#2170) removed #2121's, and a
+mount that cannot move its RA axis is refused.
+
+**Deviations, on purpose.** From the #2048 ARA spec (Joey's re-spec, 2026-11-20): Stop answers after
+the stop is verified; AbortSlew goes before `MoveAxis 0`; `MoveAxis 0` is sent while adjusting too;
+Polar Align turns tracking on while it measures, as NINA; Guiding taking the camera hands tracking back; an unconfirmed stop
+is `failed` with `mount_did_not_stop`. From NINA: a turn is timed, with no reading of RA and so no 2×
+failsafe (§45.18); the readings that confirm a stop come from the driver, never the cache (#2070's false
+zero); the motor's sign is the driver's own (ASCOM leaves it open, AlpacaBridge #2424): from Home a turn the other way still
+fits, and for a start from here the photos show it and the daemon remembers it until it ends (#2067, §45.18; not saved to disk).
+
+**Rig checks** (posted on #2048 before the issue closes): the stop traces P0-3/4/5 tune
+`PolarAlignService.MountStop.cs`'s timings; P0-6 (+rate direction) gated #2157 and passed on the rig 2026-11-21; staged runs at 5°, 10°
+and 30° steps.
+
+### 45.18 Timed RA turns from Home, judged by the plate solves (2026-11-24)
+
+On the rig (iOptron HAE29C over Wi-Fi, replies stalling 1–4 s) Polar Align failed 15 of 15 attempts, each
+ended by one of §45.17's verifications of the mount's readings. Joey's decision: base it on NINA's
+three-point alignment, always start from the mount's **Home** position (tube at the pole, counterweights
+down), where two 10° RA turns are safe on any equatorial mount, and let the plate solves be the truth
+about what the mount did. The machinery that made a start from an arbitrary pose safe is deleted.
+
+| What | Where |
+|---|---|
+| A start needs the mount at Home (`polar-align-not-home` when CanFindHome and not AtHome; a mount that cannot find Home is not asked), connected, not parked, a site latitude, the mount clock gate, a trusted position (the mount layer's refusal), a guider that neither guides nor calibrates, the motion owner, and the main camera's solver when the profile measures with it. No checklist, no plan, no confirmation; a start at the pole is accepted | `PolarAlignService.cs` (`ThrowIfStartRefusedAsync`, `ThrowIfNotAtHome`), `PolarAlignService.MotionOwner.cs` |
+| A turn is timed, not read: the fastest rate at or below 3°/s (never above), degrees / rate seconds on the monotonic clock, the lease renewed every second (until the lease granted covers the rest of the turn, §45.19), `MoveAxis 0`, then the mount is seen standing still inside a 2.5 s settle (#2067, 2026-12-15). No mount reading steers it. A stop from outside ends the run and gets no renewal; every exit stops the motor; a refused motor command is `slew_failed` | `PolarAlignService.Turn.cs` |
+| The turns go the profile's `polar_align.east_direction`; the first frame is looked for at the pole, each later one at the solve before it | `PolarAlignService.Stages.cs` |
+| The fit is cross-checked against the told turns, sizes only (a driver that turns the other way still fits): `axis_fit_failed` when two points are closer than 20″ (the same field) or a solved turn is under 0.3 or over 3 times the told one (too far: 20° over at least, as for the photo after the turn; §45.19; first cut: more than 5° from it). Each turn was judged by its own photo before (`JudgeTurnOrFail`) | `PolarAlignService.Stages.cs` (`FitThreePointOrFail`), `PolarAlignService.TurnJudge.cs` |
+| On a run from here a turn that ran long is taken off the turns after it (#2067): the photos say how far the motor has turned, and each next turn is what is left of the sweep, so the sweep ends where its plan checked it, on the way out, the way back (it goes to where the run began, or stays short of it on a mount that turns less than it is told) and the first turn after a 5° look. With less than half a step left the turn goes past that end only where the plan's own limits allow it; otherwise what is left does, down to 0.3 of a step, and under that the run ends as `not_safe_here` (a check with three points in hand finishes with them). An overrun of the last turn of a sweep cannot be prevented: only the photo after it shows it. From Home, on a mount with a counterweight, a turn is told as planned while it fits under level: what the photos show the motor turned since the mount stood at Home (since the start, on a mount that cannot find Home), the turn, one more overrun as large as the largest since then and the plan's tracking (2° at least) stay under 90°. A turn that does not fit is cut to the room there is, down to 0.3 of it, and under that the run ends as `not_safe_here` with `cause` `no_turn_left_from_home`. At the default 60°, stops that are all 6° late change no turn; all 12° late, only the check's third turn is cut and the counterweight ends at about 88° | `PolarAlignService.TurnJudge.cs` (`NextTurn`, `NextTurnFromHome`, `TurnBackAsync`), `PolarAlignService.Stages.cs` (`RunVerifyStageAsync`) |
+| Two measurements, both on `polar_align.camera`: `align`, and after Done `verify` (§45.19; first cut: two stages started by name, `fine` and `check`); the `coarse` stage ("Rough first") is gone | `PolarAlignService.Stages.cs`, `Contracts/EquipmentDtos.cs` |
+| Unchanged: the capture and solve plumbing, frames per point, the fit's σ, the live adjust loop, the Polar Aligner, the session log, the lease | `PolarAlignService.cs`, `PolarAlignService.MountStop.cs`, `PolarAlignService.Aligner.cs` |
+
+Removed with it: the pre-flight list and the per-mount clearance, the start plan and its confirmation, the
+session sweep origin and its 30° limit, the RA motor-direction test and its saved sign, the turn guards
+(stall, time bound, Dec and pier-side watch, reading jump, runaway, arrival, clock-stop top-ups, the
+field-rotation check, the Dec-spread warning), the fresh-read rules for planning and turning, the two
+readings before each turn, the on-axis refusal and the 1° minimum cone, and `POST /polaralign/next`.
+The API side is the 2026-11-24 entry of `design/API_CONTRACT.md`.
+
+### 45.19 Done chains: Home, verify, Home (2026-11-24)
+
+Joey's flow: **Home → Start → three-point measure → live knob adjust → Done → the mount goes Home → verify
+(a second three-point measurement) → the mount goes Home → the user images.** One button starts it and one
+button (Done) finishes it. There is no Check to start by name and no stage on Start.
+
+| What | Where |
+|---|---|
+| Done (`POST /polaralign/complete`) answers at once and acts only while the run adjusts. The run task ends its loop, records the adjust readout (`last_result`, the `complete` row), stops the mount with the exit's own confirmed stop, ends the Polar Aligner's motors, and goes on by itself. At any other moment Done is an accept that does nothing | `PolarAlignService.Chain.cs` (`CompleteAsync`, `BeginVerifyAsync`), `PolarAlignService.cs` (`RunRoutineAsync`) |
+| States after Done: `homing` → `checking` → `homing` → `checked`; `stage` is `verify` from Done on. `polar_align.stage` announces each, with `check_result` once the verdict is known (the last `homing`); `polar_align.checked` only once the mount is back Home, stopped, tracking off | `PolarAlignService.Chain.cs` (`VerifyAfterDoneAsync`), `PolarAlignService.Stages.cs` (`PublishStageAsync`, `FinishCheckedAsync`) |
+| Home is the mount's own Find Home through `ITelescopeMediator.FindHome`, the seam the sequencer and End Night use. The run marks the motion (Stop sends AbortSlew; the REST endpoints refuse other moves), keeps its hold of the motion owner: its Find Home goes out as the holder's own move (`IMountMotionControl.ActAsHolder`), so every other GoTo, park or Find Home is still refused. The run's token (Stop) and a stop from outside end the wait. Tracking goes off before the last look at whether the run was stopped, and nothing that can wait stands between that look and the command; a cancelled Find Home is not sent. A Find Home that is refused or does not finish: `home_failed`; one in which the mount stands still, by its own readings against the sky: `home_stalled`, about 15 s after the command. The daemon's status can be many seconds old on a slow link, so before `home_stalled` the driver is asked whether the mount is at Home (`ReadAtHomeNowAsync`, 12 s at most, beside the wait): a yes starts the watch afresh and Find Home's own next look ends the trip, no answer is no proof and it is asked again. A Find Home that is not sent, because an earlier command still has no answer: `slew_failed` with `cause` `mount_not_answering` | `PolarAlignService.Chain.cs` (`GoHomeAsync`), `PolarAlignService.HomeWatch.cs`, `PolarAlignService.MountStop.cs` |
+| The verify measurement is the align measurement again (over the same `turn_spread_deg`, in two turns of half of it, or in three of a third when a fourth point fits; tracking on for its turns), with the verdict beside the adjust readout at Done of the same run. A mount that cannot find Home makes no Home trip: its verify measurement turns the opposite way, back to where the run started | `PolarAlignService.Stages.cs` (`RunVerifyStageAsync`, `CheckResultFor`) |
+| The verify measurement takes a fourth point on the same sweep (2026-12-25): three turns of a third of `turn_spread_deg`, so the tube ends where three points would leave it. It takes three where a fourth would add more than 20 s (its photos, the settle and the motor commands, but not how much longer a slow link takes to show the mount still; from the align points' own times, and once more from the check's own first point), would put two points under 40″ apart, or has no room for its longer tracking inside the counterweight, horizon and clearance limits; `check_solves_total` says how many. A repeat test keeps three | `PolarAlignService.FourthPoint.cs` (`CheckPointsAsync`, `FitCheckOfFour`), `PolarAlignGeometry.cs` (`FitAxisManyPoints`) |
+| Measure again (`POST /polaralign/remeasure`, 2026-12-25), only while the run adjusts: the mount goes back to where the run began (Home, or two turns back on a mount that cannot find it and on a run from here) and the `align` measurement is taken again in the same run, with the turns, limits and stops of Start. From here the way is worked out afresh, with 1° to spare for where the timed turns back end, one photo is taken before the first turn back and one between the two (#2067), and with no safe turn left it is `polar-align-not-safe-here` and the run goes on adjusting | `PolarAlignService.MeasureAgain.cs`, `PolarAlignService.TurnJudge.cs` |
+| After Done's stop the run's reading of the mount's stop count is taken again, so its own AbortSlew does not make the telescope service refuse the verify turns; a stop from outside still ends the run | `PolarAlignService.MountStop.cs` (`RebaselineAbortWatch`, `AbortBaselineSince`) |
+| A solved turn is refused only under 0.3 or over 3 times the told turn (too far: 20° over at least, so that a turn cut to 5° may still run 12° over): a motor stop that stalls 1 to 4 s over Wi-Fi overruns a 10° turn at 2°/s by 2° to 8°, and three distinct points still fit the axis | `PolarAlignService.Stages.cs` (`MinSolvedTurnRatio`, `MaxSolvedTurnRatio`), `PolarAlignTurnJudge.cs` (`MostTurnDeg`) |
+| The stop's confirmation counts a reading the mount sampled (`ReadAtUtc`) after the last stop round went out, whatever its age; each read is bounded by `TurnReadTimeout` (12 s), and a slower reply is not confirmed and read again within the window (20 s after the first round of stops, whatever the readings say; up to 8 s before it for a mount that is not connected). The exit and the turn share one check (`WatchUntilStillAsync`), and Stop waits for the run's own. A stop the mount took is sent again when a new sample shows motion, or while none comes in (two failed readings in a row, or 6 s); a mount that new samples show moving on after three rounds is reported at once; the (0, 0) placeholder and a missing reading never count | `PolarAlignService.StopCheck.cs` |
+| No turn and no Find Home starts while the mount's connection is under 35 s old (`MovesMountConnectedFor`), for every driver: one may serve the position it connected with for 30 s, each time as new (the iOptron driver of AlpacaBridge 5 and 6), and a lost stop is not seen then. The age is the daemon's own session (`IMountMotionControl.ConnectedFor`), looked at before the first frame and before every move; `waiting_for_mount` tells the clients. Past 2 minutes of reconnects: `slew_failed`, cause `mount_reconnecting`. A mount that is not where the start saw it, or after a turn's wait not where it was before: `mount_moved`. A start from Home asks the driver for Home again before the first frame, however old the connection is, since the daemon's status lags behind the driver. The exit, which cannot wait, sends all three rounds of stops when the link came back in the middle of a move. Not seen: another program that connects the mount anew in the bridge | `PolarAlignService.MountWait.cs`, `PolarAlignService.StopCheck.cs` |
+| A reconnect during a run no longer ends it or flags the pose at once: the run keeps measuring (and goes Home after Done), and the pose is flagged unverified at the run's end | `PolarAlignService.MountStop.cs` |
+| A turn sends no lease renewal once the 3 s lease already granted outlasts the turn's end by 0.5 s, so the stop is never queued behind a renewal that stalls | `PolarAlignService.Turn.cs` (`TurnRaAsync`) |
+
+Removed with it: the `stage` of Start and its `check` value, the Check from the adjust loop and its hand-over,
+`check_step_deg`, `stop_tracking_when_done` and the hand-back of tracking after Done, and the readout kept
+across runs for the next check to compare with. The API side is the 2026-11-24 "Done chains" entry of
+`design/API_CONTRACT.md`.
 
 ---
 
@@ -7179,7 +7301,7 @@ Inherits NINA's existing implementation; ARA preserves verbatim.
 
 When user picks sky flats:
 
-- Sequencer waits until morning astronomical twilight starts (or evening if running backwards)
+- Sequencer waits until morning astronomical twilight starts (or evening if running backwards). Sky flats that Ara starts by itself after a night are for the next dawn only; flats that a person starts may still wait for the evening
 - Slews to zenith (or user-configured sky-flat target — typically east in evening, west in morning to avoid the brightening/darkening direction)
 - For each filter:
   - Auto-exposure to target ADU (sky brightness changes rapidly during twilight, so exposure time must adapt frame-to-frame)
@@ -7617,6 +7739,8 @@ Analytics queries can be expensive on large datasets (years of frames). Two-tier
 Heaviest charts (HFR-vs-temp with all-history) downsample on the server side (max 10k data points per chart) to keep frontend rendering snappy.
 
 ### 50.19 Shipped vs deferred — honest scope split
+
+**Changed 2026-12-17 (ADR 0027):** both looks of the app now show one Stats page: the Overview, the Calendar heatmap, Best Frames and the Achievements. The Targets view, the Focus & Temperature, Guiding and Frame Quality charts and the export menu shipped and were then removed from the app. Their API endpoints stay. The split below is the original plan.
 
 User wants the full dashboard. Here's the honest split given the engineering reality:
 
@@ -8108,7 +8232,7 @@ WILMA applies the chosen redaction; produces final zip
    ↓
 WILMA saves the final zip to user's Desktop OR offers it via system share sheet
    ↓
-WILMA opens https://github.com/open-astro/openastro-ara/issues/new?template=bug_report.md
+WILMA opens https://github.com/open-astro/openastro-ara/issues/new?template=bug_report.yml
    in the system browser with a pre-filled template and a reminder to attach the zip
 ```
 
@@ -8149,9 +8273,9 @@ plus `profile.json`, `system-info.json` and a `manifest.json` that lists every f
 │  GitHub issues are PUBLIC. Anyone can see this info.  │
 │                                                       │
 │  Sharing mode:                                        │
-│   ● Include everything (best for debugging) — default │
+│   ○ Include everything (best for debugging)           │
 │   ○ Coarse GPS only (round to ~111 km, city-level)    │
-│   ○ Redact all sensitive items                        │
+│   ● Redact all sensitive items — default (2026-12-28) │
 │   ○ Let me edit the zip first                         │
 │                                                       │
 │  [Cancel]              [Continue with selection]      │
@@ -8160,28 +8284,29 @@ plus `profile.json`, `system-info.json` and a `manifest.json` that lists every f
 
 ### 54.4 Sensitivity detection
 
-**Status (2026-10-20, #1185):** shipped server-side as `BugReportRedactor`, applied while the daemon builds the bundle (so the ZIP the user downloads never held what the chosen mode scrubs). The profile is walked as JSON (keys decide); logs and `system-info.json` are scrubbed by pattern, line by line. The client does not scan or edit the zip.
+**Status (2026-10-20, #1185):** shipped server-side as `BugReportRedactor`, applied while the daemon builds the bundle (so the ZIP the user downloads never held what the chosen mode scrubs). The profile is walked as JSON (keys decide); logs and `system-info.json` are scrubbed by pattern, line by line. The client does not scan or edit the zip; it scrubs its own log, saved beside the ZIP, with the same text patterns when the mode is `redacted` (`log_redaction.dart`).
 
 | Pattern | Detection | Mode |
 |---|---|---|
 | GPS coordinates | profile keys exactly `latitude`, `latitude_deg`, `longitude`, `longitude_deg`, `lat`, `lon`, `lng` (numbers, or strings holding a number); `elevation`, `elevation_m`, `altitude_m` | coarse GPS rounds to the nearest degree (~111 km) and zeroes elevation; redacted zeroes both. Logs are **not** scanned for coordinates (a float in a log line is not reliably a coordinate) |
-| Equipment serial numbers | profile keys containing `serial` (string or number) | redacted → `[REDACTED-SN]` |
-| Hostnames / endpoints | profile keys `host_name` / `host` / `*_host` / `endpoint` / `*address*` / `*_url`; in text, names ending in `.local` or `.lan` (every label) | redacted → `[REDACTED-HOST]` (text keeps the `.local` / `.lan` suffix) |
-| User home paths | `/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\` (single or JSON-escaped backslashes) | redacted → `[REDACTED-USER]` |
-| Internal IPs | RFC 1918 ranges (`10.x`, `192.168.x`, `172.16-31.x`); a public address is a deliberate remote-access setting and stays | redacted → `[REDACTED-IP]` |
+| Site, observer and time zone names | the profile's site fields that a shared profile drops (`ProfileSections.Site.Stripped`, one list for both) | redacted → `[REDACTED]` |
+| Equipment serial numbers | profile keys containing `serial` (string or number), and everything in a list or group under such a key; the same holds for the host and secret rows | redacted → `[REDACTED-SN]` |
+| Hostnames / endpoints | profile keys `host_name` / `host` / `*_host` / `endpoint` / `*address*` / `*_url`; in text: the rig's own name as a whole word, wherever it stands; names ending in `.local`, `.lan`, `.localdomain`, `.home.arpa` or `.fritz.box` (every label); a name without a dot in a URL; a name before a port (`(name:port)`, `at name:port`), but not a time, a source line (`at main.cpp:42`) or a USB port (`on usb-0000:01:00.0`), which look the same; the names in Ara's own log messages (`{Hostname}`, `{Host}`, `{OldAddress}`, `{Instance}`, …, in the log file and in the journal; a test holds every message that has a field with such a name against the patterns); the computer column of the journal and systemd's `Hostname set to <name>`; `localhost` stays | redacted → `[REDACTED-HOST]` (text keeps the suffix) |
+| User names | `/home/<name>`, `/Users/<name>` (also after `file://`), `C:\Users\<name>` (single or JSON-escaped backslashes; spaces in the name when more path follows or the path stands in quotes), with or without more path after the name; apt's `Requested-By:` | redacted → `[REDACTED-USER]` |
+| Internal IPs | RFC 1918 ranges (`10.x`, `192.168.x`, `172.16-31.x`); a public address is a deliberate remote-access setting and stays, and so does a `10.x` right after a version word (`Version=10.0.0.0`) with no port after it | redacted → `[REDACTED-IP]` |
 | Tokens / secrets | profile keys containing `token` / `secret` / `password` / `passphrase` / `api_key` / `webhook` / `user_key` / `chat_id` or ending in `_key` — both halves of every notification channel, as the profile-share scrub does (non-empty; an empty one stays empty so the reader learns it is unset) | redacted → `[REDACTED]` |
 
-The scrub is best-effort pattern matching; the disclosure dialog says what the chosen mode covers rather than claiming completeness. Not done: vendor-specific serial shapes in log lines, and cross-referencing the profile's own hostname in logs.
+The scrub is best-effort pattern matching; the disclosure dialog says what the chosen mode covers rather than claiming completeness. A profile that does not parse is scrubbed pair by pair with the same key rules; a list or a group under a sensitive key stays there. Not done: vendor-specific serial shapes in log lines (USB serial numbers in the kernel log too), MAC and IPv6 addresses, device unique ids, coordinates in log lines, the UTC offset in the journal's and the kernel log's times, other computers' names in places the table does not list (such as a URL with another ending: `.home`, `.internal`, an own domain), a user name in `/media/<name>/`, the words after the first space of a Windows user name that ends a path without quotes, and cross-referencing the profile's own names in logs.
 
 ### 54.5 Sharing modes
 
-Chosen in the Support card before the bundle is built (`POST /bugreport/prepare` `{"mode": …}`); `system-info.json` and the preparation record the mode as `sharing_mode`.
+Chosen in the Support card before the bundle is built (`POST /bugreport/prepare` `{"mode": …}`); `system-info.json` and the preparation record the mode as `sharing_mode`. A request that names no mode gets `full`; the app always names one.
 
-**1. Include everything (default)** — `full`. Highest debug fidelity: logs and profile go as they are, except that the §54.6 credential shapes are stripped (the profile is re-serialized, indented, for that walk).
+**1. Include everything** — `full`. Highest debug fidelity: logs and profile go as they are, except that the §54.6 credential shapes are stripped (the profile is re-serialized, indented, for that walk).
 
 **2. Coarse GPS only** — `coarse_gps`. The profile's latitude/longitude are rounded to the nearest degree (~111 km) and elevation zeroed; everything else is as in full. Removes the "I just told the internet where my expensive observatory is" risk while keeping "was the target above the horizon" at region scale. A profile-only promise: log lines are not rewritten.
 
-**3. Redact all sensitive items** — `redacted`. Every §54.4 row applies, with the placeholders in the table. The maintainer sees the structure of the issue (which device, which call) but not the identifying details.
+**3. Redact all sensitive items (the choice the card starts on)** — `redacted`. Every §54.4 row applies, with the placeholders in the table. The maintainer sees the structure of the issue (which device, which call) but not the identifying details.
 
 **4. Let me edit the zip first** — deferred. The bundle is a plain ZIP saved where the user chooses, so editing it before attaching needs no feature.
 
@@ -8578,9 +8703,13 @@ This is a starting suggestion; user adjusts for their specific setup. Pier heigh
 
 ### 58.5 Side-of-pier verification
 
-As soon as the flip slew returns, before the re-center, re-focus or guider restart, ARA reads Alpaca's `SideOfPier` and compares it with the value read before the slew (#1589). A changed pier side verifies the flip. An unknown pier side (`pierUnknown`, before or after) verifies nothing: log a warning and continue. An unchanged known pier side means the mount likely did not flip: with the §58.9 layers on (`flip_safety_enabled`, the default) the flip fails there and goes to the Layer-4 safe rest, so nothing re-centers or guides an unflipped mount; with them off, ARA posts a Warning notification at once and continues, because some Alpaca drivers lie about pier side. No brand-quirk database (per §52 Alpaca-only commitment).
+As soon as the flip slew returns, before the re-center, re-focus or guider restart, ARA reads Alpaca's `SideOfPier` and compares it with the value read before the slew (#1589). A changed pier side verifies the flip. An unknown pier side (`pierUnknown`, before or after) verifies nothing: log a warning and continue. An unchanged known pier side is read again for up to 15 seconds first (#1134), because a driver may answer from a poll older than the end of the slew. A lost read in that time clears no doubt: the last side that was read decides. One that stays unchanged means the mount likely did not flip: with the §58.9 layers on (`flip_safety_enabled`, the default) the flip fails there and goes to the Layer-4 safe rest, so nothing re-centers or guides an unflipped mount; with them off, ARA posts a Warning notification at once and continues, because some Alpaca drivers lie about pier side. No brand-quirk database (per §52 Alpaca-only commitment).
+
+With the profile's `meridian_use_side_of_pier` off (NINA's "Use Telescope Side Of Pier", #1589; on by default) the user has said this mount's pier side cannot be trusted: the trigger flips by time alone, the flip slew writes no pier-side hint, and this check compares nothing. The flip is not failed or warned about on the pier side, and the completed flip is recorded as not seen to change, for the user to check by eye. NINA has no after-flip pier-side check, so this is its behaviour. The other §58.9 layers are unchanged. What stops a second flip is then the trigger's own 11 h memory of its last flip at that position, as in NINA: a run the client builds for a target (the planner, a mosaic, Add to Sequence, the Simple Mode queue) has one flip trigger per target (on the target's imaging loop, or on the group that holds its filter loops), so that one memory covers every filter. The daemon's Resume Target body and the starter templates carry no flip trigger, as before: the user adds one.
 
 The hour-angle inference this section once named for a driver without `SideOfPier` was dropped on purpose (#1589), and the code has none: the target crosses the meridian whether or not the mount flipped, so a side inferred from hour angle would always look changed and verify nothing. A mount that reports no pier side is the unknown case above.
+
+Some drivers do report a side, but work it out from the hour angle: it reads "east" as soon as the target crosses the meridian, although the mount did not move (AlpacaBridge's iOptron and ZWO drivers). A run held across the meridian then looked flipped already and went on without its flip. So the mount service (`PierSideWatch`, #1134) keeps a mount seen on the west side before the meridian on the west side until it slews or its position shows that it was moved. The trigger flips such a run at the next step. Past NINA's one hour for a late flip it does so only when it, or the mount service, saw the mount on this target, on the west side, before the meridian. The daemon keeps this over its own restart in `{profileDir}/mount-pier-side.json` (#2355): the side the driver named before the meridian and names now, the mount's device id and position, and the time. The next read of a mount is compared with the last one, in the same way while it is connected, after a reconnect and after a restart. The kept side is forgotten for another mount, after more than 12 hours, at another declination (1°), and when both the right ascension and the hour angle changed (1°). It is also forgotten when the driver said "west" more than 15 minutes past the meridian and says "east" after a minute or more without a read: such a driver reads the side from the mount. In all these cases the driver's word counts and no flip comes from the kept side. When Ara saw the mount move (a go-to, a slewing read, or two different positions less than a minute apart), the daemon keeps that too, also over a restart, and the driver's side is good. When it did not (a mount first seen past the meridian, one that moved while nobody looked, another night, an unreadable file), nobody can say on which side the mount is (`TelescopeInfo.SideInDoubt`, #2355). A plan that comes to a light frame past the meridian on such a mount, with the flip on, and with no flip due by itself, takes no frame: it goes to `paused_awaiting_user`, `MeridianStopWatch` stops tracking and guiding, and the person's Resume turns tracking on and runs the flip routine, whose go-to puts the mount on the right side. A go-to of the plan or of the person settles it without a question. The daemon cannot see a mount that a person turned to the other side at the same target while it was off or disconnected, unless the driver had named the side that far past the meridian. It then keeps "west" until the mount moves, also against a driver that rightly says "east": the dome follower uses the wrong side, the guider calibrates again, and a plan runs the flip routine once, with a go-to to where the mount points already. With no pier side to go by (the switch off, or none reported), the trigger remembers by time alone that it saw the target before the meridian. The mount service remembers it too, as long as the mount only follows the sky (`TelescopeInfo.SideBeforeMeridian`), because the trigger is asked only at its own block's steps: a cooling or an autofocus between the go-to and the first frame can last over the whole flip window. A run held past the whole flip window then flips at the next step (#2356), also when a go-to already turned the mount: the routine runs once for nothing. The trigger forgets this after its flip, at another target, and when the mount says it is on the east side; what the run's other flip triggers remember by time alone for this target goes with its flip too, and the mount service forgets when the mount moves. This keeps a side that was seen; it still infers none. The guider asks the driver itself, stores its calibration under the driver's side and turns it over when that side changes. So while the kept side and the driver's side differ, guiding that starts again always calibrates again, and it does so once more after the late flip, because the guider holds that calibration under the wrong side. The calibration's record in the profile says so too, so this also holds after a restart of the daemon (`under_wrong_pier_side`, #2355). Neither time does it fall back to an earlier calibration.
 
 ### 58.6 Profile schema
 
@@ -8620,13 +8749,13 @@ All equipment-impacting failures are subject to the unattended-safety pipeline i
 
 ### 58.8 First-flip confirmation safety net
 
-When a profile with no confirmed flip (`first_flip_confirmed: false`) fires its meridian-flip trigger, instead of flipping silently, ARA sends a critical notification after the pre-flip flight check passes and before it touches the guider or the mount, then waits 60 seconds. It does this on every flip until the user confirms one, not only the first:
+When a profile with no confirmed flip (`first_flip_confirmed: false`) fires its meridian-flip trigger, instead of flipping silently, ARA sends a critical notification after the pre-flip flight check passes and before it touches the guider or the mount, then waits 60 seconds, and after that for the meridian when the target is not past it yet. The alert and the countdown give the whole time until the mount moves. It does this on every flip until the user confirms one, not only the first:
 
 > **Meridian flip not confirmed on this profile**
 >
-> This profile's meridian flips are not confirmed yet. A flip starts in 60 s. Stop the run if the scope could hit the mount. Confirm a completed flip in Settings → Unattended running → When to stop.
+> This profile's meridian flips are not confirmed yet. The mount moves in about 10 min 36 s. Stop the run before then if the scope could hit the mount. Confirm a completed flip in Settings → Unattended running → When to stop.
 
-The notification has no buttons. During the wait the run status counts down ("Meridian flip — not confirmed yet, starting in 0:59"). If the user doesn't stop the run in 60 s, the flip proceeds; a stop during the wait leaves the mount as it was. The wait is not a confirmation (#1589). When a flip runs to the end on an unconfirmed profile, ARA records it (`first_flip_completed_utc`, and `first_flip_pier_side_changed`: false when the mount reported no pier side, or the same pier side with flip safety off, so a driver that misreports pier side can still be confirmed after a check by eye) and posts a Warning asking the user to confirm it. The user confirms in Settings → Unattended running → When to stop (`POST /api/v1/profile/safety/first-flip/confirm`) if the scope cleared the mount and the tripod and frames and guiding came back; that sets `first_flip_confirmed: true` so later flips run silently. With no completed flip on record the confirm is refused (`first-flip-not-completed`). A flip that fails or is stopped records nothing (with flip safety on, an unchanged pier side fails the flip). ARA never confirms on its own. Re-arm (offered on a confirmed flip and on a completed flip not yet confirmed), a shared profile, an optics-train change and a new profile (a clone of the active profile from the wizard or a duplicate, or a create body) clear the confirmation and the record (the safety net assumes the rig hasn't changed since the user verified). A stored `true` with no completed flip on record (written by the earlier executor, which confirmed when its 60 s wait ended) loads as unconfirmed.
+The notification has no buttons. During the wait the run status counts down ("Meridian flip — not confirmed yet, the mount moves in 10:35"). If the user doesn't stop the run before then, the flip proceeds; a stop during the wait leaves the mount as it was. The wait is not a confirmation (#1589). When a flip runs to the end on an unconfirmed profile, ARA records it (`first_flip_completed_utc`, and `first_flip_pier_side_changed`: false when the mount reported no pier side, or the same pier side with flip safety off, or when "Use telescope side of pier" is off so nothing was compared (§58.5), so a driver that misreports pier side can still be confirmed after a check by eye) and posts a Warning asking the user to confirm it. The user confirms in Settings → Unattended running → When to stop (`POST /api/v1/profile/safety/first-flip/confirm`) if the scope cleared the mount and the tripod and frames and guiding came back; that sets `first_flip_confirmed: true` so later flips run silently. With no completed flip on record the confirm is refused (`first-flip-not-completed`). A flip that fails or is stopped records nothing (with flip safety on, an unchanged pier side fails the flip). ARA never confirms on its own. Re-arm (offered on a confirmed flip and on a completed flip not yet confirmed), a shared profile, an optics-train change and a new profile (a clone of the active profile from the wizard or a duplicate, or a create body) clear the confirmation and the record (the safety net assumes the rig hasn't changed since the user verified). A stored `true` with no completed flip on record (written by the earlier executor, which confirmed when its 60 s wait ended) loads as unconfirmed.
 
 Catches the one failure mode that actually breaks gear: user creates a new profile, gets the timing number wrong, OTA tries to flip into the tripod. The 60-second pause is cheap insurance.
 
@@ -8652,15 +8781,15 @@ Once the slew is in flight, a server-side watchdog samples mount state every 5 s
 - **Position must be progressing** — if reported RA/Dec hasn't changed for 15 seconds, mount is stalled → issue `AbortSlew`, mark flip failed
 - **Hard timeout** — flip slew must complete within 3× predicted duration or 5 minutes, whichever is shorter. Exceeded → `AbortSlew`, fail.
 - **No Alpaca fault events** — driver reports a fault mid-slew → `AbortSlew`, fail
-- **Pier side must change** — if mount reports `SideOfPier` unchanged after `IsSlewing = false`, flip likely didn't actually flip → fail (don't resume imaging on a possibly-still-on-wrong-side mount)
+- **Pier side must change** — if mount reports `SideOfPier` unchanged after `IsSlewing = false` and for the 15 seconds after it (§58.5), flip likely didn't actually flip → fail (don't resume imaging on a possibly-still-on-wrong-side mount)
 
 **Layer 3: Post-flip verification gate**
 
 After the slew completes, before *any* imaging resumes:
 
-- **Plate-solve mandatory** — up to 3 retries (per §58.4)
+- **Plate-solve mandatory** — up to 5 solve tries back to back (owner decision 2026-12-04, #1589; was 3 retries)
 - **If all retries fail: imaging does NOT resume.** Sequence paused, urgent notification fires. Better to lose the rest of the night than to image with a misaimed scope.
-- **Solved position must be within sanity bounds** of the intended target (default ± 2°). If solve succeeds but says "you're 30° off where you should be," fail rather than trust it.
+- **Solved position must be within sanity bounds** of the intended target (default ± 2°). If solve succeeds but says "you're 30° off where you should be," fail at once rather than trust it: no sync, no slew, no further tries.
 
 **Layer 4: Safe rest state on any failure**
 
@@ -8672,6 +8801,17 @@ When any of Layers 1-3 trigger a failure, the mount goes to a known-safe state i
 - Guider stopped (PHD2 corrections on a mis-aimed scope can drift further)
 - Sequence marked paused; in-flight target's frames preserved
 - Urgent notification fires — bundled looping alarm audio plays on any connected WILMA device, per §35.5
+- Exception (#2067): when the mount is stopped at any moment of the flip, from its notice and the wait for the meridian to the last settle (Stop Mount, Emergency Stop, the park of a reaction), the flip ends and Ara sends the mount nothing more, with flip safety on or off: no slew, no park, no tracking change, no autofocus, no guiding (a start of guiding that is under way is stopped). The run pauses with the urgent notification. After a person's stop no §58.12 countdown starts, because its end parks the mount; after a stop that Ara's own reaction sent, it does. The watchdog's own stop (Layer 2) is not such a stop: the safe rest follows it
+
+**Clearance limit (#1589)**
+
+A per-profile `clearance_max_altitude_deg`, active only while `clearance_limit_enabled` is on (off by default, so an upgraded profile behaves as before; the safety section, D9). It answers the 2026-11-05 near miss on the CM4: tracking M33 near the zenith with the rotator at PA 72°, the camera came close to the mount 30 minutes before any flip was due, and the only altitude limit was the horizon floor. While it is on:
+
+- A REST GoTo (not a sync) to a target at or above it answers 409 `above-clearance-limit` (`altitude_deg`, `limit_deg`; `force` does not bypass it), and a sequence GoTo, a Center iteration or the flip goto fails the instruction before anything reaches the mount, with no op fault. It is one of Move Admission's position limits (ADR 0026).
+- The flip does not start when the target will be at or above it at the flip (Layer 1's endpoint prediction, run whether or not `flip_safety_enabled` is on): nothing is touched and the run halts as on a failed flight check.
+- `MountClearanceWatch` reads the mount's cached position every 5 s; a tracking, unparked, still mount at or above the limit has its tracking and guiding stopped, every active run paused (a plain daemon pause, so the §58.12 shutdown and its park do not start from it) and one Critical notification. It never slews, parks or unparks. Tracking turned back on above the limit is stopped again, with a new notification. The mount's RA follows the mount's own clock, so while the #2071 mount clock check has not verified that clock the watch takes the hour angle from the mount's own sidereal time, not the rig clock's; a mount that reports none is not judged (logged once) until its clock is verified.
+
+At the limit counts as reached. One value covers the profile: it does not follow the rotator angle or the imaging train, so the user sets it for the angle where the camera comes closest. A pad move (MoveAxis) and the path of a slew are not checked; only where a slew ends is. PUT `/profile/safety` refuses a value not above 0° and under 90° (400).
 
 ### 58.10 Severity escalation during unattended hours
 
@@ -8698,7 +8838,7 @@ Triggers from **any** urgent-severity equipment-impacting failure where the sequ
 
 **The countdown:** when an urgent failure fires and the sequence enters `paused_awaiting_user` state, server starts a 30-minute countdown (profile `unattended_shutdown_wait_minutes`; new profiles default to 30, stored ones keep their value), and posts a notice with the time the rig shuts down. A step the plan asked for (`WaitForUser`) does not start it, and further failures before the user shows up join the same countdown (or the ladder that already ran) instead of starting another.
 
-What resets the countdown (= "user has come back"):
+What starts the full wait again (= "user has come back"), for as long as the run still waits because of the failure (#2409):
 - User acknowledges the urgent notification via WILMA (tap [Acknowledge])
 - User issues any explicit API command (resume / abort / skip / Stop Mount / emergency stop / equipment control)
 - User opens a new WebSocket connection from any WILMA device
@@ -8707,6 +8847,8 @@ What does NOT count as user attention:
 - WILMA polling `/state` in the background
 - Pre-existing WebSocket connections that have been quiet (heartbeat pings only)
 - Background automated processes
+
+A restart is silent. One notice comes 5 minutes before the shutdown (with a wait of 5 minutes or less: shortly after the first restart, once until the run pauses anew). Resume, Stop and Abort end the wait, and no countdown is left. A pause by a person, a `WaitForUser` step, a run that a person's Stop Mount holds and a profile with the shutdown off get none. A person who comes back during the shutdown stops it, and the full wait starts again while the run still waits. After a finished shutdown only a new pause starts a countdown.
 
 If the whole wait elapses unattended, **graceful shutdown executes**.
 
@@ -8817,7 +8959,7 @@ Beyond the §46.3 catalog entries (`meridian_flip.imminent` info, `meridian_flip
 | `POST` | `/api/v1/meridian-flip/skip` | Skip the upcoming flip; advance to next target instead |
 | `POST` | `/api/v1/profile/safety/first-flip/confirm` | User confirms the profile's completed flip (§58.8, #1589); `/api/v1/profile/safety/first-flip/rearm` asks again |
 | `GET` | `/api/v1/preflight/today` | Pre-sleep checklist data (§58.14) |
-| `POST` | `/api/v1/unattended-shutdown/acknowledge` | User acknowledges urgent failure, cancels countdown |
+| `POST` | `/api/v1/unattended-shutdown/acknowledge` | User acknowledges urgent failure, the full wait starts again while the run still waits |
 
 All mutating endpoints require `Idempotency-Key` (§60.5).
 
@@ -8952,7 +9094,7 @@ Backlash is **never manually measured by the user**. Ara does not compensate it 
 
 **Measurement (#1319):** a probe appended to the calibrating Classic sweep measures the upward backlash (three frames from best focus: down 4 steps, straight up to best, then up to best + the estimate). Stored on the focus calibration (`backlash_up_steps`, `backlash_verified`) and shown in the run record. 2026-10-17 on the CM4's ZWO EAF: 48 steps.
 
-**Use:** the overshoot every landing from above passes through is one sweep step, or **1.5 × the measured backlash** when that is more (`ApproachOvershoot`). It applies to the Classic sweep's entry and final move, the Smart bracket's + side, the centre and vertex returns, and since #1139 to Smart Focus's predicted move, trim and reversal when they go upward (they used to move straight up and stop a backlash short).
+**Use:** the overshoot every landing from above passes through depends on the measurement (`SweepOvershoot`). With a verified backlash it is one sweep step, or **1.5 × the measured backlash** when that is more (`ApproachOvershoot`). Without one it is at least the half-width of the sweep (steps × step size): 70 steps for a sweep of 7 × 10, because 10 steps did not take up 32 steps of play on 2026-12-25. It never goes past the end of the focuser's travel. Smart Focus uses the larger of `ApproachOvershoot` and the overshoot of the sweep that Ara would run. It applies to the Classic sweep's entry and final move, each upward move of the coarse search (its first probe too), the landings of the backlash probe, the Smart bracket's + side, the centre and vertex returns, the return to the start after a failed or cancelled run, and since #1139 to Smart Focus's predicted move, trim and reversal when they go upward (they used to move straight up and stop a backlash short).
 
 **Equipment change (#1362):** `EquipmentIdentityReconciler` re-reads the focuser's Alpaca `UniqueID` on every connect and at sequence start; a different device clears the focus calibration (backlash included), posts *"Focuser changed"* to the inbox, and the next AF run recalibrates.
 
@@ -9977,17 +10119,17 @@ Every setting in WILMA is registered with structured metadata. The registry is a
 
 ```dart
 Setting(
-  id: 'guider.dither_pixels',
-  label: 'Dither pixels',
+  id: 'eq.guider.dither_main_px',
+  label: 'Dither (main-camera pixels)',
   description:
-    'How many pixels PHD2 dithers between exposures. Larger values '
-    'randomize hot-pixel positions more aggressively; smaller values '
-    'settle faster.',
+    'How many main-camera pixels to dither between exposures; the '
+    'daemon converts them to guide pixels. Larger values randomize '
+    'hot-pixel positions more aggressively; smaller values settle faster.',
   keywords: ['dither', 'guide', 'guider', 'phd2', 'randomize', 'hot pixel'],
   path: ['Settings', 'Guider', 'PHD2'],
-  type: SettingType.intRange(min: 0, max: 50),
+  type: SettingType.doubleRange(min: 0, max: 100, step: 0.5),
   defaultValue: 5,
-  profilePath: 'guider.dither_pixels',          // dotted path in profile JSON
+  profilePath: 'phd2.dither_main_px',           // dotted path in profile JSON
   relatedSettings: [
     'guider.dither_settle_threshold',
     'guider.dither_timeout_action',
@@ -10121,7 +10263,7 @@ NINA asks for "dither pixels" (typical answer: 5). The right answer depends on t
 ```
 target_angular_displacement = 5 arcsec    # rule of thumb for hot-pixel mitigation
 pixel_scale = (camera_pixel_size_microns × 206.265) / telescope_focal_length_mm
-dither_pixels = round(target_angular_displacement / pixel_scale)
+dither_main_px = round(target_angular_displacement / pixel_scale)   # main-camera pixels since #2249 (was dither_pixels)
 clamp to [3, 15]
 ```
 
@@ -10329,7 +10471,7 @@ ARA's Pi-side integration with the service:
 
 - **Connection target:** `localhost:4400` (PHD2 default JSON-RPC port)
 - **Restart authority:** ARA can request restart via `systemctl restart openastro-guider`. Authorised by a **polkit rule** ARA's .deb ships (`usr/share/polkit-1/rules.d/50-openastroara-guider.rules`: `org.freedesktop.systemd1.manage-units`, this unit, verbs start/restart, user openastroara) — NOT sudo: the daemon's unit runs with `NoNewPrivileges=true`, under which sudo refuses to run (verified on the Pi, #1093)
-- **No interactive authentication:** every `systemctl` the daemon runs (guider start/restart/is-active, the storage and update template units, poweroff) passes `--no-ask-password`. Where the polkit rule is installed this changes nothing; where it is not (a dev box, a CI runner, a test host) the call fails fast with an access-denied exit instead of popping a desktop polkit password dialog. Test hosts replace the guider supervisor and poweroff starter with fakes, so a test run never reaches the real `systemctl` start/restart/poweroff path
+- **No interactive authentication:** every `systemctl` the daemon runs (guider start/restart/is-active, the storage and update template units, poweroff, host restart) passes `--no-ask-password`. Where the polkit rule is installed this changes nothing; where it is not (a dev box, a CI runner, a test host) the call fails fast with an access-denied exit instead of popping a desktop polkit password dialog. Test hosts replace the guider supervisor and poweroff starter with fakes, so a test run never reaches the real `systemctl` start/restart/poweroff path
 - **Stop authority:** none granted — the polkit rule deliberately excludes `stop` (an admin's `systemctl stop openastro-guider` must not be undoable by the daemon); tests drive the fake guider instead
 - **Status observation:** ARA polls `systemctl is-active openastro-guider` for service-level health alongside the JSON-RPC ping (unprivileged; note `is-active` on a unit that does not exist prints `inactive`, which is how the old `openastro-phd2` name went unnoticed)
 
@@ -11131,7 +11273,7 @@ The only steady-state backpressure path is **image processor → capture**, and 
 { "type": "capture.backpressure", "payload": { "queue_depth": 10, "queue_max": 10, "exposure_paused_ms": 1850 } }
 ```
 
-**Silent + WS event only** per the bake decision — no user notification. The Stats "Pi performance" section (§66.7, #1175) shows the process figures, not these events; backpressure stays WS-event + log only.
+**Silent + WS event only** per the bake decision — no user notification. The System panel in Simple's Preview (§66.7, #1175) shows process figures, not these events; backpressure stays WS-event + log only.
 
 Other backpressure-adjacent events:
 
@@ -11180,14 +11322,14 @@ ARA ships **log-only** telemetry today:
 
 Since #1175 it also ships `GET /api/v1/server/internal-state` (process memory, GC counts and
 total pause, CPU share since the previous read, thread pool, open WebSocket clients, host load
-and runtime — sampled on read, nothing in the background) and the WILMA Stats "Pi performance"
-section that renders it. Per-executor queue/throughput figures are still log-only.
+and runtime — sampled on read, nothing in the background). The System panel in Simple's Preview
+reads it; the WILMA Stats "Pi performance" section that also did was removed on 2026-12-17. Per-executor queue/throughput figures are still log-only.
 
 It does **not** ship per-executor metrics (queue depth, throughput EWMA, backpressure counts) on that endpoint. Rationale: under DSO workloads the backpressure events fire essentially never, so the operational value of live per-pool figures is low; if a user does hit storage problems, the WS event + log entry is sufficient diagnosis.
 
 ### 66.8 Out of initial scope
 
-- Per-executor metrics on `GET /api/v1/server/internal-state` and in the Stats "Pi performance" section (the process-level figures shipped in #1175; the per-pool ones stay log-only)
+- Per-executor metrics on `GET /api/v1/server/internal-state` (the process-level figures shipped in #1175; the per-pool ones stay log-only)
 - Per-pool runtime tuning via API (`PATCH /api/v1/server/concurrency` to change worker counts on the fly) — fixed at startup in the initial release
 - Dynamic priority adjustment under load (e.g., promoting capture to realtime priority on Pi 4 specifically) — fixed priorities
 - Hot-reload of executor config without server restart
@@ -12607,13 +12749,13 @@ COMMIT-PR-RULES.md's "Future scope — community contributor workflow" section (
 
 ## 75. Client distribution — WILMA desktop packaging
 
-§18.G locks "desktop only in the initial release; mobile deferred — see the `P1`–`P5` issue backlog" and names the three formats (`.dmg`, `.zip`, AppImage). §18.F locks "ship unsigned." This section spells out the build pipeline, per-OS install + first-run UX, distribution channels, and update mechanism so Phase 12/15 doesn't have to improvise.
+§18.G locks "desktop only in the initial release; mobile deferred — see the `P1`–`P5` issue backlog" and names the formats (`.dmg`, `.zip`, and for Linux a tarball with a `.deb`, a `.rpm` and an Arch package). §18.F locks "ship unsigned." This section spells out the build pipeline, per-OS install + first-run UX, distribution channels, and update mechanism so Phase 12/15 doesn't have to improvise.
 
 Server-side distribution (.deb via apt.openastro.net) is §34 — completely separate concern, different release cadence, different audience (the Pi gets one binary; WILMA ships three per release tag).
 
 ### 75.1 Build matrix
 
-**Superseded (#2093):** releases are source only, so no client binaries are built or published. The real `release.yml` is described in `docs/RELEASES.md`. The plan below is kept as history.
+**Superseded (#2093):** no client binaries are published yet; CI builds the Linux packages only to try them (§75.4). The real `release.yml` publishes the notes and the source, and the server package goes out on apt; `docs/RELEASES.md` describes it. The plan below is kept as history.
 
 The original plan: a `release.yml` firing on a release tag would produce three artifacts per release:
 
@@ -12621,14 +12763,14 @@ The original plan: a `release.yml` firing on a release tag would produce three a
 |---|---|---|---|---|
 | **macOS** (universal: arm64 + x86_64) | `OpenAstroAra-{version}-macos.dmg` | `macos-14` (arm64; lipo's the x86_64 binary in) | `flutter build macos --release` → `create-dmg` wrap | ~80 MB |
 | **Windows** (x64) | `OpenAstroAra-{version}-windows-x64.zip` | `windows-2022` | `flutter build windows --release` → 7-zip the `build\windows\runner\Release\` tree | ~60 MB |
-| **Linux** (x86-64, Wayland only) | per-family packages, format decided in #1203 (`.deb`/`.rpm`/AUR; no AppImage) | `ubuntu-24.04` (glibc 2.39 floor) | `flutter build linux --release` → packaging per #1203 | ~80 MB |
+| **Linux** (x86-64, Wayland only) | `openastroara-client-{version}-linux-x86_64.tar.gz`, a `.deb`, a `.rpm` and an Arch `.pkg.tar.zst` (§75.4) | `ubuntu-24.04` (glibc 2.39 floor) | `flutter build linux --release` → `packaging/client/build.sh` | ~30 MB each |
 
 **Why these specific runner images:**
 - `macos-14` is Apple Silicon (M1) — native arm64 builds + can cross-compile x86_64 via Xcode toolchain
 - `windows-2022` has all the Visual Studio C++ runtime bits Flutter Windows builds need
 - `ubuntu-24.04` for Linux, pinned: the glibc 2.39 floor is the support contract (Ubuntu/Kubuntu 24.04 LTS, Fedora KDE current, Arch; #1204), and `ubuntu-latest` would silently raise it
 
-**Linux target (decided 2026-09-29, #1204; runner landed 2026-10-05, #1201/#1275):** x86-64 only, **Wayland only** — the runner restricts GDK to the Wayland backend and refuses X11 with a message; the planetarium overlay relies on Wayland stacking. Supported and tested on three distros, one per family: Ubuntu/Kubuntu 24.04 LTS, Fedora KDE (current), Arch. The earlier AppImage/`ubuntu-22.04`/X11 plan in this section is superseded; the shipping format is decided in #1203.
+**Linux target (decided 2026-09-29, #1204; runner landed 2026-10-05, #1201/#1275):** x86-64 only, **Wayland only** — the runner restricts GDK to the Wayland backend and refuses X11 with a message; the planetarium overlay relies on Wayland stacking. Supported and tested on three distros, one per family: Ubuntu/Kubuntu 24.04 LTS, Fedora KDE (current), Arch. The earlier AppImage/`ubuntu-22.04`/X11 plan in this section is superseded by the packages of §75.4 (#1203).
 
 **No Apple Silicon-only or Intel-only macOS variants.** Universal binary keeps the download story one-link-per-OS.
 
@@ -12682,35 +12824,29 @@ Install pattern: user unzips anywhere (typically `C:\Program Files\OpenAstro Ara
 
 **SmartScreen warning is expected** — see §75.5.
 
-### 75.4 Linux — AppImage via `appimagetool`
+### 75.4 Linux — tarball, `.deb`, `.rpm` and Arch package via nfpm
 
-```yaml
-- name: Build AppImage
-  run: |
-    cd client/openastroara_client
-    flutter build linux --release
-    # Stage AppDir layout
-    mkdir -p AppDir/usr/bin AppDir/usr/lib AppDir/usr/share
-    cp -r build/linux/x64/release/bundle/* AppDir/usr/bin/
-    cp linux/openastroara.desktop AppDir/
-    cp linux/openastroara.png AppDir/    # TODO(branding): user supplies
-    cp linux/AppRun AppDir/              # standard AppImage entrypoint
-    chmod +x AppDir/AppRun
-    # Wrap
-    wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
-    chmod +x appimagetool-x86_64.AppImage
-    ARCH=x86_64 ./appimagetool-x86_64.AppImage AppDir dist/OpenAstroAra-${{ env.VERSION }}-linux-x86_64.AppImage
-```
+Decided in #1203 (2026-11-06). It superseded the AppImage plan that stood here: WebKitGTK, which draws the planetarium, cannot be packed into one cleanly. No Flatpak either.
 
-`openastroara.desktop` Type=Application + Categories=Science;Astronomy; + Icon=openastroara (matches openastro.org wiki conventions).
+`packaging/client/build.sh <release bundle> <output folder>` makes all four from one release bundle, with the version of the `VERSION` file. The three packages come from one nfpm config, `packaging/client/nfpm.yaml`; the script pins nfpm by version and checksum.
 
-**Optional Flatpak** is a separate future build target if community wants it — out of scope for the initial release because the .deb-style sandbox declarations are their own learning curve and AppImage covers 90% of Linux desktop use.
+| Path | What |
+|---|---|
+| `/opt/openastroara-client/` | the bundle (the server's package has `/opt/openastroara/`) |
+| `/usr/bin/openastroara` | link to the program in it |
+| `/usr/share/applications/`, `/usr/share/icons/hicolor/` | the desktop entry and the icon, from the bundle's `share/` |
+| `/usr/share/doc/openastroara-client/` | the licences |
 
-**No ARM64 Linux desktop AppImage in the initial release.** The Pi (ARM64) is server-only; ARM64 Linux desktop (Asahi-on-Mac, Pinebook) is a thin slice and can wait. If demand emerges, the same workflow runs on `ubuntu-22.04-arm64` (GitHub Actions ARM runners launched 2024-2025 timeframe).
+- **Dependencies** come from the table in `docs/RUNNING.md`, the one list. A row marked "(optional)" becomes a recommended package (on Arch an optional one), every other row a hard dependency. The sound packages are hard, because the safety alarm needs them.
+- **The tarball** is the bundle with its `share/` and the licences, for other distros and for the AUR.
+- **AUR:** `packaging/client/aur/PKGBUILD` is the recipe `openastroara-client-bin`. It installs from the tarball of a release. Nobody has published it; `docs/RELEASES.md` has the steps.
+- **CI** (`client-build`, Linux leg) makes the four on each client pull request. It installs each package with the package manager of a clean Ubuntu, Fedora and Arch container, checks it with that family's own tools and starts the installed app. Then they are thrown away. `release.yml` does the same for a release and publishes the tarball only (#2400).
+
+**No ARM64 Linux desktop packages in the initial release.** The Pi (ARM64) is server-only; ARM64 Linux desktop (Asahi-on-Mac, Pinebook) is a thin slice and can wait.
 
 ### 75.5 First-run gatekeeper / SmartScreen / Linux UX
 
-Because everything ships unsigned per §18.F, every platform shows a "this is from an unidentified developer" warning on first launch. README has a "First-run on each OS" section with copy-paste workarounds — duplicated in WILMA's GitHub Releases description for each release so users hit the workaround at download time:
+Because everything ships unsigned per §18.F, macOS and Windows show a "this is from an unidentified developer" warning on first launch. README has a "First-run on each OS" section with copy-paste workarounds — duplicated in WILMA's GitHub Releases description for each release so users hit the workaround at download time:
 
 **macOS first-run:**
 ```
@@ -12733,11 +12869,16 @@ Because everything ships unsigned per §18.F, every platform shows a "this is fr
 
 **Linux first-run:**
 ```
-1. Download OpenAstroAra-*.AppImage
-2. chmod +x OpenAstroAra-*.AppImage
-3. ./OpenAstroAra-*.AppImage
-4. Optional: integrate into desktop env via appimaged or .desktop file
+1. Install the package file with the package manager, which brings what the app needs:
+     Ubuntu/Kubuntu:  sudo apt install ./openastroara-client_*.deb
+     Fedora:          sudo dnf install ./openastroara-client-*.rpm
+     Arch:            sudo pacman -U openastroara-client-*.pkg.tar.zst
+2. Start "OpenAstro Ara" from the menu, or type openastroara
 ```
+
+There is no such warning on Linux. Two notes go with the install text:
+- A GPS receiver on a serial port needs the user in the group `dialout` (Debian, Ubuntu, Fedora) or `uucp` (Arch).
+- Minimal wlroots desktops (sway, Hyprland) have no FileChooser portal, so Ara cannot open a file dialog there until the user installs one. They have no Secret Service either; Ara needs none (#1202).
 
 Per §54.7 the bug-report template includes a per-OS install-state field so users with first-run problems don't waste a round trip to clarify.
 
@@ -12748,7 +12889,7 @@ The client ships from **GitHub Releases only** today — no Homebrew tap, no Cho
 **Future distribution expansions** (ROADMAP — committed but not in the initial release):
 - Homebrew cask (`brew install --cask openastroara`) — Cask submission is straightforward once a few releases have shipped
 - Chocolatey package (`choco install openastroara`) — Community repo submission
-- AUR (`yay -S openastroara-bin`) — Trivial PKGBUILD wrapping the AppImage
+- AUR (`yay -S openastroara-client-bin`) — the recipe is in `packaging/client/aur/` (§75.4) and needs a published tarball
 - iOS / Android via App Store / Play Store (per §18.G mobile-deferred decision)
 
 **No auto-update inside the client** in the initial release (matches §18.A's drop-the-updater decision; same rationale applies to the WILMA app). On launch WILMA checks its embedded server binary's bundled version vs. the connected server (§33.2); WILMA's own version check against GitHub Releases happens via the same `/server/release-notes` modal pattern extended to the client — deferred — see the `P1`–`P5` issue backlog since early users pull from Releases directly.
@@ -12758,20 +12899,20 @@ The client ships from **GitHub Releases only** today — no Homebrew tap, no Cho
 | Step | User action | What WILMA does |
 |---|---|---|
 | 1 | Visit GitHub Releases, download new artifact for their OS | (no involvement) |
-| 2 | Replace old artifact: drag new .app to Applications (macOS, overwrite prompt), unzip over old folder (Windows), `chmod +x` the new AppImage (Linux) | (no involvement) |
-| 3 | Launch the new WILMA | Same first-run UX as initial install **if the .dmg/zip is a fresh download** (macOS quarantine flag is per-file; AppImage requires re-chmod; Windows SmartScreen recognizes the path-and-hash combo and usually skips the prompt) |
+| 2 | Replace old artifact: drag new .app to Applications (macOS, overwrite prompt), unzip over old folder (Windows), install the new package file over the old one (Linux) | (no involvement) |
+| 3 | Launch the new WILMA | Same first-run UX as initial install **if the .dmg/zip is a fresh download** (macOS quarantine flag is per-file; Linux has no prompt; Windows SmartScreen recognizes the path-and-hash combo and usually skips the prompt) |
 | 4 | Connect to Pi | §33.2 version check fires — if Pi runs older server, WILMA offers to push the embedded server binary per §33.3 |
 
-**Profile + settings persistence across updates**: WILMA reads/writes its state to per-OS user-data dirs (not inside the .app/.exe/.AppImage), so updating the app never loses preferences:
+**Profile + settings persistence across updates**: WILMA reads/writes its state to per-OS user-data dirs (not inside the .app, the unzipped folder or `/opt`), so updating the app never loses preferences:
 - macOS: `~/Library/Application Support/net.openastro.ara/`
 - Windows: `%APPDATA%\OpenAstroAra\`
-- Linux: `${XDG_CONFIG_HOME:-~/.config}/openastroara/`
+- Linux: `${XDG_DATA_HOME:-~/.local/share}/org.openastro.openastroara/` (an older `openastroara` folder beside it is used only while this one does not exist), WebKit's cache in `~/.cache/org.openastro.openastroara/`; `~/.config/openastroara/` holds nothing but the `webkit-no-dmabuf` marker (`docs/RUNNING.md`)
 
 Implementation: `path_provider` package's `getApplicationSupportDirectory()` returns the right path per OS. Bundled catalogs (§36) live in `getApplicationDocumentsDirectory()` so they're user-visible.
 
 ### 75.8 CI release pipeline (`.github/workflows/release.yml`)
 
-**Superseded (#2093):** the real `release.yml` publishes a source tarball only (`docs/RELEASES.md`). This was the original binary plan, kept as history. Three parallel jobs (one per OS):
+**Superseded (#2093):** the real `release.yml` publishes the notes, the source tarball and the Linux and Windows apps (#2400); the server package goes out on apt (`docs/RELEASES.md`). This was the original binary plan, kept as history. Three parallel jobs (one per OS):
 
 ```yaml
 name: Release
@@ -12801,13 +12942,13 @@ jobs:
       - run: # build .zip per §75.3
 
   build-linux:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
           flutter-version-file: client/openastroara_client/.flutter-version
-      - run: # build AppImage per §75.4
+      - run: # build the tarball and the packages per §75.4
 
   publish:
     needs: [build-macos, build-windows, build-linux]
@@ -12819,7 +12960,7 @@ jobs:
           files: |
             dist/*.dmg
             dist/*.zip
-            dist/*.AppImage
+            dist/openastroara-client*
           body_path: RELEASE_NOTES.md   # generated per release per §33.7
           fail_on_unmatched_files: true
 ```
@@ -12832,7 +12973,7 @@ jobs:
 
 - **macOS**: drag `OpenAstro Ara.app` to Trash. Optional user-data cleanup: `rm -rf ~/Library/Application\ Support/net.openastro.ara/`
 - **Windows**: delete the unzipped folder. Optional: `rmdir /s %APPDATA%\OpenAstroAra`
-- **Linux**: delete the AppImage. Optional: `rm -rf ~/.config/openastroara/`
+- **Linux**: `sudo apt remove openastroara-client` (Fedora `sudo dnf remove`, Arch `sudo pacman -R`), or delete the unpacked tarball. Optional: `rm -rf ~/.local/share/org.openastro.openastroara ~/.cache/org.openastro.openastroara ~/.config/openastroara`. Leave `~/.local/share/openastroara` alone on a computer that also runs the daemon by hand: its profiles are there
 
 README's "Uninstall" section documents this. No in-app uninstaller in the initial release; portable formats don't typically have one.
 
@@ -12846,7 +12987,7 @@ If a future release adds an in-app updater for the client, register the related 
 
 - `release_workflow_builds_all_three_platforms` — CI smoke: PR to `release.yml` triggers a dry-run build matrix on all three runners; gates merge on green
 - `dmg_contains_universal_binary` — `lipo -info` on the bundled binary asserts `arm64 x86_64`
-- `appimage_runs_on_clean_ubuntu_22_04_container` — Docker job pulls vanilla `ubuntu:22.04`, downloads the latest AppImage, runs `./OpenAstroAra-*.AppImage --version`, asserts exit 0
+- Linux: `scripts/linux-smoke.sh` installs each package in a clean Ubuntu, Fedora and Arch container and starts the installed app under Wayland (§75.4) — runs on each client pull request
 - `windows_zip_extracts_and_launches_in_clean_windows_sandbox` — Windows Sandbox / fresh runner extracts the zip and asserts the .exe starts (headless mode flag `--check` returns exit 0 in 10s)
 - `user_data_dir_persists_across_app_replacement` — install v0.0.1-ara.1, write a sentinel preference, install v0.0.1-ara.2 (overwrite), launch, assert sentinel still present
 

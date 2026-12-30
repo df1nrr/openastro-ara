@@ -154,14 +154,51 @@ public sealed record GuiderCalibrationEntryDto(
     bool Valid = false,
     DateTimeOffset? LastBuiltAt = null);
 
+/// <summary>#2361 — how the main camera stood on the sky in a plate solve: its position angle (from north through east),
+/// the declination of the picture and whether the picture was mirrored. An off-axis guider turns with this camera.
+/// Daemon-owned derived state.</summary>
+public sealed record CameraAngleDto(double PositionAngleDeg, double DecDeg, bool Mirrored);
+
+/// <summary>The Checklist's Guiding step: when a guider calibration or a Guiding Assistant run was made, on which
+/// guide rig (guide camera, guide optics, guider mount: <c>GuidingRigKey</c>), where the mount pointed (Dec) and,
+/// for an off-axis guider, the rotator's angle then. <c>CameraAngle</c>: the last camera angle known when the guider
+/// calibrated (#2361); null = none was known, a later look did not match, or an older server wrote the record.
+/// <c>UnderWrongPierSide</c>: the mount's driver named the wrong pier side when the guider calibrated, so the guider stored the
+/// calibration under that side (#2355); null = not known. Daemon-owned derived state.
+/// <para>A Guiding Assistant record of 10 minutes or more also keeps the drift-based polar error the guider measured
+/// (<c>DriftPolarErrorArcmin</c>, a lower bound when <c>DriftPolarLowerBound</c>), how long it sampled
+/// (<c>DriftSeconds</c>), when (<c>DriftAtUtc</c>) and at which Dec; a shorter run keeps the last long run's.</para></summary>
+public sealed record GuidingTuneRecordDto(
+    DateTimeOffset AtUtc,
+    string RigKey,
+    double? DecDeg = null,
+    double? RotatorDeg = null,
+    double? DriftPolarErrorArcmin = null,
+    bool? DriftPolarLowerBound = null,
+    double? DriftSeconds = null,
+    DateTimeOffset? DriftAtUtc = null,
+    double? DriftDecDeg = null,
+    CameraAngleDto? CameraAngle = null,
+    bool? UnderWrongPierSide = null);
+
 /// <summary>§30.7.4 calibration-state block, guider slice (e-4b-2): the §63.6 dark-library and
 /// defect-map builds stamp their entry on completion, so "when did I last build darks for this
 /// rig?" is answerable from the profile instead of the guider daemon's filesystem. Future §30.7
 /// subsystems (smart_focus, backlash, phd2_cal, …) extend this record; the §63.7
 /// equipment-change invalidation flips <c>Valid</c> back to false.</summary>
+/// <para>The Checklist's Guiding step adds two records: the night's guider calibration and the last
+/// Guiding Assistant run, each with the guide rig it was made on (<see cref="GuidingTuneRecordDto.RigKey"/>).
+/// Null = none yet. A new guide camera or mount drops both.</para>
+/// <para><c>GuideDarks</c>: the guide darks Ara built per binning (<see cref="GuideDarksRecordDto"/>); null = none.</para>
+/// <para><c>CameraAngle</c>: how the main camera stood at the last look, kept for an off-axis guider only (#2361). When it
+/// differs from the angle in <c>GuiderCalibration</c>, the camera turned after the guider calibrated.</para>
 public sealed record CalibrationStateDto(
     GuiderCalibrationEntryDto DarkLibrary,
-    GuiderCalibrationEntryDto DefectMap) {
+    GuiderCalibrationEntryDto DefectMap,
+    GuidingTuneRecordDto? GuiderCalibration = null,
+    GuidingTuneRecordDto? GuidingAssistant = null,
+    GuideDarksRecordDto? GuideDarks = null,
+    CameraAngleDto? CameraAngle = null) {
 
     /// <summary>The never-calibrated default (both entries invalid, no timestamps).</summary>
     public static CalibrationStateDto Empty { get; } = new(new GuiderCalibrationEntryDto(), new GuiderCalibrationEntryDto());
@@ -261,8 +298,8 @@ public sealed record SafetyPoliciesDto(
     // §58.9 unattended flip safety — the pre-flip flight check (endpoint-altitude / mount-health /
     // required-equipment gates) + the in-slew watchdog (stall / timeout / pier-side-unchanged hard
     // fail). Default ON: the layers protect a sleeping user and cost nothing when everything is
-    // healthy; a rig whose driver misreports pier side can turn it off. Optional ctor defaults keep
-    // an older profile.json deserializing.
+    // healthy. A rig whose driver misreports pier side turns MeridianUseSideOfPier off instead and
+    // keeps these on. Optional ctor defaults keep an older profile.json deserializing.
     // §48.2 — the sequence-start "capture calibration tonight?" behaviour:
     // "ask" (default — WILMA prompts each run) | "panel_at_end" | "sky_at_twilight"
     // | "never". Optional ctor default keeps an older profile.json deserializing.
@@ -340,7 +377,8 @@ public sealed record SafetyPoliciesDto(
     double SkyFlatStopAtMinAdu = 5000,
     // Sun altitude (deg) the sequence waits for before starting sky flats. -9 (mid nautical
     // twilight, sky bright enough to reach the target within the exposure bounds) rather than
-    // the playbook prose's astronomical twilight (-18, still dark enough for imaging).
+    // the playbook prose's astronomical twilight (-18, still dark enough for imaging). The plan
+    // reads a value above -1 as -1 (CalibrationSequenceBuilder.MorningWaitSunDeg).
     double SkyFlatSunAltitude = -9,
     // §42.2/§42.3 — equipment-fault reaction policies (FaultPolicyMatrix resolves these into a
     // plan; FaultReactionService executes it). Optional ctor defaults keep an older profile.json
@@ -384,9 +422,9 @@ public sealed record SafetyPoliciesDto(
     // 16-bit cameras all land mid-range), measured as the median of the frame's central area.
     double FlatTargetPercent = 50,
     // #2044 — the automatic flip's window after the meridian, NINA's MinutesAfterMeridian (the earliest flip) and
-    // MaxMinutesAfterMeridian (the latest). A non-zero MeridianPauseMin overrides both: the pause is a hard stop
-    // before the meridian (MeridianFlipTrigger.FlipWindow). Simple Mode's "At the meridian" writes one of the two
-    // sides and zeroes the other. The defaults are NINA's, so an older profile keeps flipping as it did.
+    // MaxMinutesAfterMeridian (the latest). The mount does not track through the meridian in between: MeridianPauseMin
+    // (never 0 since #1589) stops it before the meridian, and the flip slew goes MinutesAfterMeridian past it
+    // (MeridianFlipTrigger.FlipWindow). The defaults are NINA's, so an older profile keeps flipping as it did.
     int MinutesAfterMeridian = 5,
     int MaxMinutesAfterMeridian = 10,
     // #2044 — with the flip off: the minutes before the meridian at which MeridianStopWatch stops tracking and
@@ -394,12 +432,27 @@ public sealed record SafetyPoliciesDto(
     int? StopBeforeMeridianMin = null,
     // §58.8 (#1589) — the profile's last meridian flip that ran to the end while the profile was
     // not confirmed: when it completed (UTC) and whether the mount reported a pier-side change
-    // (false = the mount reported an unknown pier side, or the same one with flip safety off; with
-    // it on, a pier side that stayed the same fails the flip and records nothing). Daemon-owned like FirstFlipConfirmed: only the flip executor writes them,
+    // (false = the mount reported an unknown pier side, the same one with flip safety off, or
+    // MeridianUseSideOfPier is off; with flip safety on and the pier side in use, one
+    // that stayed the same fails the flip and records nothing). Daemon-owned like FirstFlipConfirmed: only the flip executor writes them,
     // POST /safety/first-flip/confirm needs them, and re-arm, a share and an optics change clear
     // them. Optional ctor defaults keep an older profile.json deserializing.
     DateTimeOffset? FirstFlipCompletedUtc = null,
-    bool FirstFlipPierSideChanged = false);
+    bool FirstFlipPierSideChanged = false,
+    // #1589 — the clearance limit: the highest altitude (degrees) this rig may point at before the
+    // camera, rotator or tube can reach the pier or tripod. Off by default (D9): a profile that
+    // upgrades keeps its old behaviour. On: a GoTo (REST, sequence, Center, the meridian flip) to a
+    // target at or above it is refused, and MountClearanceWatch stops guiding and tracking and pauses
+    // the run when the mount tracks up to it. One value per profile: it does not follow the rotator
+    // angle. Optional ctor defaults keep an older profile.json deserializing.
+    bool ClearanceLimitEnabled = false,
+    double ClearanceMaxAltitudeDeg = 80,
+    // #1589 — NINA's "Use Telescope Side Of Pier" (IMeridianFlipSettings.UseSideOfPier). On (default,
+    // and what a profile.json or a PUT without the key reads): the flip trigger trusts the pier side
+    // the mount reports, so it skips a flip the mount says is already done and the flip checks the
+    // side changed. Off, for a mount whose driver reports the wrong side or derives it from the hour
+    // angle: the flip goes by time alone and the reported side is not compared.
+    bool MeridianUseSideOfPier = true);
 
 /// <summary>
 /// §37.11 autofocus settings — method + sweep params + filter/runtime
@@ -449,7 +502,11 @@ public sealed record PlateSolveSettingsDto(
     bool CenterAfterSlew,
     bool SyncToCoordinates,
     int MaxIterations,
-    double ConvergenceToleranceArcsec);
+    double ConvergenceToleranceArcsec,
+    // #1589 — seconds to wait before trying a failed solve again (NINA's "reattempt delay", which it keeps in
+    // minutes and defaults to 2). 0 = try again at once. Null only on the way in: a PUT from an older app that
+    // has no such key keeps the stored wait, and an older profile.json heals to 0. GET always serves a number.
+    int? RetryDelaySec = null);
 
 /// <summary>
 /// §51 diagnostics-mode picker. Single-enum section; wrapped in a DTO
@@ -461,7 +518,7 @@ public sealed record DiagnosticsModeDto(string Mode);
 
 /// <summary>
 /// §63 PHD2 / guider settings — connection (host/port/profile) +
-/// dithering knobs + per-session calibration policy. The §35 meridian-
+/// dithering knobs. The §35 meridian-
 /// flip re-cal-guider toggle lives in <see cref="SafetyPoliciesDto"/>
 /// (crosses §35/§63 boundary, belongs with the rest of meridian
 /// behavior).
@@ -472,19 +529,23 @@ public sealed record Phd2SettingsDto(
     string Phd2Profile,
     bool DitherEnabled,
     int DitherEveryNFrames,
-    double DitherPixels,
-    double SettlePixels,
+    // The dither size in MAIN-camera pixels (what moves between frames, as PHD2 counts it); the daemon turns it
+    // into guide-camera pixels with both image scales when it dithers (GuidingUnits.DitherGuidePx).
+    double DitherMainPx,
+    // The settle tolerance in arc-seconds; a dither widens it to twice the recent guiding RMS, at most 4″, and
+    // turns it into guide-camera pixels with the guide image scale (GuidingUnits.SettleGuidePx).
+    double SettleArcsec,
     int SettleTimeSec,
     int SettleTimeoutSec,
-    bool ForceCalibrationEachSession,
     // §63.5 guider-engine config — pushed to the guider daemon on connect (guider-e-2). These carry default
     // values so an existing profile.json written before this field set deserializes to the correct PHD2
     // defaults (System.Text.Json uses an optional ctor parameter's default for a missing key) rather than
     // null / 0.0 — otherwise an upgrade would leave aggressiveness at 0 ("never correct") and DecGuideMode null.
     int GuideFocalLength = 0,
     double GuidePixelSize = 0,
+    // PHD2's defaults for its default algorithms: RA Hysteresis 0.7, Dec Resist Switch 1.0 (GuidingUnits).
     double RaAggressiveness = 0.7,
-    double DecAggressiveness = 0.7,
+    double DecAggressiveness = 1.0,
     double MinimumMove = 0.15,
     string DecGuideMode = "auto",
     // §63.17 guider equipment selection — pushed to the daemon inside the §63.5 disconnected window
@@ -532,12 +593,12 @@ public sealed record Phd2SettingsDto(
 /// <c>Binning</c> 0 = auto (§45.4: the tier for the guide camera's frame size, see
 /// <see cref="OpenAstroAra.Server.Services.PolarAlignBinning"/>), 1–4 = the user's override.
 /// <c>TargetToleranceArcmin</c> gates the client's [Done] button (the server reports errors
-/// regardless); <c>SeedRotationDeg</c> is each of the 3-point seed's two RA turns; <c>CheckStepDeg</c> each
-/// of the check stage's two turns; <c>CoarseExposureSeconds</c> the main-camera exposure (the rough step, and every
-/// measurement with <c>Camera</c> = <c>main</c>);
-/// <c>StopTrackingWhenDone</c> whether every end of a run turns tracking off (#2048);
+/// regardless); <c>TurnSpreadDeg</c> is the total RA spread of a measurement's points (the align measurement's and the
+/// verify measurement's alike): two RA turns of half of it each, or three of a third for a check of four points; <c>CoarseExposureSeconds</c> the main-camera exposure (every measurement with
+/// <c>Camera</c> = <c>main</c>);
 /// <c>Camera</c> the camera of the measurement and its live loop (<see cref="PolarAlignCameras"/>, #2082);
-/// <c>FramesPerPoint</c> the frames averaged at each of the measurement's three points (1–5, #2082);
+/// <c>FramesPerPoint</c> the frames averaged at each point of a measurement (1–5, #2082);
+/// <c>EastDirection</c> the way a run's RA turns go (null = by hemisphere, <see cref="PolarAlignEastDirection"/>);
 /// <c>LoopCadenceMs</c> is the live loop's target period (capture+solve time is inside it).
 /// <c>LoopMode</c> is <c>"loop"</c> (re-shoot continuously) or <c>"single"</c> (the adjust phase
 /// waits for <c>POST /equipment/polaralign/capture</c> before each frame). The live loop re-reads
@@ -547,32 +608,30 @@ public sealed record PolarAlignSettingsDto(
     double ExposureSeconds = 1.0,
     int Binning = 0,
     double TargetToleranceArcmin = 1.0,
-    // 10°: each of the seed's two RA turns between its three solves, as NINA's Three Point Polar
-    // Alignment (20° of travel in all from where the scope points). Clamped to 5–30°.
-    double SeedRotationDeg = 10.0,
+    // 60°: the total RA spread of a measurement's points, two turns of 30° (or three of 20° for a check of four) (NINA's
+    // Three Point Polar Alignment spreads 20° in all; a wider spread fits the axis about nine times more surely).
+    // Clamped to 20–90°, and cut further when a turn that wide could lift the counterweight above level.
+    double TurnSpreadDeg = 60.0,
     int LoopCadenceMs = 1000,
     double SettleSeconds = 2.0,
     string LoopMode = PolarAlignLoopModes.Loop,
-    // Check stage: each of the two RA turns between the three solves. Clamped to 5–30°.
-    double CheckStepDeg = 10.0,
-    // Coarse stage: the main-camera exposure (the pole field is sparse; longer than a guide frame).
+    // The main-camera exposure, for a profile whose Camera is main (the pole field is sparse; longer than a guide frame).
     double CoarseExposureSeconds = 3.0,
-    // #2048: there is no use_home any more. Polar Align never sends the mount Home (NINA's start): every run starts
-    // from where the user pointed it, after the confirm step. A use_home key in an older profile.json or PUT body is
-    // an unknown member, which the deserializer ignores.
     // #1971: with a Polar Aligner on the rig, the live stages move its motors after each
     // measurement. Off = the person turns the bolts, as on a rig without one.
     bool PolarAlignerAuto = true,
-    // #2048: NINA's StopTrackingWhenDone, on by default like NINA's ("to not run into pier collisions").
-    // On: every end of a run turns tracking off. Off: a run that finishes (Done, or the check's verdict)
-    // gives back the tracking it found; a Stop or a failure still leaves tracking off.
-    bool StopTrackingWhenDone = true,
     // #2082: the camera of the measurement and its live loop (PolarAlignCameras): the guide camera (the default), or the
-    // main camera with its own solver at CoarseExposureSeconds. A check measures on it too; "Rough first" is always the main.
+    // main camera with its own solver at CoarseExposureSeconds. The verify measurement uses it too.
     string Camera = PolarAlignCameras.Guide,
     // #2082: frames per point of a measurement, the mount still, averaged as unit vectors (their rms scatter is logged).
     // A point scattered over 3″ is retaken once; still over, the result is flagged noisy. Clamped to 1–5.
-    int FramesPerPoint = 3);
+    int FramesPerPoint = 3,
+    // The way a run's two RA turns go (NINA's EastDirection): true = a positive motor rate (east by ASCOM's convention),
+    // false = a negative one (west), null = by the site's hemisphere (east in the north, west in the south).
+    bool? EastDirection = null,
+    // Where a run starts (PolarAlignStartModes): "home" (the mount's Home, tube at the pole) or "here" (wherever the
+    // user pointed it, for a site with no view of the pole). The last start's choice; a start that names none uses it.
+    string StartMode = PolarAlignStartModes.Home);
 
 /// <summary>
 /// #1364 — the guider's settings beyond Tune Guiding (profile section <c>guider_advanced</c>, endpoint
@@ -614,7 +673,13 @@ public sealed record GuiderAdvancedSettingsDto(
     double? DitherScaleFactor = null,
     bool? DitherRaOnly = null,
     string? RaAlgorithm = null,
-    string? DecAlgorithm = null);
+    string? DecAlgorithm = null,
+    // Ara's own, never sent to the guider: the guide camera shows strong fixed-pattern noise, so the Guiding step
+    // keeps dithering in both axes (RA-only dither would let the pattern stack up) even with a one-way Dec mode.
+    bool? GuideCameraFixedPatternNoise = null,
+    // "Ara tunes guiding": between frames Ara may nudge aggressiveness and the guide exposure (GuidingSelfTuner).
+    // Ara's own setting, never sent to the guider. Null = on (the default); false turns it off.
+    bool? AraTunesGuiding = null);
 
 /// <summary>#1264 — Imaging → Unguided (profile section <c>unguided</c>): the knobs behind the
 /// Tracking Probe, the Unguided Exposure Guard and Center After Drift on a rig without a guider.
@@ -662,6 +727,25 @@ public static class PolarAlignCameras {
     /// <summary>The main camera with its own solver and optics, at <see cref="PolarAlignSettingsDto.CoarseExposureSeconds"/>.</summary>
     public const string Main = "main";
     public static bool IsValid(string? camera) => camera is Guide or Main;
+}
+
+/// <summary><see cref="PolarAlignSettingsDto.StartMode"/>: where a polar-align run starts.</summary>
+public static class PolarAlignStartModes {
+    /// <summary>From the mount's Home position (tube at the pole, counterweight down): the default.</summary>
+    public const string Home = "home";
+    /// <summary>From wherever the user pointed the mount at clear sky (NINA's three-point method from any spot): for a
+    /// site with no view of the pole. The run never goes Home; it turns back the way it came.</summary>
+    public const string Here = "here";
+    public static bool IsValid(string? mode) => mode is Home or Here;
+}
+
+/// <summary><see cref="PolarAlignSettingsDto.EastDirection"/>: the way a run's RA turns go.</summary>
+public static class PolarAlignEastDirection {
+    /// <summary>The sign of the RA motor rate a run's turns use: +1 (east by ASCOM's convention) or −1 (west) for
+    /// <paramref name="eastDirection"/>; null is the hemisphere's default, east in the north and west in the south
+    /// (NINA's).</summary>
+    public static double Sign(bool? eastDirection, double latitudeDeg) =>
+        (eastDirection ?? latitudeDeg >= 0) ? 1.0 : -1.0;
 }
 
 /// <summary>§45 live-adjust capture modes (<see cref="PolarAlignSettingsDto.LoopMode"/>).</summary>
@@ -769,6 +853,25 @@ public sealed record DomeSettingsDto(
     bool SynchronizeDuringMountSlew = false,
     int DomeSyncTimeoutSeconds = 120) {
     public static DomeSettingsDto Default { get; } = new();
+}
+
+/// <summary>What the setup wizard asks about the rig that no other section holds. Every field is optional: null = not
+/// set, and Ara does what it did before the field existed. A section of its own, so an app that does not know it never
+/// writes it.</summary>
+/// <param name="SlewSettleSeconds">The wait after a slew before the next frame, 0 to 120 whole seconds. Null = Ara's own
+/// default (5). A meridian flip has its own wait.</param>
+/// <param name="RotatorMinAngleDeg">The lowest mechanical angle the rotator may turn to, -360 to 360. The allowed arc runs
+/// upward from here to <paramref name="RotatorMaxAngleDeg"/> (-170 to 170, 350 to 10) and leaves out at least 2 degrees.
+/// Both set or both null; null = no limits.</param>
+/// <param name="RotatorMaxAngleDeg">The highest mechanical angle the rotator may turn to.</param>
+/// <param name="AlpacaBridgeAddress">Where AlpacaBridge is when a search does not find it: <c>host</c> or
+/// <c>host:port</c> (port 6800 when left out). Null = search only.</param>
+public sealed record RigSetupDto(
+    int? SlewSettleSeconds = null,
+    double? RotatorMinAngleDeg = null,
+    double? RotatorMaxAngleDeg = null,
+    string? AlpacaBridgeAddress = null) {
+    public static RigSetupDto Default { get; } = new();
 }
 
 public sealed record CameraElectronicsDto(

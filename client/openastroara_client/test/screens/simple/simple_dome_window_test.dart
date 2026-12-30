@@ -1,15 +1,22 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/dome_status.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
+import 'package:openastroara/screens/simple/phone_sheet.dart'
+    show PhoneLook, PhoneSwitch;
 import 'package:openastroara/screens/simple/simple_device_windows.dart';
 import 'package:openastroara/screens/simple/simple_shell.dart'
     show SimpleSegment;
 import 'package:openastroara/services/equipment_driver_api.dart';
+import 'package:openastroara/state/equipment/device_command_state.dart';
+import 'package:openastroara/state/equipment/dome_command_state.dart';
 import 'package:openastroara/state/equipment/dome_shutter_state.dart';
 import 'package:openastroara/state/equipment/dome_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
@@ -17,6 +24,8 @@ import 'package:openastroara/state/simple_messages_state.dart';
 import 'package:openastroara/state/simple_mode_state.dart';
 import 'package:openastroara/theme/ara_colors.dart';
 import 'package:openastroara/widgets/status_indicator.dart' show StatusBlink;
+
+import '../../support/refused_answer.dart';
 
 /// A dome that records what it was asked to do.
 class _Dome extends DomeNotifier {
@@ -30,12 +39,23 @@ class _Dome extends DomeNotifier {
   /// The dome refuses the next command.
   bool refuse = false;
 
+  /// What a refused command throws.
+  Object error = StateError('Shutter jammed');
+
+  /// Commands the rig has not answered yet, by name.
+  final held = <String, Completer<void>>{};
+
   @override
   Future<DomeStatus?> build() async => DomeStatus.fromJson(json);
 
+  /// No rig to read again: what [set] reported stays.
+  @override
+  Future<void> refresh([client]) async {}
+
   Future<bool> _call(String name) async {
     calls.add(name);
-    if (refuse) throw StateError('Shutter jammed');
+    await held[name]?.future;
+    if (refuse) throw error;
     return !busy;
   }
 
@@ -122,6 +142,7 @@ Future<(ProviderContainer, _Dome)> _pump(
   _Times? times,
   bool reduceMotion = false,
   double textScale = 1,
+  bool sideways = false,
 }) async {
   await tester.pumpWidget(const SizedBox());
   await tester.pump();
@@ -150,14 +171,19 @@ Future<(ProviderContainer, _Dome)> _pump(
           ),
           child: child!,
         ),
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        localizationsDelegates: appLocalizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(
           body: Align(
             alignment: Alignment.topLeft,
             child: SizedBox(
               width: width,
-              child: SimpleDomeWindow(inSettings: inSettings),
+              child: sideways
+                  ? PhoneLook(
+                      sideways: true,
+                      child: SimpleDomeWindow(inSettings: inSettings),
+                    )
+                  : SimpleDomeWindow(inSettings: inSettings),
             ),
           ),
         ),
@@ -170,14 +196,23 @@ Future<(ProviderContainer, _Dome)> _pump(
 
 Finder _key(String k) => find.byKey(Key('simple-dome-$k'));
 
+/// The Follows the mount switch, with its state in a word beside it.
+Finder get _follow => find.ancestor(
+  of: _key('follow-switch'),
+  matching: find.byType(PhoneSwitch),
+);
+
 void main() {
   testWidgets(
     'the dome from the front and from above, its azimuth, and the shutter as segments',
     (tester) async {
       final (_, dome) = await _pump(tester, _wire());
-      expect(find.text('Dome · ScopeDome'), findsOneWidget);
-      expect(tester.getSize(_key('front')), const Size.square(150));
-      expect(tester.getSize(_key('dial')), const Size.square(150));
+      expect(
+        tester.getSize(_key('front')),
+        const Size.square(144),
+        reason: 'each half of the card',
+      );
+      expect(tester.getSize(_key('dial')), const Size.square(144));
       expect(
         tester.getCenter(_key('dial')).dx,
         lessThan(tester.getCenter(_key('front')).dx),
@@ -191,12 +226,20 @@ void main() {
       );
       await tester.tap(_key('shutter-open'));
       await tester.pump();
+      await tester.tap(_key('park'), warnIfMissed: false);
+      await tester.pump();
+      expect(dome.calls, ['open'], reason: 'one move at a time, from the tap');
+      dome.set(_wire(open: true));
+      await tester.pump();
       await tester.tap(_key('park'));
+      await tester.pump();
+      dome.set(_wire(open: true, parked: true));
       await tester.pump();
       await tester.tap(_key('home'));
       await tester.pump();
       expect(dome.calls, ['open', 'park', 'home']);
-      await tester.pump(const Duration(seconds: 4)); // the ask's timer
+      dome.set(_wire(open: true, home: true));
+      await tester.pump();
     },
   );
 
@@ -262,7 +305,7 @@ void main() {
       await tester.tap(_key('shutter-open'));
       await tester.pump();
       expect(dome.calls, ['open']);
-      await tester.pump(const Duration(seconds: 4)); // the ask's timer
+      await tester.pump(const Duration(seconds: 4)); // the move's 3 s check
     },
   );
 
@@ -299,6 +342,35 @@ void main() {
       (SimpleMessageKind.error, "Couldn't move the dome"),
     );
   });
+
+  testWidgets(
+    'a command the rig refuses because no dome is connected says so in a pill (#2366)',
+    (tester) async {
+      for (final (runtime, key) in [
+        ('idle', 'shutter-open'),
+        ('idle', 'park'),
+        ('idle', 'home'),
+        ('idle', 'follow-on'),
+        ('shutter_moving', 'stop'),
+      ]) {
+        final (c, dome) = await _pump(
+          tester,
+          _wire(runtime: runtime, rotates: runtime == 'idle'),
+        );
+        dome
+          ..refuse = true
+          ..error = refusedAnswer('dome-not-connected');
+        await tester.tap(_key(key));
+        await tester.pump();
+        expect(dome.calls, hasLength(1), reason: key);
+        expect(
+          c.read(simpleMessagesProvider).single.detail,
+          'No dome is connected. Connect it, then try again.',
+          reason: key,
+        );
+      }
+    },
+  );
 
   testWidgets(
     'a tap dropped while the last command runs says so in a pill, once',
@@ -348,7 +420,7 @@ void main() {
     await tester.tap(_key('hub'));
     await tester.pump();
     expect(moving.calls, ['abort']);
-    await tester.pump(const Duration(seconds: 4)); // the ask's timer
+    await tester.pump(const Duration(seconds: 4)); // the move's 3 s check
   });
 
   testWidgets(
@@ -367,7 +439,7 @@ void main() {
       await tester.pump();
       expect(dome.calls, ['slew 90']);
       expect(find.text('→ 90°'), findsNothing, reason: 'spent');
-      await tester.pump(const Duration(seconds: 4)); // the ask's timer
+      await tester.pump(const Duration(seconds: 4)); // the move's 3 s check
     },
   );
 
@@ -477,7 +549,9 @@ void main() {
   ) async {
     final (_, dome) = await _pump(tester, _wire(), reduceMotion: true);
     await tester.tap(_key('shutter-open'));
+    await tester.pump();
     await tester.pump(const Duration(seconds: 1)); // the tap's ripple ends
+    await tester.pump(const Duration(seconds: 1)); // and Stop's fade to live
     // Whatever else animates (none of it the drawing) stays as it was.
     final before = tester.binding.transientCallbackCount;
     dome.set(_wire(runtime: 'shutter_moving'));
@@ -520,7 +594,7 @@ void main() {
     await tester.tap(find.text('Change anyway'));
     await tester.pump();
     expect(dome.calls, ['slew 180']);
-    await tester.pump(const Duration(seconds: 4)); // the ask's timer
+    await tester.pump(const Duration(seconds: 4)); // the move's 3 s check
   });
 
   testWidgets(
@@ -583,6 +657,22 @@ void main() {
     }
   });
 
+  testWidgets("a roll-off roof's Stop is red while the roof moves", (
+    tester,
+  ) async {
+    for (final sideways in [false, true]) {
+      await _pump(
+        tester,
+        _wire(rotates: false, runtime: 'shutter_moving'),
+        width: sideways ? 700 : 328,
+        sideways: sideways,
+      );
+      final stop = tester.widget<SimpleWindowButton>(_key('stop'));
+      expect(stop.fill, AraColors.emergencyStop, reason: 'sideways: $sideways');
+      expect(stop.onTap, isNotNull);
+    }
+  });
+
   testWidgets('a shutter move Ara didn\'t ask for is drawn but not timed', (
     tester,
   ) async {
@@ -635,7 +725,7 @@ void main() {
       await tester.tap(_key('shutter-closed'));
       await tester.pump();
       expect(dome.calls, ['close']);
-      await tester.pump(const Duration(seconds: 4)); // the ask's timer
+      await tester.pump(const Duration(seconds: 4)); // the move's 3 s check
     },
   );
 
@@ -655,13 +745,117 @@ void main() {
     dome.set(_wire(runtime: 'parked', parked: true));
     await tester.pump();
     expect(find.text('Parking…'), findsNothing);
-    expect(c.read(simpleDomeAskProvider), isNull);
+    expect(c.read(domeCommandProvider).phase, DeviceCommandPhase.landed);
+    expect(c.read(simpleMessagesProvider), isEmpty);
+  });
+
+  testWidgets('a dome that never moves says so in a pill after 3 s', (
+    tester,
+  ) async {
+    final (c, _) = await _pump(tester, _wire());
     await tester.tap(_key('home'));
     await tester.pump();
     expect(find.text('Finding home…'), findsOneWidget);
-    // Already home: nothing moves, so the ask goes after a few seconds.
     await tester.pump(const Duration(seconds: 4));
     expect(find.text('Finding home…'), findsNothing);
+    final pill = c.read(simpleMessagesProvider).single;
+    expect(
+      (pill.kind, pill.title),
+      (SimpleMessageKind.error, "Couldn't move the dome"),
+    );
+    expect(
+      tester.widget<SimpleWindowButton>(_key('home')).onTap,
+      isNotNull,
+      reason: 'and it can be asked again',
+    );
+  });
+
+  testWidgets('a dome that never moves says so with its window closed too', (
+    tester,
+  ) async {
+    final (c, _) = await _pump(tester, _wire());
+    await tester.tap(_key('park'));
+    await tester.pump();
+    await tester.pumpWidget(
+      UncontrolledProviderScope(container: c, child: const SizedBox()),
+    );
+    await tester.pump(const Duration(seconds: 4));
+    expect(c.read(simpleMessagesProvider).map((m) => m.title), [
+      "Couldn't move the dome",
+    ]);
+  });
+
+  testWidgets('a move under way still shows when the window opens again', (
+    tester,
+  ) async {
+    final (c, dome) = await _pump(tester, _wire());
+    await tester.tap(_key('park'));
+    await tester.pump();
+    dome.set(_wire(runtime: 'slewing', azimuth: 100));
+    await tester.pumpWidget(
+      UncontrolledProviderScope(container: c, child: const SizedBox()),
+    );
+    await tester.pump(const Duration(seconds: 90));
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: c,
+        child: MaterialApp(
+          localizationsDelegates: appLocalizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: const Scaffold(body: SimpleDomeWindow(inSettings: false)),
+        ),
+      ),
+    );
+    expect(find.text('Parking…'), findsOneWidget);
+    expect(tester.widget<SimpleWindowButton>(_key('park')).onTap, isNull);
+    dome.set(_wire(runtime: 'parked', parked: true));
+    await tester.pump();
+    expect(find.text('Parking…'), findsNothing);
+  });
+
+  testWidgets('a question nobody answered goes with its window', (
+    tester,
+  ) async {
+    final (c, dome) = await _pump(
+      tester,
+      _wire(),
+      planRunning: true,
+      width: 600,
+    );
+    await tester.pump(); // the run state arrives
+    await tester.tap(_key('park'));
+    await tester.pump();
+    expect(find.textContaining('A plan is running'), findsOneWidget);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(container: c, child: const SizedBox()),
+    );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: c,
+        child: MaterialApp(
+          localizationsDelegates: appLocalizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: const Scaffold(body: SimpleDomeWindow(inSettings: false)),
+        ),
+      ),
+    );
+    expect(find.textContaining('A plan is running'), findsNothing);
+    expect(tester.widget<SimpleWindowButton>(_key('park')).onTap, isNotNull);
+    expect(dome.calls, isEmpty);
+  });
+
+  testWidgets('Stop is there from the tap, and ends the move with no pill', (
+    tester,
+  ) async {
+    final (c, dome) = await _pump(tester, _wire());
+    await tester.tap(_key('park'));
+    await tester.pump();
+    await tester.tap(_key('hub'));
+    await tester.pump();
+    expect(dome.calls, ['park', 'abort']);
+    expect(find.text('Parking…'), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    expect(c.read(simpleMessagesProvider), isEmpty);
   });
 
   testWidgets('a turn reads Turning to 90°…', (tester) async {
@@ -740,25 +934,24 @@ void main() {
   ) async {
     await _pump(tester, _wire());
     expect(find.text('Follows the mount'), findsOneWidget);
-    expect(_key('follow-on'), findsOneWidget);
-    expect(_key('follow-off'), findsOneWidget);
+    expect(_follow, findsOneWidget);
 
     await _pump(tester, _wire(rotates: false, azimuth: null));
     expect(find.text('Follows the mount'), findsNothing);
-    expect(_key('follow-on'), findsNothing);
+    expect(_follow, findsNothing);
   });
 
-  testWidgets('each Follows the mount segment sends the follow command', (
+  testWidgets('the Follows the mount switch sends the follow command', (
     tester,
   ) async {
     final (_, dome) = await _pump(tester, _wire());
-    expect(tester.widget<SimpleSegment>(_key('follow-off')).selected, isTrue);
-    await tester.tap(_key('follow-on'));
+    expect(tester.widget<PhoneSwitch>(_follow).on, isFalse);
+    await tester.tap(_key('follow-switch'));
     await tester.pump();
     dome.set(_wire(following: true));
     await tester.pump();
-    expect(tester.widget<SimpleSegment>(_key('follow-on')).selected, isTrue);
-    await tester.tap(_key('follow-off'));
+    expect(tester.widget<PhoneSwitch>(_follow).on, isTrue);
+    await tester.tap(_key('follow-switch'));
     await tester.pump();
     expect(dome.calls, ['follow on', 'follow off']);
   });
@@ -792,16 +985,16 @@ void main() {
       expect(pills.map((m) => m.title), [
         'The dome no longer follows the mount',
       ]);
-      await tester.pump(const Duration(seconds: 4)); // the ask's timer
 
       // The daemon turned it off with the move: a later Home says nothing more.
-      dome.set(_wire());
+      dome.set(_wire(parked: true));
       await tester.pump();
       await tester.tap(_key('home'));
       await tester.pump();
       expect(dome.calls, ['park', 'home']);
       pills = c.read(simpleMessagesProvider);
       expect(pills, hasLength(1), reason: 'once, not on every move');
+      dome.set(_wire(home: true));
       await tester.pump(const Duration(seconds: 11));
     },
   );
@@ -847,6 +1040,30 @@ void main() {
     await tester.pump(const Duration(seconds: 11));
   });
 
+  testWidgets('a Stop before the move is answered says once that following is '
+      'off, whichever the rig answers first', (tester) async {
+    for (final order in [
+      ['park', 'abort'],
+      ['abort', 'park'],
+    ]) {
+      final (c, dome) = await _pump(tester, _wire(following: true));
+      dome.held.addAll({for (final name in order) name: Completer<void>()});
+      await tester.tap(_key('park'));
+      await tester.pump();
+      await tester.tap(_key('hub'));
+      await tester.pump();
+      expect(dome.calls, ['park', 'abort']);
+      for (final name in order) {
+        dome.held[name]!.complete();
+        await tester.pump();
+      }
+      expect(c.read(simpleMessagesProvider).map((m) => m.title), [
+        'The dome no longer follows the mount',
+      ], reason: '${order.first} answered first');
+      await tester.pump(const Duration(seconds: 11));
+    }
+  });
+
   testWidgets('the follower turning the dome reads Following the mount…, '
       'blinking green', (tester) async {
     await _pump(tester, _wire(runtime: 'slewing', following: true));
@@ -869,21 +1086,13 @@ void main() {
       'word and the state', (tester) async {
     final handle = tester.ensureSemantics();
     await _pump(tester, _wire(following: true));
-    final on = tester.getSemantics(_key('follow-on'));
-    final off = tester.getSemantics(_key('follow-off'));
-    expect(on.label, contains('Follows the mount'));
-    expect(on.label, contains('On'));
-    expect(off.label, contains('Follows the mount'));
-    expect(off.label, contains('Off'));
     expect(
-      tester.getSemantics(_key('follow-on')),
-      matchesSemantics(
-        label: 'Follows the mount\nOn',
-        isButton: true,
-        isSelected: true,
-        isEnabled: true,
-        hasEnabledState: true,
-        hasSelectedState: true,
+      tester.getSemantics(_follow),
+      isSemantics(
+        label: 'Follows the mount',
+        value: 'On',
+        isToggled: true,
+        hasTapAction: true,
       ),
     );
     handle.dispose();

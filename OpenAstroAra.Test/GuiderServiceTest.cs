@@ -15,6 +15,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using NUnit.Framework;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
 using System;
@@ -36,7 +37,7 @@ namespace OpenAstroAra.Test {
 
         // These tests never trigger a connection drop, so recovery is wired but never runs — inert
         // mocks suffice. The recovery decision tree itself is covered by GuiderRecoveryCoordinatorTest.
-        private static GuiderRecoveryCoordinator NewRecovery() =>
+        internal static GuiderRecoveryCoordinator NewRecovery() =>
             new(Mock.Of<IGuiderProcessSupervisor>(),
                 Mock.Of<INotificationService>(),
                 Mock.Of<IDiagnosticsService>(),
@@ -114,10 +115,10 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        public void Mediator_GetInfo_reports_disconnected_before_connect() {
+        public void The_reading_and_the_status_say_not_connected_before_a_connect() {
             using var svc = NewService();
-            // GuiderService also serves IGuiderMediator (§63 guider-c); GetInfo is the mediator member.
-            Assert.That(svc.GetInfo().Connected, Is.False);
+            Assert.That(svc.GetReading(), Is.EqualTo(new GuiderReading(false)));
+            Assert.That(svc.GetStatus().Connected, Is.False);
         }
 
         [Test]
@@ -126,7 +127,7 @@ namespace OpenAstroAra.Test {
             using var svc = NewService();
             var stopped = 0;
             await svc.Custody.TakeAsync(CameraUse.LiveView, svc, _ => { stopped++; return System.Threading.Tasks.Task.CompletedTask; }, CancellationToken.None);
-            Assert.That(await svc.StartGuiding(false, null!, CancellationToken.None), Is.False);
+            Assert.That(await svc.StartGuidingAsync(false, null!, CancellationToken.None).Guides(), Is.False);
             Assert.That(stopped, Is.Zero);
         }
 
@@ -167,34 +168,23 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        public async System.Threading.Tasks.Task Mediator_guide_ops_are_noop_false_when_not_connected() {
+        public async System.Threading.Tasks.Task Every_command_of_the_role_is_refused_with_the_cause_when_the_guider_is_not_connected() {
             using var svc = NewService();
-            // Unlike the REST StartGuidingAsync (which throws), the mediator path returns false so the
-            // sequencer's attempt policy handles a not-connected guider gracefully.
-            Assert.That(await svc.StartGuiding(false, null!, CancellationToken.None), Is.False);
-            Assert.That(await svc.StopGuiding(CancellationToken.None), Is.False);
-            Assert.That(await svc.Dither(CancellationToken.None), Is.False);
-        }
-
-        // ── §63.6 guider-e-4b-2: dark-library build dispatch ──
-
-        [Test]
-        public void BuildDarkLibraryAsync_when_not_connected_throws_InvalidOperation() {
-            using var svc = NewService();
-            // A valid request still can't be accepted with no guider connected.
-            Assert.Throws<InvalidOperationException>(
-                () => { _ = svc.BuildDarkLibraryAsync(new BuildDarkLibraryRequestDto(FrameCount: 5), null, CancellationToken.None); });
-        }
-
-        [Test]
-        public void BuildDarkLibraryAsync_validates_before_the_connection_check() {
-            using var svc = NewService();
-            // Validation runs first, so a bad request surfaces as ArgumentException even while disconnected
-            // (a 400, not a 409) — the endpoint relies on this ordering.
-            Assert.Throws<ArgumentOutOfRangeException>(
-                () => { _ = svc.BuildDarkLibraryAsync(new BuildDarkLibraryRequestDto(FrameCount: 0), null, CancellationToken.None); });
-            Assert.Throws<ArgumentException>(
-                () => { _ = svc.BuildDarkLibraryAsync(new BuildDarkLibraryRequestDto(MinExposureMs: 5000, MaxExposureMs: 1000), null, CancellationToken.None); });
+            var progress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+            foreach (var command in new Func<Task>[] {
+                () => svc.StartGuidingAsync(false, progress, CancellationToken.None),
+                () => svc.StartGuidingAsync(true, progress, CancellationToken.None),
+                () => svc.StartGuidingCalibratedTonightAsync(progress, CancellationToken.None),
+                () => svc.RecalibrateAndGuideAsync(progress, CancellationToken.None),
+                () => svc.StopGuidingAsync(CancellationToken.None),
+                () => svc.DitherAsync(CancellationToken.None),
+                () => svc.AutoSelectGuideStarAsync(CancellationToken.None),
+                () => svc.SetFlipReversesDecAsync(true, CancellationToken.None),
+            }) {
+                await Assert.ThatAsync(command, Throws.InstanceOf<EquipmentRefusedException>()
+                    .With.Property(nameof(EquipmentRefusedException.Cause)).EqualTo(EquipmentRefusalCause.NotConnected)
+                    .And.Message.EqualTo("the guider is not connected"));
+            }
         }
 
         [Test]
@@ -240,7 +230,60 @@ namespace OpenAstroAra.Test {
                 NullLogger<GuiderService>.Instance, supervisor.Object);
             var accepted = await svc.RestartGuiderAsync("idem-r", CancellationToken.None);
             Assert.That(accepted.OperationType, Is.EqualTo("guider.restart"));
-            supervisor.Verify(s => s.RequestRestart(), Times.Once);
+            supervisor.Verify(s => s.RequestRestartAsync(It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [Test]
+        public async System.Threading.Tasks.Task RestartGuiderAsync_answers_at_once_and_tells_the_user_when_the_restart_is_refused() {
+            // #1185: the app got its 202 and nothing else, though systemd had said no.
+            var systemd = new System.Threading.Tasks.TaskCompletionSource<GuiderUnitAnswer>();
+            var supervisor = new Mock<IGuiderProcessSupervisor>();
+            supervisor.Setup(s => s.RequestRestartAsync(It.IsAny<CancellationToken>())).Returns(systemd.Task);
+            var posted = new System.Threading.Tasks.TaskCompletionSource<NotificationDto>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            var notifications = new Mock<INotificationService>();
+            notifications.Setup(n => n.CreateAsync(It.IsAny<NotificationDto>(), It.IsAny<CancellationToken>()))
+                .Callback<NotificationDto, CancellationToken>((n, _) => posted.SetResult(n))
+                .Returns(System.Threading.Tasks.Task.CompletedTask);
+            using var svc = new GuiderService(new HeadlessProfileService(), NewRecovery(),
+                NullLogger<GuiderService>.Instance, supervisor.Object, notifications: notifications.Object);
+
+            await svc.RestartGuiderAsync("idem-r", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(posted.Task.IsCompleted, Is.False, "systemd has not answered yet");
+
+            systemd.SetResult(new GuiderUnitAnswer(GuiderUnitRefusal.NotAllowed, "Access denied"));
+            var notice = await posted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Multiple(() => {
+                Assert.That(notice.Title, Is.EqualTo("Guider not restarted"));
+                Assert.That(notice.Message, Is.EqualTo("Ara was not allowed to restart the guider. Restart the rig's computer instead."));
+                Assert.That(notice.Severity, Is.EqualTo(NotificationSeverity.Warning));
+                Assert.That(notice.RelatedEntityId, Is.Null, "under guider.link it would take the place of an open guider alarm");
+            });
+        }
+
+        [Test]
+        public async System.Threading.Tasks.Task RestartGuiderAsync_gives_the_reason_when_the_restart_failed() {
+            // The guider package is only recommended, so a rig can be without it: restarting the computer does not help.
+            var supervisor = new Mock<IGuiderProcessSupervisor>();
+            supervisor.Setup(s => s.RequestRestartAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GuiderUnitAnswer(GuiderUnitRefusal.Failed, "Failed to restart openastro-guider.service: Unit openastro-guider.service not found."));
+            var notifications = new Mock<INotificationService>();
+            using var svc = new GuiderService(new HeadlessProfileService(), NewRecovery(),
+                NullLogger<GuiderService>.Instance, supervisor.Object, notifications: notifications.Object);
+
+            await svc.RestartGuiderAsync(null, CancellationToken.None);
+
+            notifications.Verify(n => n.CreateAsync(It.Is<NotificationDto>(d => d.Title == "Guider not restarted"
+                && d.Message == "Ara could not restart the guider. systemd said: Failed to restart openastro-guider.service: Unit openastro-guider.service not found."),
+                It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [Test]
+        public async System.Threading.Tasks.Task RestartGuiderAsync_says_nothing_when_the_restart_is_not_refused() {
+            var notifications = new Mock<INotificationService>();
+            using var svc = new GuiderService(new HeadlessProfileService(), NewRecovery(),
+                NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>(), notifications: notifications.Object);
+            await svc.RestartGuiderAsync(null, CancellationToken.None);
+            notifications.VerifyNoOtherCalls();
         }
 
         [Test]

@@ -11,6 +11,7 @@
 */
 
 #endregion "copyright"
+using Microsoft.Extensions.Logging;
 using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Server.Contracts;
@@ -86,6 +87,47 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
+        public async Task A_stop_with_no_check_running_blames_none_although_the_budget_is_spent() {
+            // #1901 — rig, 2026-12-17: an open app's socket had used up the 30 s, and the log named this service.
+            var log = new Mock<ILogger<DewFormationAdvisor>>();
+            log.Setup(l => l.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
+            using var advisor = new DewFormationAdvisor(Mock.Of<IObservingConditionsService>(), new ImageHistoryService(),
+                Mock.Of<IDiagnosticsService>(), Mock.Of<INotificationService>(), log.Object);
+            await advisor.StartAsync(CancellationToken.None);
+
+            await advisor.StopAsync(new CancellationToken(canceled: true));
+
+            Assert.That(log.Invocations.Count(i => i.Method.Name == nameof(ILogger.Log)), Is.Zero);
+        }
+
+        [Test]
+        public async Task A_timer_tick_that_runs_after_the_shutdown_throws_nothing() {
+            // On a busy machine the last tick can run when the advisor is disposed already. An exception out of a timer
+            // ends the process: the daemon died with SIGABRT at its shutdown.
+            var advisor = new DewFormationAdvisor(Mock.Of<IObservingConditionsService>(), new ImageHistoryService(), null, null);
+            await advisor.StartAsync(CancellationToken.None);
+            await advisor.StopAsync(CancellationToken.None);
+            advisor.Dispose();
+
+            Assert.DoesNotThrow(advisor.OnTimer);
+        }
+
+        [Test]
+        public async Task A_check_that_ignores_its_token_holds_the_stop_only_for_the_stop_wait() {
+            var hang = new TaskCompletionSource<ObservingConditionsDto?>();
+            var weather = new Mock<IObservingConditionsService>();
+            weather.Setup(w => w.GetAsync(It.IsAny<CancellationToken>())).Returns(hang.Task);
+            using var advisor = new DewFormationAdvisor(weather.Object, new ImageHistoryService(), Mock.Of<IDiagnosticsService>(), Mock.Of<INotificationService>()) {
+                StopWait = TimeSpan.FromMilliseconds(20),
+            };
+            var tick = advisor.CheckOnceAsync(CancellationToken.None); // holds the gate: GetAsync has been asked when this returns
+
+            await advisor.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            hang.SetResult(null);
+            await tick;
+        }
+
+        [Test]
         public async Task One_episode_opens_the_diagnostic_and_posts_once_then_clears_when_the_pattern_breaks() {
             var weather = new Mock<IObservingConditionsService>();
             var dto = new ObservingConditionsDto("w", "Station", EquipmentConnectionState.Connected, 8.0, 97, 7.6, null, null, null, null, null, null, true, "now");
@@ -102,7 +144,8 @@ namespace OpenAstroAra.Test {
             diagnostics.Verify(d => d.CreateEventAsync(It.Is<DiagnosticEventDto>(e => e.EventType == "dew_formation" && e.Severity == DiagnosticHealth.Yellow),
                 It.IsAny<string?>(), false, It.IsAny<CancellationToken>()), Times.Once);
             notifications.Verify(n => n.CreateAsync(It.Is<NotificationDto>(x => x.Title == "Dew formation suspected" && x.Severity == NotificationSeverity.Warning
-                && x.Category == NotificationCategory.Equipment && x.Message.Contains("Wipe the optics")), It.IsAny<CancellationToken>()), Times.Once);
+                && x.Category == NotificationCategory.Equipment && x.Message.Contains("Wipe the optics")
+                && x.RelatedEntityType == "condition" && x.RelatedEntityId == "dew_formation"), It.IsAny<CancellationToken>()), Times.Once);
             diagnostics.Verify(d => d.ClearOpenEventsByTypeAsync(It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Never);
 
             dto = dto with { HumidityPct = 70 }; // the air dried out

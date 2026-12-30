@@ -15,11 +15,11 @@
 using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Equipment.MyCamera;
 using OpenAstroAra.Equipment.Equipment.MyTelescope;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Equipment.Model;
 using OpenAstroAra.Sequencer.Conditions;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.Container;
 using OpenAstroAra.Sequencer.SequenceItem;
 using OpenAstroAra.Sequencer.SequenceItem.Imaging;
@@ -94,9 +94,9 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public async Task The_exposure_hands_the_target_name_to_the_capture() {
-            var camera = new Mock<ICameraMediator>();
-            camera.Setup(c => c.GetInfo()).Returns(new CameraInfo { Connected = true }); // Validate() runs on attach
-            var imaging = new Mock<IImagingMediator>();
+            var camera = new Mock<ICameraRole>();
+            camera.Setup(c => c.GetReading()).Returns(new CameraReading(true)); // Validate() runs on attach
+            var imaging = new Mock<IImagingRole>();
             var (_, exposure, _) = ClientBuiltTree(new TakeExposure(camera.Object, imaging.Object));
 
             await exposure.Execute(new Progress<ApplicationStatus>(), CancellationToken.None);
@@ -145,7 +145,7 @@ namespace OpenAstroAra.Test {
                 profile.SetupGet(p => p.ActiveProfile.PlateSolveSettings).Returns(settings.Object);
                 var mount = new Mock<ITelescopeMediator>();
                 mount.Setup(m => m.GetInfo()).Returns(new TelescopeInfo { Connected = true });
-                var slew = new Slew(mount.Object, Mock.Of<IGuiderMediator>(), profile.Object) { Center = center };
+                var slew = new Slew(mount.Object, Mock.Of<IGuiderRole>(), profile.Object) { Center = center };
                 var target = new SequentialContainer { Name = "NGC 7000" };
                 target.Add((AboveHorizonCondition)HeadlessSequencerFactory.WithDefaults().GetCondition<AboveHorizonCondition>().Clone());
                 target.Add(slew);
@@ -206,6 +206,22 @@ namespace OpenAstroAra.Test {
                 Assert.That(SequencerService.DescribeLeaf(Step<OpenAstroAra.Sequencer.SequenceItem.Telescope.ParkScope>()), Is.EqualTo("Parking the mount"));
                 Assert.That(SequencerService.DescribeLeaf(Step<OpenAstroAra.Sequencer.SequenceItem.Telescope.SetTracking>()), Is.EqualTo("Starting tracking"));
                 Assert.That(SequencerService.DescribeLeaf(Step<OpenAstroAra.Sequencer.SequenceItem.Camera.WarmCamera>()), Is.EqualTo("Warming the camera"));
+            });
+        }
+
+        [Test]
+        public void The_steps_that_point_for_sky_flats_read_in_plain_words() {
+            var factory = HeadlessSequencerFactory.WithDefaults();
+            T Step<T>() where T : class, ISequenceItem => (T)factory.Items.OfType<T>().First().Clone();
+            var point = Step<OpenAstroAra.Sequencer.SequenceItem.Telescope.SlewScopeToAltAz>();
+            point.Coordinates.AzDegrees = 90;
+            point.Coordinates.AltDegrees = 75;
+            var tracking = Step<OpenAstroAra.Sequencer.SequenceItem.Telescope.SetTracking>();
+            tracking.TrackingMode = OpenAstroAra.Equipment.Interfaces.TrackingMode.Stopped;
+
+            Assert.Multiple(() => {
+                Assert.That(SequencerService.DescribeLeaf(point), Is.EqualTo("Pointing the telescope 75° up, at azimuth 90°"));
+                Assert.That(SequencerService.DescribeLeaf(tracking), Is.EqualTo("Stopping tracking"));
             });
         }
 

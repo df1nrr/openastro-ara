@@ -1,6 +1,7 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../l10n/l10n.dart';
 import '../../../models/equipment_device_status.dart';
 import '../../../models/weather_status.dart';
 import '../../../state/equipment/weather_state.dart';
@@ -8,11 +9,12 @@ import '../../../state/settings/equipment_connection_state.dart';
 import '../../../state/settings/safety_policies_state.dart';
 import '../../../theme/ara_colors.dart';
 import '../../../state/settings/site_settings_state.dart';
-import '../../../util/tonight_sky_local.dart'
+import '../../../util/sky_tonight.dart'
     show moonPhase, sqmDerived, sunMoonAltitudeDeg;
 import '../../../widgets/equipment/equipment_connection_card.dart';
 import '../../../widgets/equipment/equipment_time_format.dart';
 import '../../../widgets/settings/auto_connect_row.dart';
+import '../../../widgets/settings/section_load_state.dart';
 import '../../../widgets/settings/settings_row.dart';
 
 /// §37.4 Weather (ObservingConditions) panel. Shows the connected device's live
@@ -24,20 +26,19 @@ class EquipmentWeatherPanel extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final status = ref.watch(weatherProvider);
-    // Read only: the rig's copy once it loads (ADR 0015), the defaults until.
-    final policies =
-        ref.watch(safetyPoliciesProvider).value ?? const SafetyPolicies();
+    // Read only: the rig's copy once it loads (ADR 0015); not loaded until.
+    final policies = ref.watch(safetyPoliciesProvider).value;
     final notifier = ref.read(weatherProvider.notifier);
 
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const SettingsSectionHeader('Connection'),
+        SettingsSectionHeader(context.l10n.wizardReviewSecConnection),
         EquipmentConnectionCard<WeatherStatus>(
           status: status,
           deviceType: EquipmentDeviceType.weather,
-          deviceTypeLabel: 'weather station',
-          emptyLabel: 'No weather station connected.',
+          deviceTypeLabel: context.l10n.equipmentTypeWord('weather'),
+          emptyLabel: context.l10n.equipmentNone('weather'),
           onConnect: notifier.connect,
           onDisconnect: notifier.disconnect,
           onReconnect: notifier.reconnect,
@@ -46,34 +47,40 @@ class EquipmentWeatherPanel extends ConsumerWidget {
           connectedBody: (context, s) => _WeatherBody(status: s),
         ),
         AutoConnectRow(EquipmentDeviceType.weather),
-        const SettingsSectionHeader('Thresholds'),
-        // Live values from the §35 safety policies — the ONE place they are
-        // configured. Shown read-only here so this panel can never disagree
-        // with what actually parks the rig.
-        SettingsRow(
-          label: 'Weather triggers safety',
-          helpKey: 'eq.weather.triggers_safety',
-          value: policies.weatherTriggersEnabled ? 'On' : 'Off',
-          hint: 'Edit in Settings → Safety → Policies',
-        ),
-        SettingsRow(
-          label: 'Wind speed max (km/h)',
-          helpKey: 'eq.weather.wind_max',
-          value: policies.maxWindKmh.toString(),
-          hint: 'Edit in Settings → Safety → Policies',
-        ),
-        SettingsRow(
-          label: 'Humidity max (%)',
-          helpKey: 'eq.weather.humidity_max',
-          value: policies.maxHumidityPct.toString(),
-          hint: 'Edit in Settings → Safety → Policies',
-        ),
-        SettingsRow(
-          label: 'Dew-point margin (°C)',
-          helpKey: 'eq.weather.dewpoint_margin',
-          value: policies.minDewDeltaC.toString(),
-          hint: 'Edit in Settings → Safety → Policies',
-        ),
+        SettingsSectionHeader(context.l10n.weatherPanelThresholds),
+        if (policies == null)
+          SectionNotLoadedRows(safetyPoliciesProvider)
+        else ...[
+          // Live values from the §35 safety policies — the ONE place they are
+          // configured. Shown read-only here so this panel can never disagree
+          // with what actually parks the rig.
+          SettingsRow(
+            label: context.l10n.weatherPanelTriggers,
+            helpKey: 'eq.weather.triggers_safety',
+            value: policies.weatherTriggersEnabled
+                ? context.l10n.deviceOn
+                : context.l10n.deviceOff,
+            hint: context.l10n.equipmentEditStopRules,
+          ),
+          SettingsRow(
+            label: context.l10n.weatherPanelWindMax,
+            helpKey: 'eq.weather.wind_max',
+            value: context.l10n.decimalSign(policies.maxWindKmh.toString()),
+            hint: context.l10n.equipmentEditStopRules,
+          ),
+          SettingsRow(
+            label: context.l10n.weatherPanelHumidityMax,
+            helpKey: 'eq.weather.humidity_max',
+            value: context.l10n.decimalSign(policies.maxHumidityPct.toString()),
+            hint: context.l10n.equipmentEditStopRules,
+          ),
+          SettingsRow(
+            label: context.l10n.weatherPanelDewMargin,
+            helpKey: 'eq.weather.dewpoint_margin',
+            value: context.l10n.decimalSign(policies.minDewDeltaC.toString()),
+            hint: context.l10n.equipmentEditStopRules,
+          ),
+        ],
       ],
     );
   }
@@ -89,29 +96,30 @@ class _WeatherBody extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     // While connecting the readings are the daemon default (transient); an `error`
     // sub-state is a failed read, not "no sensors" — surface it distinctly.
-    if (status.isConnecting) return const Text('Reading…');
+    if (status.isConnecting) return Text(context.l10n.domePanelReadingSettings);
     if (status.connectionState == EquipmentConnectionState.error) {
-      return const Row(
+      return Row(
         children: [
-          Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
-          SizedBox(width: 8),
-          Expanded(child: Text('Sensor read failed — check the device.')),
+          const Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
+          const SizedBox(width: 8),
+          Expanded(child: Text(context.l10n.deviceSensorReadFailed)),
         ],
       );
     }
 
+    final l10n = context.l10n;
     final rows = <Widget?>[
-      _sensor('Temperature', status.temperatureC, '°C'),
-      _sensor('Humidity', status.humidityPct, '%'),
-      _sensor('Dew point', status.dewPointC, '°C'),
-      _sensor('Pressure', status.pressureHpa, ' hPa'),
-      _sensor('Cloud cover', status.cloudCoverPct, '%'),
-      _sensor('Wind speed', status.windSpeedMs, ' m/s'),
-      _sensor('Wind gust', status.windGustMs, ' m/s'),
-      _sensor('Wind direction', status.windDirectionDeg, '°'),
-      _sensor('Rain rate', status.rainRate, ' mm/h'),
-      _sensor('Sky quality (SQM)', status.skyQualityMagArcsec2, ' mag/arcsec²'),
-      _sensor('SQM sensor temp', status.skyTemperatureC, '°C'),
+      _sensor(l10n, l10n.deviceTemperature, status.temperatureC, '°C'),
+      _sensor(l10n, l10n.deviceHumidity, status.humidityPct, '%'),
+      _sensor(l10n, l10n.deviceDewPoint, status.dewPointC, '°C'),
+      _sensor(l10n, l10n.weatherPanelPressure, status.pressureHpa, ' hPa'),
+      _sensor(l10n, l10n.deviceCloudCover, status.cloudCoverPct, '%'),
+      _sensor(l10n, l10n.weatherPanelWindSpeed, status.windSpeedMs, ' m/s'),
+      _sensor(l10n, l10n.weatherPanelWindGust, status.windGustMs, ' m/s'),
+      _sensor(l10n, l10n.weatherPanelWindDirection, status.windDirectionDeg, '°'),
+      _sensor(l10n, l10n.weatherPanelRainRate, status.rainRate, ' mm/h'),
+      _sensor(l10n, l10n.weatherPanelSkyQuality, status.skyQualityMagArcsec2, ' mag/arcsec²'),
+      _sensor(l10n, l10n.weatherPanelSqmTemperature, status.skyTemperatureC, '°C'),
     ].whereType<Widget>().toList();
 
     // SQM-derived sky metrics — pure functions of the meter reading (same
@@ -121,12 +129,14 @@ class _WeatherBody extends ConsumerWidget {
     if (sqm != null && sqm.isFinite) {
       final derived = sqmDerived(sqm);
       rows.addAll([
-        _computed('Limiting magnitude (NELM)', derived.nelm.toStringAsFixed(2)),
+        _computed(l10n.weatherPanelNelm, l10n.decimal(derived.nelm, 2)),
         _computed(
-          'Sky luminance',
-          '${derived.luminanceCdM2.toStringAsExponential(2)} cd/m²',
+          l10n.weatherPanelLuminance,
+          l10n.decimalSign(
+            '${derived.luminanceCdM2.toStringAsExponential(2)} cd/m²',
+          ),
         ),
-        _computed('Night sky units (NSU)', derived.nsu.toStringAsFixed(2)),
+        _computed(l10n.weatherPanelNsu, l10n.decimal(derived.nsu, 2)),
       ]);
     }
 
@@ -136,19 +146,25 @@ class _WeatherBody extends ConsumerWidget {
     // Computed, not station sensors: the sun/moon geometry belongs with the
     // sky conditions the observer plans around, so it rides in the same list.
     final nowUtc = DateTime.now().toUtc();
-    final site = ref.watch(siteSettingsProvider).value ?? const SiteSettings();
-    // Same unset-site guard as tonight_sky_state._rankAt: the (0,0) default
-    // would confidently report Null Island altitudes — skip the rows instead.
-    final siteSet = site.latitudeDeg != 0 || site.longitudeDeg != 0;
-    if (siteSet) {
+    final site = ref.watch(siteSettingsProvider).value;
+    // Same guard as tonight_sky_state._rankAt: a site not loaded, or the
+    // unset (0,0), would confidently report Null Island altitudes — skip the
+    // rows instead.
+    if (site != null && (site.latitudeDeg != 0 || site.longitudeDeg != 0)) {
       final alt = sunMoonAltitudeDeg(
         nowUtc,
         site.latitudeDeg,
         site.longitudeDeg,
       );
       rows.addAll([
-        _computed('Sun altitude', '${alt.sunAltDeg.toStringAsFixed(1)}°'),
-        _computed('Moon altitude', '${alt.moonAltDeg.toStringAsFixed(1)}°'),
+        _computed(
+          l10n.weatherPanelSunAltitude,
+          '${l10n.decimal(alt.sunAltDeg, 1)}°',
+        ),
+        _computed(
+          l10n.weatherPanelMoonAltitude,
+          '${l10n.decimal(alt.moonAltDeg, 1)}°',
+        ),
       ]);
     }
     final moon = moonPhase(nowUtc);
@@ -157,10 +173,16 @@ class _WeatherBody extends ConsumerWidget {
         padding: const EdgeInsets.symmetric(vertical: 2),
         child: Row(
           children: [
-            const Expanded(child: Text('Moon')),
-            Text(
-              '${(moon.illuminatedFraction * 100).round()}% lit — '
-              '${moon.phaseName}',
+            Text(l10n.deviceMoon),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Text(
+                l10n.weatherPanelMoonLit(
+                  (moon.illuminatedFraction * 100).round(),
+                  l10n.moonPhaseWords(moon.phaseName).toLowerCase(),
+                ),
+                textAlign: TextAlign.end,
+              ),
             ),
           ],
         ),
@@ -173,16 +195,13 @@ class _WeatherBody extends ConsumerWidget {
         if (noSensors)
           // Computed sky rows still follow, so say what IS shown rather than
           // a bare "no sensors" that contradicts the list under it.
-          const Text(
-            'This weather station reports no sensors — showing '
-            'computed sky data only.',
-          ),
+          Text(l10n.weatherPanelNoSensors),
         ...rows,
         if (status.capturedAt != null)
           Padding(
             padding: const EdgeInsets.only(top: 8),
             child: Text(
-              'Updated: ${formatUtcMinute(status.capturedAt!)}',
+              l10n.equipmentUpdatedAt(formatUtcMinute(status.capturedAt!)),
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(color: AraColors.textSecondary),
@@ -205,11 +224,16 @@ class _WeatherBody extends ConsumerWidget {
 
   // Returns null for an unimplemented (null) sensor — or a non-finite one (a
   // driver emitting NaN/Infinity) — so it's omitted rather than rendered as "NaN".
-  Widget? _sensor(String label, double? value, String unit) {
+  Widget? _sensor(
+    AppLocalizations l10n,
+    String label,
+    double? value,
+    String unit,
+  ) {
     if (value == null || !value.isFinite) return null;
     final shown = value == value.roundToDouble()
         ? value.toInt().toString()
-        : value.toStringAsFixed(1);
+        : l10n.decimal(value, 1);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(

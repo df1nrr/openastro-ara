@@ -56,6 +56,8 @@ void main() {
       expect(StellariumServer.isDssMediaType('Norder3/Dir0/Npix1.jpg', ContentType.json), isFalse);
       expect(StellariumServer.isDssMediaType('Norder3/Dir0/Npix1.jpg', null), isFalse);
       expect(StellariumServer.isDssMediaType('properties', ContentType('image', 'jpeg')), isFalse);
+      // CDS stopped typing the manifest (2026-12); its body is checked instead.
+      expect(StellariumServer.isDssMediaType('properties', null), isTrue);
     });
   });
 
@@ -83,6 +85,132 @@ void main() {
     test('returns null for a non-bytes or malformed header', () {
       expect(StellariumServer.parseRange('items=0-1', 100), isNull);
       expect(StellariumServer.parseRange(null, 100), isNull);
+    });
+  });
+
+  // Never touches rootBundle either: real loopback GETs (see /aracat below).
+  group('StellariumServer /aracmd', () {
+    late StellariumServer server;
+    setUp(() async => server = await StellariumServer.start());
+    tearDown(() => server.dispose());
+
+    Future<(int, String)> poll(String query) async {
+      final client = HttpClient();
+      try {
+        final req = await client.getUrl(
+          Uri.parse('${server.baseUrl}/aracmd$query'),
+        );
+        req.headers.set('x-ara-token', server.token);
+        final res = await req.close();
+        return (res.statusCode, await res.transform(utf8.decoder).join());
+      } finally {
+        client.close(force: true);
+      }
+    }
+
+    test('a poll that waits gets a command the moment it is sent', () async {
+      final page = server.newPage();
+      final waiting = poll('?wait=1&page=$page');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final sent = Stopwatch()..start();
+      server.pushCommand('{"type":"look"}');
+      expect(await waiting, (200, '{"type":"look"}'));
+      expect(sent.elapsedMilliseconds, lessThan(1000));
+      expect(server.polls, 1);
+    });
+
+    test('a page that was replaced gets no command, the new one all of them', () async {
+      final old = server.newPage();
+      final waiting = poll('?wait=1&page=$old');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final page = server.newPage();
+      expect(await waiting, (200, '{}'));
+      server.pushCommand('{"type":"goto"}');
+      expect((await poll('?page=$old')).$1, HttpStatus.gone);
+      expect(await poll('?page=$page'), (200, '{"type":"goto"}'));
+    });
+
+    var answered = '';
+    Future<int> say(String type, int? page) async {
+      final client = HttpClient();
+      try {
+        final req = await client.postUrl(
+          Uri.parse('${server.baseUrl}/araevent'),
+        );
+        req.headers.set('x-ara-token', server.token);
+        if (page != null) req.headers.set('x-ara-page', '$page');
+        req.write('{"type":"$type"}');
+        final res = await req.close();
+        answered = await res.transform(utf8.decoder).join();
+        return res.statusCode;
+      } finally {
+        client.close(force: true);
+      }
+    }
+
+    test('the app can refuse what the page is about to do, and the page hears why', () async {
+      server.refuses = (e) => e['type'] == 'moveNow' ? 'look' : null;
+      final page = server.newPage();
+      expect((await say('ready', page), answered), (HttpStatus.ok, ''));
+      expect((await say('moveNow', page), answered), (HttpStatus.conflict, '{"why":"look"}'));
+    });
+
+    test('what a page that was replaced says is not believed', () async {
+      final said = <Object?>[];
+      final events = server.events.listen((e) => said.add(e['type']));
+      final old = server.newPage();
+      expect(await say('up', old), HttpStatus.ok);
+      final page = server.newPage();
+      expect(await say('ready', old), HttpStatus.gone);
+      expect(await say('selection', page), HttpStatus.ok);
+      expect(said, ['up', 'selection']);
+      await events.cancel();
+    });
+
+    test('the last word on one thing replaces an unread one, the rest keep their order', () async {
+      server.pushCommand('look 1', key: 'look');
+      server.pushCommand('goto a');
+      server.pushCommand('look 2', key: 'look');
+      server.pushCommand('goto b');
+      expect(
+        [for (var i = 0; i < 4; i++) await server.nextCommand()],
+        ['goto a', 'look 2', 'goto b', '{}'],
+      );
+    });
+
+    test("a new page does not read what was said about the last one's move", () async {
+      server.pushCommand('goto');
+      server.pushCommand('late', key: StellariumServer.ofItsMove);
+      server.newPage();
+      expect([for (var i = 0; i < 2; i++) await server.nextCommand()], ['goto', '{}']);
+      server.pushCommand('late', key: StellariumServer.ofItsMove);
+      expect(await server.nextCommand(), 'late');
+    });
+
+    test('a second waiting poll takes over from the first', () async {
+      final first = server.nextCommand(hold: const Duration(seconds: 5));
+      final second = server.nextCommand(hold: const Duration(seconds: 5));
+      expect(await first, '{}');
+      server.pushCommand('goto');
+      expect(await second, 'goto');
+    });
+
+    test('it answers until its socket is gone; the next one takes over what was not read', () async {
+      expect(await server.answers(), isTrue);
+      final old = server;
+      server.pushCommand('goto');
+      await server.loseSocket();
+      expect(await server.answers(), isFalse);
+      server = await server.again();
+      expect(server.baseUrl, isNot(old.baseUrl));
+      expect(server.token, isNot(old.token));
+      expect(await server.answers(), isTrue);
+      expect(await server.nextCommand(), 'goto');
+      expect(await StellariumServer.start(), same(server));
+    });
+
+    test('with nothing to say a held poll ends empty', () async {
+      expect(await server.nextCommand(hold: const Duration(milliseconds: 20)), '{}');
     });
   });
 
@@ -329,6 +457,7 @@ void main() {
     final savedCap = StellariumServer.maxDssResourceBytes;
     final savedBodyTimeout = StellariumServer.dssBodyTimeout;
     final stalled = <HttpResponse>[];
+    var manifest = '';
 
     setUpAll(() async {
       origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -343,6 +472,10 @@ void main() {
           // The cache-buster rides the query; the body says which release.
           req.response.headers.contentType = ContentType('image', 'jpeg');
           req.response.add(utf8.encode('v=${req.uri.queryParameters['v']}'));
+        } else if (path == '/properties') {
+          // Without a media type, as CDS serves it.
+          req.response.headers.removeAll(HttpHeaders.contentTypeHeader);
+          req.response.add(utf8.encode(manifest));
         } else if (path.startsWith('/Norder7/')) {
           // Answers after a delay WITHOUT arming the backoff: the slot frees
           // on success, which is where a soft cap lets every waiter through.
@@ -431,6 +564,20 @@ void main() {
       expect(second.body, tile);
       expect(originHits - before, 1, reason: 'second request must be a cache hit');
       expect((await status())['offline'], false);
+    });
+
+    test('a manifest without a media type is taken only when it is one', () async {
+      final file = File('${server.dssCacheDir.path}/properties');
+      manifest = '<html>hips_ login</html>';
+      expect((await get('${server.dssPathPrefix}properties')).status, isNot(HttpStatus.ok));
+      expect(file.existsSync(), isFalse, reason: 'a login page is never kept as the manifest');
+
+      server.resetDssState();
+      manifest = 'a = b\nhips_order = 9\n';
+      final got = await get('${server.dssPathPrefix}properties');
+      expect(got.status, HttpStatus.ok);
+      expect(utf8.decode(got.body), manifest);
+      expect(await file.readAsString(), manifest);
     });
 
     test('the engine\'s ?v= cache-buster is part of the cache key (#1143)', () async {
@@ -795,7 +942,7 @@ void main() {
       expect(page, isNot(contains('setInterval(loadSite, 2000)')));
       // The push path the comment relies on must still exist on both ends.
       expect(page, contains("c.type === 'site'"));
-      final dart = File('lib/widgets/sky_atlas/stellarium_view.dart')
+      final dart = File('lib/state/sky_atlas/sky_page_state.dart')
           .readAsStringSync();
       expect(dart, contains("'type': 'site'"));
     });
@@ -824,7 +971,7 @@ void main() {
       // wiring no harness runs: the frame hook is installed before the engine
       // asks for its first frame, the page hears 'visibility', a command
       // wakes it, the first drawn sky lets it rest, and the selection poll
-      // sleeps with it. And the view sends 'visibility'.
+      // sleeps with it. (test/both_looks/one_sky_test.dart: the app says it.)
       final page = File('assets/stellarium/index.html')
           .readAsStringSync()
           .replaceAll('\r\n', '\n');
@@ -833,43 +980,31 @@ void main() {
       );
       expect(hook, greaterThan(0));
       expect(hook, lessThan(page.indexOf('stellarium-web-engine.js"></script>')));
-      expect(page, contains("if (c.type === 'visibility') { araSkySetHidden(araSky, !!c.hidden); return; }"));
+      expect(page, contains("if (c.type === 'visibility') { setHidden(!!c.hidden); return; }"));
       expect(page, contains('if (araSky.hidden) araSkyWake(araSky, 1500);'));
       expect(page, contains('araSky.ready = true;'));
       expect(page, contains('if (!araSkyResting(araSky)) syncSelection();'));
       expect(page, isNot(contains('setInterval(syncSelection, 150)')));
-      final dart = File('lib/widgets/sky_atlas/stellarium_view.dart')
-          .readAsStringSync();
-      expect(dart, contains("_pushCmd({'type': 'visibility', 'hidden': !shown})"));
-      expect(dart, contains('PlanetariumShownListener('));
     });
   });
 
   group('planetarium page ready (PR #1856)', () {
-    test('the page posts ready once its sky has drawn, and the view lets the Sky Map show', () {
-      // Simple Mode shows the sky only once planetariumReadyProvider is true
-      // (or after a 3 s fallback). Without the page's POST or the view's
-      // handler, every open waits the full 3 s behind "Loading the sky…".
-      // No harness runs index.html; this guard keeps the two ends in step.
+    test('the page says up, ready and lost where the app listens for them', () {
+      // tool/page_logic/first_sky.test.js runs when `ready` is said, and
+      // test/both_looks/one_sky_test.dart what the app does with each. This
+      // pins the wiring no harness runs: the engine's start says `up` and then
+      // watches for the first sky, which stays dark until it has drawn.
       final page = File('assets/stellarium/index.html')
           .readAsStringSync()
           .replaceAll('\r\n', '\n');
-      final ready = page.indexOf("body: JSON.stringify({ type: 'ready' })");
-      expect(ready, greaterThan(0), reason: 'the page posts ready');
-      expect(page.lastIndexOf("fetch('/araevent'", ready), greaterThan(0));
-      expect(page.lastIndexOf('araSky.ready = true;', ready), greaterThan(0),
-          reason: 'the same timer lets the page rest');
-      // CRLF on a Windows checkout (`* text=auto`), as for the page above.
-      final dart = File('lib/widgets/sky_atlas/stellarium_view.dart')
-          .readAsStringSync()
-          .replaceAll('\r\n', '\n');
-      expect(dart, contains("if (event['type'] == 'ready') {\n      ref.read(planetariumReadyProvider.notifier).set(true);"));
-      // A new page load starts not ready: one reset per platform path (the
-      // web view and the Linux overlay).
-      expect(
-        'ref.read(planetariumReadyProvider.notifier).set(false);'.allMatches(dart).length,
-        2,
-      );
+      expect(page, contains("    say({ type: 'up' });\n    watchFirstSky();\n"));
+      // `lost`: tool/page_logic/mount_moves.test.js.
+      expect(page, contains(':root:not(.drawn) #stel-canvas { opacity: 0; }'));
+      expect(page, contains('@media (prefers-reduced-motion: reduce) { #stel-canvas { transition: none; } }'));
+      final dart = File('lib/state/sky_atlas/sky_page_state.dart').readAsStringSync();
+      for (final type in ['up', 'ready', 'lost']) {
+        expect(dart, contains("case '$type':"));
+      }
     });
   });
 
@@ -918,7 +1053,7 @@ void main() {
 
     test('the runner keeps focus on FlView and takes the Wayland branch', () {
       // #1200 — no C++ harness exists; pin the two by-hand-verified fixes so a
-      // revert is caught: the webview and its event box must stay
+      // revert is caught: the webview and its container must stay
       // non-focusable (a click on the sky stole keyboard focus from the
       // Planning search field), and gdk_window_ensure_native must be skipped
       // on a Wayland display (it made a parentless, never-mapped toplevel).
@@ -927,7 +1062,7 @@ void main() {
       expect(
         'gtk_widget_set_can_focus'.allMatches(runner).length,
         greaterThanOrEqualTo(2),
-        reason: 'webview and event box non-focusable',
+        reason: 'webview and container non-focusable',
       );
       // No gdk_window_ensure_native() call may come back: on Wayland it made
       // a parentless toplevel (#1200), and X11 is refused (#1201). Match the
@@ -935,6 +1070,15 @@ void main() {
       expect(runner, isNot(contains('gdk_window_ensure_native(window')));
       expect(runner, isNot(matches(RegExp(r'^\s*(if\s*\(.*)?gdk_window_ensure_native\(', multiLine: true))));
       expect(runner, isNot(contains('GDK_IS_WAYLAND_DISPLAY(')));
+      // FlView presents on a Wayland subsurface since Flutter 3.50, and the
+      // compositor stacks that above all GTK paints into the window: a sky
+      // drawn there is hidden. It needs a subsurface of its own.
+      expect(runner, contains('attributes.window_type = GDK_WINDOW_SUBSURFACE;'));
+      expect(runner, contains('g_object_new(ara_sky_surface_get_type(), nullptr)'));
+      expect(runner, isNot(contains('gtk_event_box_new(')));
+      // The sky follows the window: without this it stays where it was after
+      // a maximize.
+      expect(runner, matches(RegExp(r'g_signal_connect_after\(overlay, "size-allocate",\s*G_CALLBACK\(')));
     });
   });
 
@@ -981,7 +1125,7 @@ void main() {
       // its own per-frame software paint (50 % of the UI thread at 4K).
       expect(app, contains('gdk_rgba_parse(&background_color, "#00000000");'));
       expect(runner, contains('void planetarium_overlay_shutdown() {'));
-      // A normal window close destroys the event box before shutdown runs;
+      // A normal window close destroys the sky surface before shutdown runs;
       // the destroy handler clears the pointers so shutdown can't touch
       // freed memory.
       expect(runner, contains('G_CALLBACK(webview_widget_destroyed_cb)'));
@@ -1029,6 +1173,18 @@ void main() {
           .readAsStringSync();
       expect(runner, contains('"araViewCaps.enable()"'));
       expect(runner, contains('g_heavy_compositing'));
+      // #1204 — ARA_SKY_LIMITS=0, and no other value, leaves them off; that and
+      // the frame times are how to compare on a card, as RUNNING.md tells.
+      String flat(String text) => text.replaceAll(RegExp(r'\s+'), ' ');
+      final code = flat(runner).replaceAll('" "', '');
+      final doc = flat(File('../../docs/RUNNING.md').readAsStringSync());
+      const said = 'planetarium_overlay: ARA_SKY_LIMITS=0, the sky draws at full detail';
+      expect(code, contains('return g_strcmp0(g_getenv("ARA_SKY_LIMITS"), "0") == 0;'));
+      expect(code, contains('if (sky_limits_off()) { g_message("$said"); } '
+          'else { run_js(view, "araViewCaps.enable()"); }'));
+      expect(doc, contains('`$said`'));
+      expect(code, contains('sky %.1f frames/s, paint %.1f ms average, %.1f ms longest"'));
+      expect(doc, contains('sky 29.8 frames/s, paint 3.1 ms average, 5.0 ms longest`'));
     });
 
     test('view-motion detection uses a threshold, not exact equality', () {

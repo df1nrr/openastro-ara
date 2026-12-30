@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../l10n/l10n.dart';
@@ -107,6 +107,8 @@ class _ConnectionPolicyListenerState
       SimpleMessageKind.question,
       l10n.takeoverWants(request.from),
       detail: l10n.takeoverDetail,
+      // Withdrawn after a while: it cannot wait to be opened.
+      urgent: true,
       actions: [
         SimpleMessageAction(l10n.takeoverKeep, () => answer(false)),
         SimpleMessageAction(l10n.takeoverAllow, () => answer(true)),

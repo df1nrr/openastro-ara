@@ -1,8 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../models/camera_status.dart' show CameraCapabilities;
+import '../../models/equipment_device_status.dart';
 import '../../models/filter_wheel_status.dart';
 import '../../state/equipment/camera_state.dart';
 import '../../state/equipment/filter_choices_state.dart';
@@ -16,6 +18,7 @@ import '../../state/settings/filter_wheel_labels_state.dart';
 import '../../theme/ara_colors.dart';
 import '../../util/friendly_error.dart';
 import '../../l10n/l10n.dart';
+import '../equipment/ask_before_gear_moves.dart';
 
 /// Right-side controls in the Imaging tab per §25.5.1 — exposure / gain /
 /// offset / bin / filter / frame type + Take One + Live View toggle.
@@ -43,6 +46,23 @@ class ExposureControlsPanel extends ConsumerWidget {
       _ => null,
     };
 
+    final wheel =
+        ref.watch(filterWheelProvider).asData?.value?.connectionState ==
+        EquipmentConnectionState.connected;
+    final frameType = DropdownButtonFormField<FrameKind>(
+      initialValue: params.frameKind,
+      decoration: InputDecoration(labelText: context.l10n.wizardReviewRowFrameType),
+      items: [
+        DropdownMenuItem(value: FrameKind.light, child: Text(context.l10n.wizardReviewFrameLight)),
+        DropdownMenuItem(value: FrameKind.dark, child: Text(context.l10n.wizardReviewFrameDark)),
+        DropdownMenuItem(value: FrameKind.bias, child: Text(context.l10n.wizardReviewFrameBias)),
+        DropdownMenuItem(value: FrameKind.flat, child: Text(context.l10n.wizardReviewFrameFlat)),
+      ],
+      onChanged: (k) {
+        if (k != null) ctrl.setFrameKind(k);
+      },
+    );
+
     // Width, background and border come from the imaging tab's rail (which
     // also owns scrolling) — this is the compact two-column control grid.
     Widget pair(Widget left, Widget right) => Row(
@@ -61,14 +81,14 @@ class ExposureControlsPanel extends ConsumerWidget {
         children: [
           pair(
             DurationSecondsField(
-              label: 'Exposure (s)',
+              label: context.l10n.exposureSeconds,
               value: params.exposure,
               minSeconds: exposureCaps?.minExposureSec ?? 0,
               maxSeconds: exposureCaps?.maxExposureSec ?? 0,
               onChanged: ctrl.setExposure,
             ),
             IntField(
-              label: 'Gain',
+              label: context.l10n.deviceGain,
               value: params.gain,
               min: 0,
               max: 1000,
@@ -78,7 +98,7 @@ class ExposureControlsPanel extends ConsumerWidget {
           const SizedBox(height: 6),
           pair(
             IntField(
-              label: 'Offset',
+              label: context.l10n.previewOffset,
               value: params.offset,
               min: 0,
               max: 200,
@@ -90,30 +110,20 @@ class ExposureControlsPanel extends ConsumerWidget {
             ),
           ),
           const SizedBox(height: 6),
-          // PR #71 follow-up — the filter picker, wired to params.filterSlot
-          // (sent as `filter_name` on every capture; until now only the 'L'
-          // default ever went up because nothing set it). Choices come from the
-          // profile's wheel slot labels (daemon-authoritative via the 12h.2b
-          // round-trip), same source as the sequence editor's picker.
-          pair(
-            FilterDropdown(
-              value: params.filterSlot,
-              onChanged: ctrl.setFilterSlot,
-            ),
-            DropdownButtonFormField<FrameKind>(
-              initialValue: params.frameKind,
-              decoration: const InputDecoration(labelText: 'Frame type'),
-              items: const [
-                DropdownMenuItem(value: FrameKind.light, child: Text('Light')),
-                DropdownMenuItem(value: FrameKind.dark, child: Text('Dark')),
-                DropdownMenuItem(value: FrameKind.bias, child: Text('Bias')),
-                DropdownMenuItem(value: FrameKind.flat, child: Text('Flat')),
-              ],
-              onChanged: (k) {
-                if (k != null) ctrl.setFrameKind(k);
-              },
-            ),
-          ),
+          // The filter picker shows only with a wheel connected, as in
+          // Simple (#2248): without one, a pick moved nothing and only
+          // relabelled the next frame. Choices are the wheel's names, else the
+          // profile's slot labels; a pick moves the wheel.
+          if (wheel)
+            pair(
+              FilterDropdown(
+                value: params.filterSlot,
+                onChanged: ctrl.setFilterSlot,
+              ),
+              frameType,
+            )
+          else
+            pair(frameType, const SizedBox.shrink()),
           const SizedBox(height: 12),
           Row(
             children: [
@@ -121,11 +131,11 @@ class ExposureControlsPanel extends ConsumerWidget {
                 child: FilledButton.icon(
                   onPressed: onTakeOne,
                   icon: const Icon(Icons.camera_alt),
-                  label: const Text('Take One'),
+                  label: Text(context.l10n.captureTakeOne),
                 ),
               ),
               const SizedBox(width: 10),
-              Text('Live', style: Theme.of(context).textTheme.bodySmall),
+              Text(context.l10n.appShellTabLive, style: Theme.of(context).textTheme.bodySmall),
               const SizedBox(width: 2),
               Switch(value: liveViewOn, onChanged: onLiveViewToggle),
             ],
@@ -163,23 +173,24 @@ class DurationSecondsField extends StatefulWidget {
 /// 1e300 cannot overflow Duration.
 const int _kMaxExposureMs = 24 * 3600 * 1000;
 
-/// "5" for whole seconds, "0.5" / "0.001" otherwise (no trailing zeros).
-String _formatSeconds(Duration d) {
+/// "5" for whole seconds, "0.5" / "0.001" otherwise (no trailing zeros), with
+/// the language's decimal sign.
+String _formatSeconds(AppLocalizations l10n, Duration d) {
   final ms = d.inMilliseconds;
   if (ms % 1000 == 0) return (ms ~/ 1000).toString();
-  return (ms / 1000)
-      .toStringAsFixed(3)
-      .replaceFirst(RegExp(r'0+$'), '');
+  return l10n.decimal(ms / 1000, 3).replaceFirst(RegExp(r'0+$'), '');
 }
 
 class _DurationSecondsFieldState extends State<DurationSecondsField> {
-  late final TextEditingController _ctrl;
+  // Made in the first build: initState has no language yet.
+  late final _ctrl = TextEditingController(
+    text: _formatSeconds(context.l10n, widget.value),
+  );
   final FocusNode _focus = FocusNode();
 
   @override
   void initState() {
     super.initState();
-    _ctrl = TextEditingController(text: _formatSeconds(widget.value));
     // Commit on focus loss too — "type 1, click Take One" must shoot 1s, not
     // silently revert to the last submitted value (Enter alone was the only
     // commit path, so an un-submitted edit snapped back on the next rebuild).
@@ -189,12 +200,11 @@ class _DurationSecondsFieldState extends State<DurationSecondsField> {
   }
 
   void _commit(String s) {
-    // Accept a comma decimal separator too (European keyboards).
-    final parsed = double.tryParse(s.trim().replaceFirst(',', '.'));
-    if (parsed == null || !parsed.isFinite || parsed <= 0) {
+    final parsed = context.l10n.readNumber(s, thousands: true);
+    if (parsed == null || parsed <= 0) {
       // Zero, negative or unparseable: the controller would ignore it, so
       // show the value that is actually in force.
-      _ctrl.text = _formatSeconds(widget.value);
+      _ctrl.text = _formatSeconds(context.l10n, widget.value);
       return;
     }
     // Clamp in seconds before converting so a huge input never reaches
@@ -210,7 +220,7 @@ class _DurationSecondsFieldState extends State<DurationSecondsField> {
         (parsed.clamp(0, maxMs / 1000) * 1000).round().clamp(minMs, maxMs);
     final d = Duration(milliseconds: ms);
     widget.onChanged(d);
-    _ctrl.text = _formatSeconds(d);
+    _ctrl.text = _formatSeconds(context.l10n, d);
   }
 
   @override
@@ -218,7 +228,7 @@ class _DurationSecondsFieldState extends State<DurationSecondsField> {
     super.didUpdateWidget(old);
     // Never fight the user's in-progress edit.
     if (_focus.hasFocus) return;
-    final expected = _formatSeconds(widget.value);
+    final expected = _formatSeconds(context.l10n, widget.value);
     if (_ctrl.text != expected) _ctrl.text = expected;
   }
 
@@ -311,6 +321,19 @@ class _IntFieldState extends State<IntField> {
   }
 }
 
+/// The symmetric binnings the camera takes, lowest and highest: 1 to 8 without
+/// its capabilities, as in [_BinDropdown]. Simple Mode's row reads it too.
+(int, int) binRange(CameraCapabilities? caps) {
+  if (caps == null || caps.maxBinX <= 0 || caps.maxBinY <= 0) return (1, 8);
+  final l = caps.minBinX > caps.minBinY ? caps.minBinX : caps.minBinY;
+  final h = caps.maxBinX < caps.maxBinY ? caps.maxBinX : caps.maxBinY;
+  // A malformed capability report (min above max) keeps the 1..8
+  // fallback instead of silently collapsing the range to one entry.
+  if (l > h) return (1, 8);
+  final lo = l < 1 ? 1 : l;
+  return (lo, h < lo ? lo : h);
+}
+
 /// Binning for manual captures, as a dropdown of the camera's supported
 /// symmetric modes (1x1, 2x2, …). Option A — client-only: the list is derived
 /// from the capabilities' bin range so it works with any daemon (the daemon
@@ -336,18 +359,7 @@ class _BinDropdown extends ConsumerWidget {
       AsyncData(:final value) => value?.capabilities,
       _ => null,
     };
-    var lo = 1;
-    var hi = 8;
-    if (caps != null && caps.maxBinX > 0 && caps.maxBinY > 0) {
-      final l = caps.minBinX > caps.minBinY ? caps.minBinX : caps.minBinY;
-      final h = caps.maxBinX < caps.maxBinY ? caps.maxBinX : caps.maxBinY;
-      // A malformed capability report (min above max) keeps the 1..8
-      // fallback instead of silently collapsing the range to one entry.
-      if (l <= h) {
-        lo = l < 1 ? 1 : l;
-        hi = h < lo ? lo : h;
-      }
-    }
+    final (lo, hi) = binRange(caps);
     final shown = value.clamp(lo, hi);
     if (shown != value) {
       // Correct the state, not just the pixels (see class doc). Post-frame:
@@ -362,10 +374,10 @@ class _BinDropdown extends ConsumerWidget {
       // new items list (the exactly-one-item-per-value crash).
       key: ValueKey('bin-$lo-$hi'),
       initialValue: shown,
-      decoration: const InputDecoration(labelText: 'Bin'),
+      decoration: InputDecoration(labelText: context.l10n.captureBin),
       items: [
         for (var b = lo; b <= hi; b++)
-          DropdownMenuItem(value: b, child: Text('${b}x$b')),
+          DropdownMenuItem(value: b, child: Text('${b}x$b')), // l10n-ok
       ],
       onChanged: (v) {
         if (v != null) onChanged(v);
@@ -496,25 +508,9 @@ class _FilterDropdownState extends ConsumerState<FilterDropdown>
   /// (Simple Mode has no popups).
   Future<void> _ask() async {
     final cmd = ref.read(filterWheelCommandProvider.notifier);
-    final l10n = context.l10n;
-    final go = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        content: Text(l10n.devicePlanRunningChangeFilter),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(l10n.planCancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(l10n.deviceChangeAnyway),
-          ),
-        ],
-      ),
-    );
+    final go = await askToMoveGear(context, GearMove.changeFilter);
     if (!mounted) return;
-    if (go ?? false) {
+    if (go) {
       cmd.confirm();
     } else {
       cmd.cancel();
@@ -586,8 +582,10 @@ class _FilterDropdownState extends ConsumerState<FilterDropdown>
               final wheelNow = ref
                   .read(filterWheelProvider)
                   .maybeWhen(data: (s) => s, orElse: () => null);
-              // No wheel connected: nothing to move — just tag the capture
-              // (the offline-authoring case; a reconnect re-syncs the picker).
+              // Both looks show this picker only with a wheel connected
+              // (#2248), so this is the wheel dropping between build and
+              // tap: nothing to move — just tag the capture, and a reconnect
+              // re-syncs the picker.
               if (wheelNow == null || !wheelNow.isConnected) {
                 widget.onChanged(n);
                 return;

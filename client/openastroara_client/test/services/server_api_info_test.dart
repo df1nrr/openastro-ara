@@ -42,6 +42,23 @@ void main() {
     expect(info.apiVersion, 'v1');
   });
 
+  test('gives the server id only when the daemon keeps it across restarts', () async {
+    expect((await infoFrom({'server_uuid': 'u', 'server_uuid_saved': true})).uuid, 'u');
+    expect((await infoFrom({'server_uuid': 'u', 'server_uuid_saved': false})).uuid, isNull,
+        reason: 'the data folder could not be written');
+    expect((await infoFrom({'server_uuid': 'u'})).uuid, isNull, reason: 'an older daemon: a new id at every start');
+  });
+
+  test('a rig that does not say it runs the safety loops does not run them', () async {
+    expect((await infoFrom({'safety_loops': true})).safetyLoops, isTrue);
+    expect((await infoFrom({'version': '0.0.1.0'})).safetyLoops, isFalse);
+  });
+
+  test('a rig that does not say it waits for the camera to be turned does not wait', () async {
+    expect((await infoFrom({'camera_turns': true})).cameraTurns, isTrue);
+    expect((await infoFrom({'version': '0.0.1.0'})).cameraTurns, isFalse);
+  });
+
   test('falls back to the older name / api_version keys', () async {
     final info = await infoFrom({'name': 'old rig', 'version': '0.9', 'api_version': 'v0'});
     expect(info.name, 'old rig');

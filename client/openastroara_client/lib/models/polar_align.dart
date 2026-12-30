@@ -7,17 +7,17 @@ library;
 abstract final class PolarAlignStates {
   static const idle = 'idle';
 
-  /// Find Home running, or (with `waiting_for_home`) waiting for the user to
-  /// put the mount at Home and tap Continue.
+  /// The mount is going Home: after Done, before and after the verify solves,
+  /// and for Measure again.
   static const homing = 'homing';
   static const seeding = 'seeding';
   static const adjusting = 'adjusting';
   static const paused = 'paused';
 
-  /// The check stage's three solves are running.
+  /// The verify stage's solves are running.
   static const checking = 'checking';
 
-  /// Terminal: the three-point check has its result (`check_result`).
+  /// Terminal: the run is verified (`check_result`) and the mount is back Home.
   static const checked = 'checked';
   static const stopped = 'stopped';
   static const failed = 'failed';
@@ -35,12 +35,18 @@ abstract final class PolarAlignStates {
 /// `polar_align.progress` payload).
 abstract final class PolarAlignReadoutCautions {
   /// The camera sits nearly due east or west of the pole: the live readout
-  /// reads the altitude bolt poorly, so the Check is the number to trust.
+  /// reads the altitude bolt poorly, so the verdict after Done is the number
+  /// to trust.
   static const altitudeWeak = 'altitude_weak';
+
+  /// The camera's roll says that more than the knobs moved: the mount slipped,
+  /// the tripod leans or the camera turned in its holder. The readout counts
+  /// no more until the axis is measured again.
+  static const mountShifted = 'mount_shifted';
 }
 
-/// #2082 the camera a measurement uses (`polar_align.camera`, the start
-/// plan's and the status's `camera`).
+/// #2082 the camera a measurement uses (`polar_align.camera`, the status's
+/// `camera`).
 abstract final class PolarAlignCameras {
   /// Through the guider, with the guide optics (the default).
   static const guide = 'guide';
@@ -49,59 +55,59 @@ abstract final class PolarAlignCameras {
   static const main = 'main';
 }
 
-/// The routine's stages (`PolarAlignStateDto.stage`): coarse (Home, then the
-/// three-point seed — two RA-motor turns — + live loop on the main camera), fine (the same on the guide
-/// camera), check (Home, three guide-camera solves, an exact fit).
-abstract final class PolarAlignStages {
-  static const coarse = 'coarse';
-  static const fine = 'fine';
-  static const check = 'check';
+/// Where a run starts (`PolarAlignSettingsDto.start_mode`, and `?mode=` on a
+/// start): Home, pointing at the pole, or wherever the mount points now.
+abstract final class PolarAlignStartModes {
+  /// From Home (the default): the mount at Home, the pole in view.
+  static const home = 'home';
 
-  static const all = [coarse, fine, check];
-
-  /// 0-based position of [stage] in the routine, or null.
-  static int? indexOf(String? stage) {
-    final i = all.indexOf(stage ?? '');
-    return i < 0 ? null : i;
-  }
+  /// From here: any clear sky, no view of the pole needed.
+  static const here = 'here';
 }
 
-/// The check stage's result (`check_result` on the status and the
-/// `polar_align.checked` payload).
+/// The two halves of a run (`PolarAlignStateDto.stage`): align (the
+/// three-point measurement from Home, then the live adjust loop) and verify
+/// (from Done: Home, four or three solves over the same turn, Home again). Both
+/// use the profile's `polar_align.camera`.
+abstract final class PolarAlignStages {
+  static const align = 'align';
+  static const verify = 'verify';
+}
+
+/// The verify stage's result (`check_result` on the status, on
+/// `polar_align.stage` once known, and the `polar_align.checked` payload).
 class PolarAlignCheckResult {
   final double altErrorArcmin;
   final double azErrorArcmin;
   final double totalErrorArcmin;
 
-  /// How far off the axis the three pointings sat (conditioning).
-  final double coneHalfAngleDeg;
-
-  /// How far the solved turns disagreed with what the mount said it turned.
-  final double turnMismatchDeg;
-
-  /// The fine stage's last readout (its total), and the distance between the
-  /// check's axis and the fine stage's — alt and az both, so a readout of the
-  /// same size on the other side of the pole still shows as a disagreement;
-  /// null when the run began at the check.
-  final double? fineErrorArcmin;
-  final double? fineDeltaArcmin;
-
   /// `excellent` | `very_good` | `good` | `rough` | `far_off`.
   final String verdict;
 
-  /// #2082 a point of the check stayed scattered over 3″ after its retake.
+  /// #2082 a point of the measurement stayed scattered over 3″ after its retake.
   final bool noisy;
+
+  /// #2072 the fit's 1σ on the total error (arcmin); null from an older daemon.
+  final double? totalSigmaArcmin;
+
+  /// The fit's 1σ on each axis (arcmin); null from an older daemon.
+  final double? altSigmaArcmin;
+  final double? azSigmaArcmin;
+
+  /// The check's points do not lie on one clean circle: something gave way
+  /// while the mount turned, and the σ holds it.
+  final bool turnNotClean;
 
   const PolarAlignCheckResult({
     required this.altErrorArcmin,
     required this.azErrorArcmin,
     required this.totalErrorArcmin,
-    this.coneHalfAngleDeg = 0,
-    this.turnMismatchDeg = 0,
-    this.fineErrorArcmin,
-    this.fineDeltaArcmin,
     this.verdict = '',
     this.noisy = false,
+    this.totalSigmaArcmin,
+    this.altSigmaArcmin,
+    this.azSigmaArcmin,
+    this.turnNotClean = false,
   });
 
   factory PolarAlignCheckResult.fromJson(Map<String, dynamic> json) =>
@@ -109,16 +115,220 @@ class PolarAlignCheckResult {
         altErrorArcmin: (json['altitude_error_arcmin'] as num?)?.toDouble() ?? 0,
         azErrorArcmin: (json['azimuth_error_arcmin'] as num?)?.toDouble() ?? 0,
         totalErrorArcmin: (json['total_error_arcmin'] as num?)?.toDouble() ?? 0,
-        coneHalfAngleDeg: (json['cone_half_angle_deg'] as num?)?.toDouble() ?? 0,
-        turnMismatchDeg: (json['turn_mismatch_deg'] as num?)?.toDouble() ?? 0,
-        fineErrorArcmin: (json['fine_error_arcmin'] as num?)?.toDouble(),
-        fineDeltaArcmin: (json['fine_delta_arcmin'] as num?)?.toDouble(),
         verdict: json['verdict'] is String ? json['verdict'] as String : '',
         noisy: json['noisy'] == true,
+        totalSigmaArcmin: (json['total_sigma_arcmin'] as num?)?.toDouble(),
+        altSigmaArcmin: (json['altitude_sigma_arcmin'] as num?)?.toDouble(),
+        azSigmaArcmin: (json['azimuth_sigma_arcmin'] as num?)?.toDouble(),
+        turnNotClean: json['turn_not_clean'] == true,
       );
 }
 
-/// The last routine to end with an error reading outside the rough stage
+double? _d(Map json, String key) => (json[key] as num?)?.toDouble();
+
+DateTime? _t(Object? v) => v is String ? DateTime.tryParse(v) : null;
+
+/// One measurement of a repeat test (`precision.measurements[]`).
+class PolarAlignPrecisionMeasurement {
+  final double altErrorArcmin;
+  final double azErrorArcmin;
+  final double totalErrorArcmin;
+
+  /// The σ this measurement stated; null from a measurement without one.
+  final double? totalSigmaArcmin;
+
+  const PolarAlignPrecisionMeasurement({
+    required this.altErrorArcmin,
+    required this.azErrorArcmin,
+    required this.totalErrorArcmin,
+    this.totalSigmaArcmin,
+  });
+
+  static PolarAlignPrecisionMeasurement? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final total = _d(json, 'total_error_arcmin');
+    if (total == null) return null;
+    return PolarAlignPrecisionMeasurement(
+      altErrorArcmin: _d(json, 'altitude_error_arcmin') ?? 0,
+      azErrorArcmin: _d(json, 'azimuth_error_arcmin') ?? 0,
+      totalErrorArcmin: total,
+      totalSigmaArcmin: _d(json, 'total_sigma_arcmin'),
+    );
+  }
+}
+
+/// A stored repeat test (`precision.previous`, the status's
+/// `last_precision`): what an earlier session measured, for before/after.
+class PolarAlignPrecisionSummary {
+  final DateTime finishedUtc;
+  final int count;
+  final double meanTotalArcmin;
+
+  /// The real precision: how far the measurements spread (1σ); null with
+  /// fewer than two.
+  final double? spreadTotalArcmin;
+
+  /// What the measurements said their own ± was.
+  final double? statedSigmaArcmin;
+
+  const PolarAlignPrecisionSummary({
+    required this.finishedUtc,
+    required this.count,
+    required this.meanTotalArcmin,
+    this.spreadTotalArcmin,
+    this.statedSigmaArcmin,
+  });
+
+  static PolarAlignPrecisionSummary? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final at = _t(json['finished_utc']);
+    final mean = _d(json, 'mean_total_arcmin');
+    if (at == null || mean == null) return null;
+    return PolarAlignPrecisionSummary(
+      finishedUtc: at,
+      count: (json['count'] as num?)?.toInt() ?? 0,
+      meanTotalArcmin: mean,
+      spreadTotalArcmin: _d(json, 'spread_total_arcmin'),
+      statedSigmaArcmin: _d(json, 'stated_sigma_arcmin'),
+    );
+  }
+}
+
+/// The repeat test of a run (`precision` on the status, `polar_align.stage`
+/// and `polar_align.checked`): the verify measurement made [count] times
+/// without adjusting, and how far the results spread.
+class PolarAlignPrecision {
+  final int count;
+  final int done;
+  final List<PolarAlignPrecisionMeasurement> measurements;
+  final double? meanAltArcmin;
+  final double? meanAzArcmin;
+  final double? meanTotalArcmin;
+  final double? spreadAltArcmin;
+  final double? spreadAzArcmin;
+
+  /// The real precision, √(sd(alt)² + sd(az)²); null until two measurements.
+  final double? spreadTotalArcmin;
+
+  /// The rms of the ± each measurement stated.
+  final double? statedSigmaArcmin;
+
+  /// Set once the test is over.
+  final DateTime? finishedUtc;
+
+  /// The stored test before this one, for before/after.
+  final PolarAlignPrecisionSummary? previous;
+
+  const PolarAlignPrecision({
+    required this.count,
+    this.done = 0,
+    this.measurements = const [],
+    this.meanAltArcmin,
+    this.meanAzArcmin,
+    this.meanTotalArcmin,
+    this.spreadAltArcmin,
+    this.spreadAzArcmin,
+    this.spreadTotalArcmin,
+    this.statedSigmaArcmin,
+    this.finishedUtc,
+    this.previous,
+  });
+
+  bool get finished => finishedUtc != null;
+
+  static PolarAlignPrecision? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final count = (json['count'] as num?)?.toInt();
+    if (count == null) return null;
+    final list = json['measurements'];
+    return PolarAlignPrecision(
+      count: count,
+      done: (json['done'] as num?)?.toInt() ?? 0,
+      measurements: list is List
+          ? [for (final m in list) ?PolarAlignPrecisionMeasurement.tryParse(m)]
+          : const [],
+      meanAltArcmin: _d(json, 'mean_altitude_arcmin'),
+      meanAzArcmin: _d(json, 'mean_azimuth_arcmin'),
+      meanTotalArcmin: _d(json, 'mean_total_arcmin'),
+      spreadAltArcmin: _d(json, 'spread_altitude_arcmin'),
+      spreadAzArcmin: _d(json, 'spread_azimuth_arcmin'),
+      spreadTotalArcmin: _d(json, 'spread_total_arcmin'),
+      statedSigmaArcmin: _d(json, 'stated_sigma_arcmin'),
+      finishedUtc: _t(json['finished_utc']),
+      previous: PolarAlignPrecisionSummary.tryParse(json['previous']),
+    );
+  }
+}
+
+/// `drift_check.agreement` tokens.
+abstract final class PolarAlignDriftAgreement {
+  static const agrees = 'agrees';
+  static const driftHigher = 'drift_higher';
+  static const driftLower = 'drift_lower';
+}
+
+/// The last 10-minute Guiding Assistant drift result (`drift_check` on the
+/// status): a polar error measured from how the star drifted unguided. Rough
+/// (it also holds backlash creep, flexure and refraction); a run shorter than
+/// 10 minutes never comes here.
+class PolarAlignDriftCheck {
+  final double errorArcmin;
+
+  /// The guider can only say "at least" this much.
+  final bool lowerBound;
+
+  /// Ara's own rough estimate of its ± (the guider gives none).
+  final double? sigmaArcmin;
+  final bool rough;
+  final DateTime? measuredUtc;
+  final double? seconds;
+  final double? decDeg;
+
+  /// [PolarAlignDriftAgreement]; null when there is no Polar Align result to
+  /// compare with.
+  final String? agreement;
+  final double? comparedErrorArcmin;
+  final double? comparedSigmaArcmin;
+
+  /// Measured after the compared Polar Align result (a real cross-check);
+  /// false: it describes an older alignment.
+  final bool? afterAlignment;
+
+  const PolarAlignDriftCheck({
+    required this.errorArcmin,
+    this.lowerBound = false,
+    this.sigmaArcmin,
+    this.rough = true,
+    this.measuredUtc,
+    this.seconds,
+    this.decDeg,
+    this.agreement,
+    this.comparedErrorArcmin,
+    this.comparedSigmaArcmin,
+    this.afterAlignment,
+  });
+
+  static PolarAlignDriftCheck? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final error = _d(json, 'error_arcmin');
+    if (error == null) return null;
+    return PolarAlignDriftCheck(
+      errorArcmin: error,
+      lowerBound: json['lower_bound'] == true,
+      sigmaArcmin: _d(json, 'sigma_arcmin'),
+      rough: json['rough'] != false,
+      measuredUtc: _t(json['measured_utc']),
+      seconds: _d(json, 'seconds'),
+      decDeg: _d(json, 'dec_deg'),
+      agreement: json['agreement'] is String ? json['agreement'] as String : null,
+      comparedErrorArcmin: _d(json, 'compared_error_arcmin'),
+      comparedSigmaArcmin: _d(json, 'compared_sigma_arcmin'),
+      afterAlignment: json['after_alignment'] is bool ? json['after_alignment'] as bool : null,
+    );
+  }
+}
+
+/// The last routine to end with an error reading
 /// (`last_result` on the status): the daemon keeps it for its boot, so a
 /// relaunched client can tell whether the mount was aligned tonight.
 class PolarAlignLastResult {
@@ -165,10 +375,19 @@ abstract final class PolarAlignerCauses {
   static const mountTracking = 'mount_tracking';
   static const mountSlewing = 'mount_slewing';
   static const stoppedByUser = 'stopped_by_user';
+  // #2069 (ARA-19): the verified stop and the run's caps.
+  static const stopNotConfirmed = 'stop_not_confirmed';
+  // A Stop owed from before the run, confirmed later in it: the run waits for Resume.
+  static const stopConfirmed = 'stop_confirmed';
+  static const travelLimit = 'travel_limit';
+  static const moveLimit = 'move_limit';
+  // The readout the motors followed counts no more: they start again with Measure again.
+  static const mountShifted = 'mount_shifted';
 
   static const all = [
     wrongDirection, wrongScale, deviceFault, notCalibrated, deviceRefused, diverging,
     timeout, linkLost, mountTracking, mountSlewing, stoppedByUser,
+    stopNotConfirmed, stopConfirmed, travelLimit, moveLimit, mountShifted,
   ];
 }
 
@@ -304,45 +523,6 @@ class PolarAlignFrameInfo {
       );
 }
 
-/// #2083 a hand-turn run waiting for the user to turn the RA axis
-/// (`hand_turn_wait` on the status, and the `polar_align.hand_turn` payload):
-/// the [point] it waits for (2 or 3 of three), the turn asked for
-/// ([direction], [targetDeg]) and how far the mount's reading shows the axis
-/// turned that way so far ([turnedDeg]; negative is the other way, null before
-/// a solve and with the clutch open, when no angle can be claimed).
-/// [waiting] is false once the turn is in.
-class PolarAlignHandTurn {
-  final int point;
-
-  /// [PolarAlignDirections.east] or [PolarAlignDirections.west].
-  final String direction;
-  final double targetDeg;
-  final double? turnedDeg;
-  final bool waiting;
-
-  const PolarAlignHandTurn({
-    required this.point,
-    required this.direction,
-    required this.targetDeg,
-    this.turnedDeg,
-    this.waiting = true,
-  });
-
-  /// Null for anything that is not an object with a point.
-  static PolarAlignHandTurn? tryParse(Object? json) {
-    if (json is! Map || json['point'] is! num) return null;
-    return PolarAlignHandTurn(
-      point: (json['point'] as num).toInt(),
-      direction: json['direction'] == PolarAlignDirections.west
-          ? PolarAlignDirections.west
-          : PolarAlignDirections.east,
-      targetDeg: (json['target_deg'] as num?)?.toDouble() ?? 10.0,
-      turnedDeg: (json['turned_deg'] as num?)?.toDouble(),
-      waiting: json['waiting'] != false,
-    );
-  }
-}
-
 /// Snapshot of the routine (`GET /api/v1/equipment/polaralign/status`).
 /// Error fields are null until the live-adjust loop has produced its first
 /// solve (and always null for `idle`/`stopped`).
@@ -355,17 +535,25 @@ class PolarAlignStatus {
   final String? lastFrameId;
 
   /// Single-frame mode: the adjust loop is parked until a capture request.
-  final bool waitingForCapture;
+  /// Null when the rig does not say.
+  final bool? waitingForCapture;
+
+  /// The mount connected a moment ago: the run waits before it moves it.
+  final bool waitingForMount;
   final PolarAlignFrameInfo? lastFrame;
 
   /// [PolarAlignStages]; null when idle before any run.
   final String? stage;
 
-  /// The mount cannot find Home itself: the routine waits for Continue.
-  final bool waitingForHome;
-
-  /// Check stage: solves done so far (0–3).
+  /// Verify stage: solves done so far.
   final int checkSolvesDone;
+
+  /// Verify stage: solves the rig takes: 4, or 3 where a fourth has no room
+  /// and from an older daemon.
+  final int checkSolvesTotal;
+
+  /// Non-null as soon as the verify verdict exists: already while the mount
+  /// returns Home, before `checked`.
   final PolarAlignCheckResult? checkResult;
 
   /// #1565 — null from an older daemon or before any routine ended.
@@ -385,11 +573,40 @@ class PolarAlignStatus {
   /// #2082 a point of the measurement stayed scattered over 3″ after its
   /// retake: the readout rests on noisy solves.
   final bool measurementNoisy;
-  /// #2083 the current or last run turns RA by hand (Ara moves nothing).
-  final bool handTurn;
 
-  /// #2083 a hand-turn run waiting for the user's turn; null otherwise.
-  final PolarAlignHandTurn? handTurnWait;
+  /// #2072 the 1σ of [currentErrorArcmin] (arcmin), from the fit the readout
+  /// rests on; null with no error and from an older daemon.
+  final double? currentSigmaArcmin;
+
+  /// The 1σ of [altitudeAdjustmentArcmin] and [azimuthAdjustmentArcmin].
+  final double? altitudeSigmaArcmin;
+  final double? azimuthSigmaArcmin;
+
+  /// P1 the spread this run's measurements use (after the safety cap); null
+  /// before a run.
+  final double? turnSpreadDeg;
+
+  /// P1 the daemon's sentence when it cut the spread below the setting.
+  final String? turnSpreadNote;
+
+  /// P3 readings in the smoothed live readout (0 outside the live loop); null
+  /// from an older daemon.
+  final int? liveSamples;
+
+  /// P3 the noise 1σ of the smoothed live mean; null with under 2 readings.
+  final double? liveSigmaArcmin;
+
+  /// P3 the smoothed live readout has settled.
+  final bool steady;
+
+  /// P4 this run's repeat test; null when the run is not one.
+  final PolarAlignPrecision? precision;
+
+  /// P4 the newest stored repeat test, from any earlier session.
+  final PolarAlignPrecisionSummary? lastPrecision;
+
+  /// P5 the last 10-minute Guiding Assistant drift result.
+  final PolarAlignDriftCheck? driftCheck;
 
   const PolarAlignStatus({
     required this.state,
@@ -398,19 +615,29 @@ class PolarAlignStatus {
     this.altitudeAdjustmentArcmin,
     this.framesCaptured = 0,
     this.lastFrameId,
-    this.waitingForCapture = false,
+    this.waitingForCapture,
+    this.waitingForMount = false,
     this.lastFrame,
     this.stage,
-    this.waitingForHome = false,
     this.checkSolvesDone = 0,
+    this.checkSolvesTotal = 3,
     this.checkResult,
     this.lastResult,
     this.correction,
     this.readoutCaution,
     this.camera,
     this.measurementNoisy = false,
-    this.handTurn = false,
-    this.handTurnWait,
+    this.currentSigmaArcmin,
+    this.altitudeSigmaArcmin,
+    this.azimuthSigmaArcmin,
+    this.turnSpreadDeg,
+    this.turnSpreadNote,
+    this.liveSamples,
+    this.liveSigmaArcmin,
+    this.steady = false,
+    this.precision,
+    this.lastPrecision,
+    this.driftCheck,
   });
 
   factory PolarAlignStatus.fromJson(Map<String, dynamic> json) =>
@@ -421,13 +648,14 @@ class PolarAlignStatus {
         altitudeAdjustmentArcmin: (json['altitude_adjustment_arcmin'] as num?)?.toDouble(),
         framesCaptured: (json['frames_captured'] as num?)?.toInt() ?? 0,
         lastFrameId: json['last_frame_id'] as String?,
-        waitingForCapture: json['waiting_for_capture'] == true,
+        waitingForCapture: json['waiting_for_capture'] is bool ? json['waiting_for_capture'] as bool : null,
+        waitingForMount: json['waiting_for_mount'] == true,
         lastFrame: json['last_frame'] is Map<String, dynamic>
             ? PolarAlignFrameInfo.fromJson(json['last_frame'] as Map<String, dynamic>)
             : null,
         stage: json['stage'] is String ? json['stage'] as String : null,
-        waitingForHome: json['waiting_for_home'] == true,
         checkSolvesDone: (json['check_solves_done'] as num?)?.toInt() ?? 0,
+        checkSolvesTotal: (json['check_solves_total'] as num?)?.toInt() ?? 3,
         checkResult: json['check_result'] is Map<String, dynamic>
             ? PolarAlignCheckResult.fromJson(json['check_result'] as Map<String, dynamic>)
             : null,
@@ -436,8 +664,17 @@ class PolarAlignStatus {
         readoutCaution: json['readout_caution'] is String ? json['readout_caution'] as String : null,
         camera: json['camera'] is String ? json['camera'] as String : null,
         measurementNoisy: json['measurement_noisy'] == true,
-        handTurn: json['hand_turn'] == true,
-        handTurnWait: PolarAlignHandTurn.tryParse(json['hand_turn_wait']),
+        currentSigmaArcmin: (json['current_sigma_arcmin'] as num?)?.toDouble(),
+        altitudeSigmaArcmin: (json['altitude_sigma_arcmin'] as num?)?.toDouble(),
+        azimuthSigmaArcmin: (json['azimuth_sigma_arcmin'] as num?)?.toDouble(),
+        turnSpreadDeg: (json['turn_spread_deg'] as num?)?.toDouble(),
+        turnSpreadNote: json['turn_spread_note'] is String ? json['turn_spread_note'] as String : null,
+        liveSamples: (json['live_samples'] as num?)?.toInt(),
+        liveSigmaArcmin: (json['live_sigma_arcmin'] as num?)?.toDouble(),
+        steady: json['steady'] == true,
+        precision: PolarAlignPrecision.tryParse(json['precision']),
+        lastPrecision: PolarAlignPrecisionSummary.tryParse(json['last_precision']),
+        driftCheck: PolarAlignDriftCheck.tryParse(json['drift_check']),
       );
 
   /// True while the server is running any phase of the routine.
@@ -454,186 +691,118 @@ class PolarAlignSettings {
   /// sensor), 1–4 = a fixed override.
   final int binning;
   final double targetToleranceArcmin;
-  final double seedRotationDeg;
+
+  /// The total RA turn across a measurement's points (degrees, 20–90; the
+  /// daemon's default is 60): two turns of half of it each, or three of a third
+  /// for a check of four points. A wider spread measures the axis more accurately.
+  final double turnSpreadDeg;
   final int loopCadenceMs;
   final double settleSeconds;
 
   /// [PolarAlignLoopModes.loop] or [PolarAlignLoopModes.single].
   final String loopMode;
 
-  /// Check stage: each of the two RA turns between the three solves.
-  final double checkStepDeg;
-
-  /// Coarse stage: the main-camera exposure.
+  /// The main camera's exposure, when [camera] is the main camera.
   final double coarseExposureSeconds;
 
   /// #1971 the routine turns the Polar Aligner's motors (off: by hand).
   final bool polarAlignerAuto;
 
-  /// #2048 every end of a run turns tracking off (NINA's StopTrackingWhenDone,
-  /// on by default). Off: a run that finishes gives back the tracking it
-  /// found; a Stop or a failure still leaves tracking off.
-  final bool stopTrackingWhenDone;
-
-  /// #2082 the camera of the measurement, its live loop and the check
-  /// ([PolarAlignCameras]). Rough first is always the main camera.
+  /// #2082 the camera of the measurement, its live loop and the verify
+  /// solves ([PolarAlignCameras]).
   final String camera;
 
-  /// #2082 frames averaged at each of a measurement's three points (1–5).
+  /// #2082 frames averaged at each point of a measurement (1–5).
   final int framesPerPoint;
+
+  /// #2081 the way a run turns the RA axis (NINA's EastDirection): true
+  /// east, false west, null by the site's hemisphere (east in the north, west
+  /// in the south).
+  final bool? eastDirection;
+
+  /// The last start the user chose ([PolarAlignStartModes]): a start that
+  /// names none starts this way.
+  final String startMode;
 
   const PolarAlignSettings({
     required this.exposureSeconds,
     required this.binning,
     required this.targetToleranceArcmin,
-    required this.seedRotationDeg,
+    required this.turnSpreadDeg,
     required this.loopCadenceMs,
     required this.settleSeconds,
     required this.loopMode,
-    required this.checkStepDeg,
     required this.coarseExposureSeconds,
     required this.polarAlignerAuto,
-    required this.stopTrackingWhenDone,
     required this.camera,
     required this.framesPerPoint,
+    required this.eastDirection,
+    required this.startMode,
   });
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'exposure_seconds': exposureSeconds,
         'binning': binning,
         'target_tolerance_arcmin': targetToleranceArcmin,
-        'seed_rotation_deg': seedRotationDeg,
+        'turn_spread_deg': turnSpreadDeg,
         'loop_cadence_ms': loopCadenceMs,
         'settle_seconds': settleSeconds,
         'loop_mode': loopMode,
-        'check_step_deg': checkStepDeg,
         'coarse_exposure_seconds': coarseExposureSeconds,
         'polar_aligner_auto': polarAlignerAuto,
-        'stop_tracking_when_done': stopTrackingWhenDone,
         'camera': camera,
         'frames_per_point': framesPerPoint,
+        'east_direction': eastDirection,
+        'start_mode': startMode,
       };
 
   PolarAlignSettings copyWith({
     double? exposureSeconds,
     int? binning,
     double? targetToleranceArcmin,
-    double? seedRotationDeg,
+    double? turnSpreadDeg,
     int? loopCadenceMs,
     double? settleSeconds,
     String? loopMode,
-    double? checkStepDeg,
     double? coarseExposureSeconds,
     bool? polarAlignerAuto,
-    bool? stopTrackingWhenDone,
     String? camera,
     int? framesPerPoint,
+    String? startMode,
   }) =>
       PolarAlignSettings(
         exposureSeconds: exposureSeconds ?? this.exposureSeconds,
         binning: binning ?? this.binning,
         targetToleranceArcmin:
             targetToleranceArcmin ?? this.targetToleranceArcmin,
-        seedRotationDeg: seedRotationDeg ?? this.seedRotationDeg,
+        turnSpreadDeg: turnSpreadDeg ?? this.turnSpreadDeg,
         loopCadenceMs: loopCadenceMs ?? this.loopCadenceMs,
         settleSeconds: settleSeconds ?? this.settleSeconds,
         loopMode: loopMode ?? this.loopMode,
-        checkStepDeg: checkStepDeg ?? this.checkStepDeg,
         coarseExposureSeconds:
             coarseExposureSeconds ?? this.coarseExposureSeconds,
         polarAlignerAuto: polarAlignerAuto ?? this.polarAlignerAuto,
-        stopTrackingWhenDone: stopTrackingWhenDone ?? this.stopTrackingWhenDone,
         camera: camera ?? this.camera,
         framesPerPoint: framesPerPoint ?? this.framesPerPoint,
+        eastDirection: eastDirection,
+        startMode: startMode ?? this.startMode,
       );
-}
 
-/// The RA turn directions of a [PolarAlignStartPlan].
-abstract final class PolarAlignDirections {
-  static const east = 'east';
-  static const west = 'west';
-}
-
-/// #2048 — what a start will do, read from the rig before the mount moves
-/// (`GET /api/v1/equipment/polaralign/start-plan`): the routine starts from
-/// where the mount points, and its RA axis turns [stepDeg] [turns] times toward
-/// [direction] first, never more than [maxSweepDeg] from where it starts. The
-/// user confirms it; the start sends [direction] back, and the rig refuses a
-/// start whose direction changed since.
-///
-/// #2089 — [newOrigin] is true when this pose becomes Polar Align's start for
-/// the session (the first start since the mount connected, or the mount was
-/// moved some other way since Polar Align last turned it); otherwise
-/// [originOffsetDeg] is how far RA has turned from that start (+ east,
-/// − west) and [direction] turns back toward it. No turn goes more than
-/// [sweepLimitDeg] from that start. The start sends [newOrigin] back too.
-///
-/// #2083 — [handTurnAvailable]: the rig takes a hand-turn start (an older rig
-/// leaves it out, and would turn the mount with its motor). [handTurn] is the
-/// user's choice in the confirm step, never the rig's ([byHand]).
-class PolarAlignStartPlan {
-  /// The stage the start asks for ([PolarAlignStages]; null = the default).
-  final String? stage;
-
-  /// [PolarAlignDirections.east] or [PolarAlignDirections.west].
-  final String direction;
-  final double stepDeg;
-  final int turns;
-  final double maxSweepDeg;
-  final bool newOrigin;
-  final double originOffsetDeg;
-  final double sweepLimitDeg;
-  final bool handTurnAvailable;
-  final bool handTurn;
-
-  /// #2082 the camera the run measures with ([PolarAlignCameras]): the main
-  /// camera for Rough first, else the profile's.
-  final String camera;
-
-  const PolarAlignStartPlan({
-    this.stage,
-    required this.direction,
-    this.stepDeg = 10.0,
-    this.turns = 2,
-    this.maxSweepDeg = 20.0,
-    this.newOrigin = true,
-    this.originOffsetDeg = 0.0,
-    this.sweepLimitDeg = 30.0,
-    this.camera = PolarAlignCameras.guide,
-    this.handTurnAvailable = false,
-    this.handTurn = false,
-  });
-
-  /// This plan, turned by hand: the start asks the rig to move nothing.
-  PolarAlignStartPlan byHand() => PolarAlignStartPlan(
-        stage: stage,
-        direction: direction,
-        stepDeg: stepDeg,
-        turns: turns,
-        maxSweepDeg: maxSweepDeg,
-        newOrigin: newOrigin,
-        originOffsetDeg: originOffsetDeg,
-        sweepLimitDeg: sweepLimitDeg,
+  /// This copy with [eastDirection] set, null (by hemisphere) included:
+  /// [copyWith] cannot tell null from "unchanged".
+  PolarAlignSettings withEastDirection(bool? value) => PolarAlignSettings(
+        exposureSeconds: exposureSeconds,
+        binning: binning,
+        targetToleranceArcmin: targetToleranceArcmin,
+        turnSpreadDeg: turnSpreadDeg,
+        loopCadenceMs: loopCadenceMs,
+        settleSeconds: settleSeconds,
+        loopMode: loopMode,
+        coarseExposureSeconds: coarseExposureSeconds,
+        polarAlignerAuto: polarAlignerAuto,
         camera: camera,
-        handTurnAvailable: handTurnAvailable,
-        handTurn: true,
-      );
-
-  factory PolarAlignStartPlan.fromJson(Map<String, dynamic> json, {String? stage}) =>
-      PolarAlignStartPlan(
-        stage: json['stage'] as String? ?? stage,
-        direction: json['direction'] == PolarAlignDirections.west
-            ? PolarAlignDirections.west
-            : PolarAlignDirections.east,
-        stepDeg: (json['step_deg'] as num?)?.toDouble() ?? 10.0,
-        turns: (json['turns'] as num?)?.toInt() ?? 2,
-        maxSweepDeg: (json['max_sweep_deg'] as num?)?.toDouble() ?? 20.0,
-        newOrigin: json['new_origin'] != false,
-        originOffsetDeg: (json['origin_offset_deg'] as num?)?.toDouble() ?? 0.0,
-        sweepLimitDeg: (json['sweep_limit_deg'] as num?)?.toDouble() ?? 30.0,
-        camera: json['camera'] == PolarAlignCameras.main
-            ? PolarAlignCameras.main
-            : PolarAlignCameras.guide,
-        handTurnAvailable: json['hand_turn_available'] == true,
+        framesPerPoint: framesPerPoint,
+        eastDirection: value,
+        startMode: startMode,
       );
 }

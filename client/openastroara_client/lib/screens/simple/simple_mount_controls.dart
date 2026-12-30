@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:clock/clock.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart'
     show KeyDownEvent, KeyUpEvent, LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,21 +11,27 @@ import '../../l10n/l10n.dart';
 import '../../models/mount_status.dart';
 import '../../models/verify_position_result.dart';
 import '../../services/center_api.dart';
+import '../../services/mount_pose_reason.dart';
 import '../../services/refusal.dart';
 import '../../services/autofocus_api.dart' show AutofocusJob;
 import '../../state/app_locale_state.dart';
+import '../../state/equipment/mount_hold_state.dart';
 import '../../state/equipment/mount_state.dart';
 import '../../state/imaging/exposure_state.dart';
 import '../../state/plate_solve/plate_solve_api_state.dart';
 import '../../state/settings/settings_nav.dart';
 import '../../state/simple_messages_state.dart';
+import '../../state/simple_mode_state.dart' show simpleModeActiveProvider;
 import '../../state/simple_run_state.dart';
 import '../../theme/ara_colors.dart';
 import '../../theme/ara_metrics.dart';
 import '../../util/apparent_place.dart';
 import '../../util/friendly_error.dart';
 import '../../util/slew_rates.dart';
+import '../../widgets/equipment/mount_home_question.dart';
 import '../../widgets/status_indicator.dart' show StatusBlink;
+import 'phone_sheet.dart';
+import 'sideways_rows.dart';
 import 'simple_device_windows.dart' show SimpleWindowButton;
 import 'simple_preview_panel.dart' show SimpleStopSquare, kSimpleStopSquare;
 import 'simple_shell.dart' show SimpleSegments, simpleRailScale;
@@ -33,11 +39,6 @@ import 'simple_shell.dart' show SimpleSegments, simpleRailScale;
 /// Simple Mode's Mount window controls for moving the mount by hand (#1649)
 /// and checking where it points (#1650): the direction pad and the Pointing
 /// row. The window (simple_device_windows.dart) lays them out.
-
-/// How long a held direction's lease is, and how often it is renewed: the rig
-/// stops the axis by itself about a second after the renewals stop.
-const int kSimplePadLeaseMs = 1000;
-const Duration kSimplePadRenew = Duration(milliseconds: 300);
 
 /// One pad cell at 1x text, over Simple Mode's 44 pt touch minimum; it grows
 /// with the text as the window does ([simpleRailScale]).
@@ -77,35 +78,15 @@ List<(String, double)> simplePadSpeeds(List<SlewRateBand> bands) {
   return [for (var i = 0; i < picks.length; i++) (ids[i], picks[i])];
 }
 
-/// Why the pad's directions can't move the mount now, first match wins; null
-/// when they can. A GoTo under way leaves Stop working; while the pad itself
-/// moves the mount ([padMoving]) the mount's Slewing is the pad's own move
-/// (ASCOM sets it during MoveAxis), not a GoTo. Pure — unit-tested.
-String? simplePadBlocker(
-  AppLocalizations l10n,
-  MountStatus m, {
-  required bool planImaging,
-  required bool polarAligning,
-  required bool guiding,
-  bool padMoving = false,
-}) {
-  if (m.parked) return l10n.padUnparkToMove;
-  if (planImaging) return l10n.padPausePlan;
-  if (polarAligning) return l10n.padPolarRunning;
-  if (guiding) return l10n.padStopGuiding;
-  if (m.isBusy && !padMoving) return l10n.padSlewing;
-  return null;
-}
-
 /// An offset as read in the window: arcseconds under 1′, arcminutes to one
 /// place, degrees past a degree ("45″", "2.4′", "1.2°"). Pure — unit-tested.
-String simpleSeparation(double arcmin) {
+String simpleSeparation(AppLocalizations l10n, double arcmin) {
   if (arcmin < 1) {
     final arcsec = (arcmin * 60).round();
     if (arcsec < 60) return '$arcsec″';
   }
-  if (arcmin < 59.95) return '${arcmin.toStringAsFixed(1)}′';
-  return '${(arcmin / 60).toStringAsFixed(1)}°';
+  if (arcmin < 59.95) return '${l10n.decimal(arcmin, 1)}′';
+  return '${l10n.decimal(arcmin / 60, 1)}°';
 }
 
 /// The queued Target the mount was sent to: the one within 1′ of [raDeg] /
@@ -131,47 +112,6 @@ double _arcmin(double ra1, double dec1, double ra2, double dec2) {
   return 2 * math.asin(math.sqrt(h).clamp(0.0, 1.0)) / r * 60;
 }
 
-/// The pad moves the mount: from a press until a few seconds after it is let
-/// go (the mount slows down after the stop). The window reads it so the
-/// mount's Slewing during a pad move doesn't block the pad (#1649).
-class SimplePadMovingNotifier extends Notifier<bool> {
-  Timer? _settle;
-
-  @override
-  bool build() {
-    ref.onDispose(() => _settle?.cancel());
-    return false;
-  }
-
-  void pressed() {
-    _settle?.cancel();
-    state = true;
-  }
-
-  void released() {
-    _settle?.cancel();
-    _settle = Timer(const Duration(seconds: 3), () => state = false);
-  }
-}
-
-final simplePadMovingProvider = NotifierProvider<SimplePadMovingNotifier, bool>(
-  SimplePadMovingNotifier.new,
-);
-
-/// The eight directions as (axis, sign) moves, the full UI pad's mapping:
-/// the primary axis (RA/azimuth) is W − / E +, the secondary (Dec/altitude)
-/// S − / N +.
-const _padMoves = <String, List<(int, int)>>{
-  'nw': [(1, 1), (0, -1)],
-  'n': [(1, 1)],
-  'ne': [(1, 1), (0, 1)],
-  'w': [(0, -1)],
-  'e': [(0, 1)],
-  'sw': [(1, -1), (0, -1)],
-  's': [(1, -1)],
-  'se': [(1, -1), (0, 1)],
-};
-
 /// The direction pad: eight directions around a centre Stop, and the speed
 /// segments above it (or the reason it is off in their place, so the pad's
 /// bottom edge stays put). Hold a direction to move, let go to stop; while
@@ -192,7 +132,7 @@ class SimpleMountPad extends ConsumerStatefulWidget {
   /// be moved by hand instead).
   final List<(String, double)> speeds;
 
-  /// From [simplePadBlocker]: null, or why the directions are off.
+  /// From [watchMountHoldBlocker]: null, or why the directions are off.
   final String? blocker;
 
   /// The mount moves on its own (a Home, a GoTo, a park): the centre is Stop,
@@ -211,25 +151,13 @@ class SimpleMountPad extends ConsumerStatefulWidget {
   ConsumerState<SimpleMountPad> createState() => _SimpleMountPadState();
 }
 
-class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
-    with WidgetsBindingObserver {
+class _SimpleMountPadState extends ConsumerState<SimpleMountPad> {
   late String _speed = _defaultSpeed();
-  String? _held;
-  Timer? _renew;
-
-  /// One refusal pill per press (a diagonal's two starts share it).
-  bool _refusalShown = false;
+  late final MountHold _hold;
 
   late final _focus = FocusNode(
     debugLabel: 'simple-mount-pad',
     onKeyEvent: _key,
-  );
-
-  /// Read on the first send: dispose may still need it to stop a held move,
-  /// and ref is gone by then.
-  late final MountNotifier _mount = ref.read(mountProvider.notifier);
-  late final SimplePadMovingNotifier _moving = ref.read(
-    simplePadMovingProvider.notifier,
   );
 
   String _defaultSpeed() {
@@ -244,7 +172,14 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
+    _hold = MountHold(
+      ref,
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+      onRefused: _refuse,
+      onStopFailed: _refuse,
+    );
   }
 
   @override
@@ -252,109 +187,29 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
     super.didUpdateWidget(old);
     if (!widget.speeds.any((s) => s.$1 == _speed)) _speed = _defaultSpeed();
     // Blocked while held (a plan started, the mount parked): stop at once.
-    if (widget.blocker != null && _held != null) _release();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed && _held != null) _release();
+    if (widget.blocker != null) _hold.release();
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _renew?.cancel();
-    if (_held case final dir?) {
-      for (final (axis, _) in _padMoves[dir]!) {
-        _mount.moveAxis(axis: axis, rate: 0).catchError((Object _) => false);
-      }
-      // Arms the settle timer only, so the flag can't stay on after the
-      // window goes (a later GoTo must still block the pad).
-      _moving.released();
-    }
+    _hold.dispose();
     _focus.dispose();
     super.dispose();
   }
 
   void _press(String dir) {
     if (widget.blocker != null) return;
-    if (_held != null) _release();
     ref.read(simplePointingProvider.notifier).moved();
-    _moving.pressed();
-    setState(() => _held = dir);
-    _refusalShown = false;
-    _start();
-    _renew = Timer.periodic(kSimplePadRenew, (_) => _start());
-  }
-
-  void _start() {
-    final dir = _held;
-    if (dir == null) return;
-    for (final (axis, sign) in _padMoves[dir]!) {
-      _send(axis, sign * _rate, lease: kSimplePadLeaseMs);
-    }
-    // The position follows the move: many mounts report a hand move as
-    // tracking, not slewing, so the busy poll never starts.
-    _mount.refresh().ignore();
-  }
-
-  void _release() {
-    final dir = _held;
-    _renew?.cancel();
-    _renew = null;
-    if (dir == null) return;
-    if (mounted) setState(() => _held = null);
-    for (final (axis, _) in _padMoves[dir]!) {
-      _send(axis, 0);
-    }
-    _mount.refresh().ignore();
-    _moving.released();
-  }
-
-  void _stopAll() {
-    _renew?.cancel();
-    _renew = null;
-    // A press this ends: its key or finger may lift later and find nothing
-    // held, so the flag settles here (a later GoTo must block the pad).
-    if (_held != null) _moving.released();
-    if (mounted) setState(() => _held = null);
-    try {
-      ref.read(mountProvider.notifier).abortSlew().catchError((Object e) {
-        if (mounted) _refuse(e);
-        return false;
-      });
-    } catch (_) {
-      // Torn down mid-call; the lease stops a leased move on the rig.
-    }
-  }
-
-  // Fire-and-forget: a release must never wait. A refused start is said once
-  // per press; stop legs stay silent (the lease and Stop back them up).
-  void _send(int axis, double rate, {int? lease}) {
-    try {
-      _mount.moveAxis(axis: axis, rate: rate, leaseMs: lease).catchError((
-        Object e,
-      ) {
-        if (rate != 0 && mounted) _refuse(e);
-        return false;
-      });
-    } catch (_) {
-      // ref.read during teardown; the lease is the backstop.
-    }
+    _hold.press(dir, _rate);
   }
 
   void _refuse(Object e) {
-    if (_refusalShown) return;
-    _refusalShown = true;
     final l10n = context.l10n;
     userNotifier(context, origin: SimpleStatusOrigin.mount)(
       l10n.deviceCouldntMoveMount,
       detail: failureReason(l10n, e),
       error: true,
     );
-    // A refused start stops renewing: the rig said no.
-    _renew?.cancel();
-    _renew = null;
   }
 
   /// The arrow keys or Escape were used since the last pointer down: the ring
@@ -375,7 +230,7 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
     };
     if (e.logicalKey == LogicalKeyboardKey.escape && e is KeyDownEvent) {
       _showKeyRing();
-      _stopAll();
+      _hold.stopAll();
       return KeyEventResult.handled;
     }
     // H is the centre's Home, so the keyboard reaches it too (WCAG 2.1.1).
@@ -391,27 +246,51 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
     _showKeyRing();
     if (e is KeyDownEvent) {
       _press(dir);
-    } else if (e is KeyUpEvent && _held == dir) {
-      _release();
+    } else if (e is KeyUpEvent && _hold.held == dir) {
+      _hold.release();
     }
     return KeyEventResult.handled;
   }
 
   @override
   Widget build(BuildContext context) {
+    if (PhoneLook.sidewaysOf(context)) {
+      // Cells as wide as the card and as high as the panel leave room for.
+      return LayoutBuilder(
+        builder: (context, box) {
+          const gaps = AraSpace.s8 * 4;
+          final wide = (box.maxWidth - gaps) / 3;
+          final high = (simpleSideRoom(context) - 45 - gaps) / 3;
+          final most = 72 * simpleRailScale(context);
+          return _pad(
+            context,
+            Size(wide.clamp(44, most), high.clamp(48, 64)),
+            sideways: true,
+          );
+        },
+      );
+    }
+    return _pad(
+      context,
+      Size.square(kSimplePadCell * simpleRailScale(context)),
+    );
+  }
+
+  Widget _pad(BuildContext context, Size cellSize, {bool sideways = false}) {
     final l10n = context.l10n;
     final off = widget.blocker != null;
-    final size = kSimplePadCell * simpleRailScale(context);
+    final size = cellSize.shortestSide;
     Widget cell(String dir, String label, String semantics) => _PadCell(
       key: Key('simple-mount-pad-$dir'),
-      size: size,
+      size: cellSize,
       label: label,
       semantics: semantics,
-      held: _held == dir,
+      held: _hold.held == dir,
       small: dir.length == 2,
+      plain: sideways,
       onDown: off ? null : () => _press(dir),
       onUp: () {
-        if (_held == dir) _release();
+        if (_hold.held == dir) _hold.release();
       },
     );
     final n = l10n.padNorth,
@@ -429,7 +308,8 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
         if (widget.canHome && !widget.moving)
           _PadCell(
             key: const Key('simple-mount-pad-home'),
-            size: size,
+            size: cellSize,
+            plain: sideways,
             label: l10n.deviceHome,
             semantics: l10n.deviceHome,
             tooltip: l10n.deviceHome,
@@ -437,7 +317,7 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
             // mount home (Stop stays on touch).
             onRelease: true,
             glyph: Icon(
-              Icons.home_rounded,
+              sideways ? Icons.home_outlined : Icons.home_rounded,
               size: size * 0.45,
               color: AraColors.textPrimary,
             ),
@@ -447,7 +327,8 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
         else
           _PadCell(
             key: const Key('simple-mount-pad-stop'),
-            size: size,
+            size: cellSize,
+            plain: sideways,
             label: l10n.deviceStop,
             semantics: l10n.padStopMount,
             // The red square grows with the cell, as the house does.
@@ -455,7 +336,7 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
               dimension: size * kSimpleStopSquare / kSimplePadCell,
               child: const FittedBox(child: SimpleStopSquare()),
             ),
-            onDown: _stopAll,
+            onDown: _hold.stopAll,
             onUp: () {},
           ),
         cell('e', e, l10n.padMoveEast),
@@ -466,11 +347,42 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
         cell('se', '$s$e', l10n.padMoveSouthEast),
       ],
     ];
-    final width = size * 3 + AraSpace.s8 * 2;
+    final width = cellSize.width * 3 + AraSpace.s8 * 2;
+    // Over the pad: its speeds, or why it is off.
+    final Widget top = off
+        ? _why(sideways)
+        : widget.speeds.length > 1
+        ? SimpleSegments<String>(
+            keyPrefix: 'simple-mount-speed',
+            group: l10n.padSpeed,
+            shrinkToFit: true,
+            options: [
+              for (final (id, _) in widget.speeds)
+                (
+                  id,
+                  switch (id) {
+                    'slow' => l10n.padSlow,
+                    'medium' => l10n.padMedium,
+                    _ => l10n.padFast,
+                  },
+                  id,
+                ),
+            ],
+            selected: _speed,
+            onPick: (id) => setState(() => _speed = id),
+          )
+        : const SizedBox(height: 44);
+    final cells = [
+      for (final row in rows)
+        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: row),
+    ];
     return Focus(
       focusNode: _focus,
       onFocusChange: (has) {
-        if (!has && _keyRing) setState(() => _keyRing = false);
+        if (has) return;
+        // The key held down is let go somewhere else: the pad never hears it.
+        _hold.release();
+        if (_keyRing) setState(() => _keyRing = false);
       },
       child: Listener(
         behavior: HitTestBehavior.translucent,
@@ -480,7 +392,7 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
         },
         child: Container(
           key: _keyRing ? const Key('simple-mount-pad-focus') : null,
-          width: width,
+          width: sideways ? null : width,
           // The dials' ring (2 pt Info Blue), drawn over the pad so nothing moves.
           foregroundDecoration: _keyRing
               ? BoxDecoration(
@@ -488,57 +400,63 @@ class _SimpleMountPadState extends ConsumerState<SimpleMountPad>
                   borderRadius: BorderRadius.circular(AraRadius.simplePanel),
                 )
               : null,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            spacing: AraSpace.s8,
-            children: [
-              if (off)
-                SizedBox(
-                  height: 44,
-                  child: Center(
-                    child: Text(
-                      widget.blocker!,
-                      key: const Key('simple-mount-pad-why'),
-                      textAlign: TextAlign.center,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: kSimpleCaption,
-                    ),
-                  ),
-                )
-              else if (widget.speeds.length > 1)
-                SimpleSegments<String>(
-                  keyPrefix: 'simple-mount-speed',
-                  group: l10n.padSpeed,
-                  shrinkToFit: true,
-                  options: [
-                    for (final (id, _) in widget.speeds)
-                      (
-                        id,
-                        switch (id) {
-                          'slow' => l10n.padSlow,
-                          'medium' => l10n.padMedium,
-                          _ => l10n.padFast,
-                        },
-                        id,
+          child: sideways
+              ? PhoneLines(
+                  line: true,
+                  children: [
+                    top,
+                    Padding(
+                      padding: const EdgeInsets.all(AraSpace.s8),
+                      child: Center(
+                        heightFactor: 1,
+                        child: SizedBox(
+                          width: width,
+                          child: Column(spacing: AraSpace.s8, children: cells),
+                        ),
                       ),
+                    ),
                   ],
-                  selected: _speed,
-                  onPick: (id) => setState(() => _speed = id),
                 )
-              else
-                const SizedBox(height: 44),
-              for (final row in rows)
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: row,
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: AraSpace.s8,
+                  children: [top, ...cells],
                 ),
-            ],
-          ),
         ),
       ),
     );
   }
+
+  Widget _why(bool sideways) => sideways
+      // A line of the card, as long as it needs.
+      ? ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            heightFactor: 1,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              child: Text(
+                widget.blocker!,
+                key: const Key('simple-mount-pad-why'),
+                style: kPhoneText.copyWith(height: 1.15),
+              ),
+            ),
+          ),
+        )
+      : SizedBox(
+          height: 44,
+          child: Center(
+            child: Text(
+              widget.blocker!,
+              key: const Key('simple-mount-pad-why'),
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: kSimpleCaption.copyWith(color: AraColors.textPrimary),
+            ),
+          ),
+        );
 }
 
 class _PadCell extends StatelessWidget {
@@ -551,6 +469,7 @@ class _PadCell extends StatelessWidget {
     required this.size,
     this.held = false,
     this.small = false,
+    this.plain = false,
     this.glyph,
     this.tooltip,
     this.onRelease = false,
@@ -563,7 +482,10 @@ class _PadCell extends StatelessWidget {
   /// cancelled (Home: a move must not start on a brush).
   final bool onRelease;
 
-  final double size;
+  final Size size;
+
+  /// On a sideways phone's card: one letter size.
+  final bool plain;
   final String label;
 
   /// Drawn instead of [label] (Home's house, Stop's red square); the label
@@ -612,11 +534,13 @@ class _PadCell extends StatelessWidget {
   );
 
   Widget _face() => Container(
-    width: size,
-    height: size,
+    width: size.width,
+    height: size.height,
     alignment: Alignment.center,
     decoration: BoxDecoration(
-      color: held ? AraColors.selectionBg : AraColors.tileFill,
+      color: held
+          ? AraColors.selectionBg
+          : AraColors.bgInput,
       borderRadius: BorderRadius.circular(AraRadius.simplePanel),
     ),
     child:
@@ -624,14 +548,14 @@ class _PadCell extends StatelessWidget {
         Text(
           label,
           style: kSimpleText.copyWith(
-            fontSize: small
+            fontSize: plain
+                ? kPhoneText.fontSize
+                : small
                 ? AraFontSize.simpleUnit
                 : AraFontSize.simplePadLetter,
             fontWeight: FontWeight.w600,
             color: held
                 ? AraColors.selectionFg
-                : small
-                ? AraColors.textSecondary
                 : AraColors.textPrimary,
           ),
         ),
@@ -690,32 +614,42 @@ class SimplePointingNotifier extends Notifier<SimplePointing> {
     });
     // A check or centring that ends badly with no window open to show it says
     // so in a message pill, as any failed routine does (DESIGN.md pill rule).
+    // The full UI has no pills: its MountPointingListener says it.
     listenSelf((prev, next) {
-      if (_windows > 0 || prev == null || !prev.working) return;
-      final l10n = _l10n;
-      final title = prev.phase == SimplePointingPhase.centring
-          ? l10n.pointingCouldntCentre
-          : l10n.pointingCouldntSolve;
-      final messages = ref.read(simpleMessagesProvider.notifier);
-      if (next.phase == SimplePointingPhase.error) {
-        messages.show(
-          SimpleMessageKind.error,
-          title,
-          detail: next.error,
-          origin: SimpleStatusOrigin.mount,
-        );
-      } else if (next.phase == SimplePointingPhase.result &&
-          next.result?.success == false) {
-        // Amber: the rig works, the frame didn't solve.
-        messages.show(
-          SimpleMessageKind.refused,
-          title,
-          detail: next.result?.note,
-          origin: SimpleStatusOrigin.mount,
-        );
-      }
+      if (prev == null || !ref.read(simpleModeActiveProvider)) return;
+      final failed = failedUnseen(prev, next);
+      if (failed == null) return;
+      ref
+          .read(simpleMessagesProvider.notifier)
+          .show(
+            // Amber: the rig works, the frame didn't solve.
+            next.phase == SimplePointingPhase.error
+                ? SimpleMessageKind.error
+                : SimpleMessageKind.refused,
+            failed.$1,
+            detail: failed.$2,
+            origin: SimpleStatusOrigin.mount,
+          );
     });
     return const SimplePointing();
+  }
+
+  /// What a check or centring that ended badly says, as (title, detail), when
+  /// no window is open to show it; null for any other change.
+  (String, String?)? failedUnseen(SimplePointing was, SimplePointing now) {
+    if (_windows > 0 || !was.working) return null;
+    final title = was.phase == SimplePointingPhase.centring
+        ? _l10n.pointingCouldntCentre
+        : _l10n.pointingCouldntSolve;
+    return switch (now.phase) {
+      // A job without a reason says the title; once is enough.
+      SimplePointingPhase.error => (title, now.error == title ? null : now.error),
+      SimplePointingPhase.result when now.result?.success == false => (
+        title,
+        now.result?.note,
+      ),
+      _ => null,
+    };
   }
 
   /// Mount windows open now: with none, a failure goes to a message pill.
@@ -727,7 +661,10 @@ class SimplePointingNotifier extends Notifier<SimplePointing> {
   /// under way carries on, and its pill with it).
   void closed() {
     if (_windows > 0) _windows--;
-    if (ref.mounted && !state.working) state = const SimplePointing();
+    // The other look's mount page may show the same answer over this window.
+    if (_windows == 0 && ref.mounted && !state.working) {
+      state = const SimplePointing();
+    }
   }
 
   /// The mount moved since the check: drop the answer, so Sync can never
@@ -790,8 +727,13 @@ class SimplePointingNotifier extends Notifier<SimplePointing> {
   }
 
   /// Slews and centres on [raDeg] / [decDeg] (J2000) by repeated solves, then
-  /// checks again.
-  Future<void> centre(double raDeg, double decDeg) async {
+  /// checks again. [askHome] asks "Is the mount at Home?" when the rig refuses
+  /// because the mount's position is unverified; after a yes it goes again.
+  Future<void> centre(
+    double raDeg,
+    double decDeg, {
+    MountHomeAsk? askHome,
+  }) async {
     final api = ref.read(centerApiProvider);
     if (api == null || state.working) return;
     final l10n = _l10n;
@@ -806,6 +748,15 @@ class SimplePointingNotifier extends Notifier<SimplePointing> {
       _poll = Timer.periodic(const Duration(seconds: 1), (_) => _follow(api));
     } catch (e) {
       if (!ref.mounted) return;
+      if (askHome != null && Refusal.mountPoseOf(e) != null) {
+        final before = state.result;
+        state = SimplePointing(result: before);
+        if (await askHome(e)) {
+          if (ref.mounted) await centre(raDeg, decDeg);
+          return;
+        }
+        if (!ref.mounted) return;
+      }
       state = SimplePointing(
         phase: SimplePointingPhase.error,
         error: '${l10n.pointingCouldntCentre}: ${failureReason(l10n, e)}',
@@ -916,6 +867,18 @@ class SimpleMountPointingRow extends ConsumerWidget {
     final exposure = ref.watch(
       exposureControllerProvider.select((e) => e.exposure),
     );
+    final check = SimpleWindowButton(
+      key: const Key('simple-mount-check'),
+      label: l10n.pointingCheck,
+      onTap: busy != null || p.working
+          ? null
+          : () => ref
+                .read(simplePointingProvider.notifier)
+                .check(exposureSeconds: exposure.inMilliseconds / 1000),
+    );
+    if (PhoneLook.sidewaysOf(context)) {
+      return _side(l10n, check, solved: solved, ra: ra, dec: dec);
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AraSpace.s4,
@@ -935,7 +898,9 @@ class SimpleMountPointingRow extends ConsumerWidget {
                     children: [
                       Text(
                         solved ? l10n.pointingSolved : l10n.pointingLabel,
-                        style: kSimpleCaption,
+                        style: kSimpleCaption.copyWith(
+                          color: AraColors.textPrimary,
+                        ),
                       ),
                       Text(
                         '${formatRaHours(ra)} · ${formatDecDegrees(dec)}',
@@ -948,20 +913,7 @@ class SimpleMountPointingRow extends ConsumerWidget {
                   ),
                 ),
               ),
-              Tooltip(
-                message: l10n.pointingCheckHint,
-                child: SimpleWindowButton(
-                  key: const Key('simple-mount-check'),
-                  label: l10n.pointingCheck,
-                  onTap: busy != null || p.working
-                      ? null
-                      : () => ref
-                            .read(simplePointingProvider.notifier)
-                            .check(
-                              exposureSeconds: exposure.inMilliseconds / 1000,
-                            ),
-                ),
-              ),
+              Tooltip(message: l10n.pointingCheckHint, child: check),
             ],
           ),
         ),
@@ -974,7 +926,71 @@ class SimpleMountPointingRow extends ConsumerWidget {
       ],
     );
   }
+
+  /// One line on a sideways phone, to the minute; the solved position, with a
+  /// longer name, in full under it.
+  Widget _side(
+    AppLocalizations l10n,
+    Widget check, {
+    required bool solved,
+    required double? ra,
+    required double? dec,
+  }) {
+    final full = '${formatRaHours(ra)} · ${formatDecDegrees(dec)}';
+    final short = ra == null || dec == null
+        ? full
+        : '${_toTheMinute(formatRaHours(ra))} · '
+              '${_toTheMinute(formatDecDegrees(dec)).replaceFirst('-', '−')}';
+    final button = Tooltip(message: l10n.pointingCheckHint, child: check);
+    return PhoneLines(
+      children: [
+        Row(
+          children: [
+            const SizedBox(width: 14),
+            Expanded(
+              child: MergeSemantics(
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: AraSpace.s8,
+                  children: [
+                    Text(
+                      solved ? l10n.pointingSolved : l10n.pointingLabel,
+                      style: solved ? kSimpleUnit : kPhoneText,
+                    ),
+                    Text(
+                      (solved ? full : short).replaceAll(' ', '\u00A0'),
+                      key: const Key('simple-mount-pointing-radec'),
+                      style: kPhoneText.copyWith(
+                        fontSize: 14,
+                        color: AraColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: AraSpace.s8),
+            button,
+          ],
+        ),
+        if (busy case final why?)
+          PhoneCell(
+            padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+            child: Text(
+              why,
+              key: const Key('simple-mount-check-why'),
+              style: kSimpleCaption,
+            ),
+          ),
+      ],
+    );
+  }
 }
+
+/// "05h 35m" and "−5° 23′": where the mount points, to the minute, for a line
+/// with a name before it and a button behind it.
+String _toTheMinute(String full) => full.substring(0, full.lastIndexOf(' '));
 
 /// Under the Pointing row: a check or centring under way, a failure with the
 /// setting that fixes it, or the answer: how far from the Target, with Sync
@@ -999,6 +1015,14 @@ class SimpleMountPointingResult extends ConsumerWidget {
     final p = ref.watch(simplePointingProvider);
     final notifier = ref.read(simplePointingProvider.notifier);
     final working = kSimpleText.copyWith(color: AraColors.accentConnected);
+    if (PhoneLook.sidewaysOf(context)) {
+      // It is the last of a low panel's lines: scrolled to as it changes.
+      ref.listen(simplePointingProvider.select((p) => p.phase), (_, _) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (context.mounted) sideReveal(context);
+        });
+      });
+    }
     final children = <Widget>[
       if (p.phase == SimplePointingPhase.solving)
         StatusBlink(
@@ -1084,9 +1108,9 @@ class SimpleMountPointingResult extends ConsumerWidget {
           );
     final captions = [
       if (r.solvedToMountArcmin case final m?)
-        l10n.pointingMountOff(simpleSeparation(m)),
+        l10n.pointingMountOff(simpleSeparation(l10n, m)),
       if (r.rotatorSyncedDegrees case final a?)
-        l10n.pointingRotatorSynced('${a.toStringAsFixed(1)}°'),
+        l10n.pointingRotatorSynced('${l10n.decimal(a, 1)}°'),
     ];
     Future<void> sync() async {
       final notify = userNotifier(context, origin: SimpleStatusOrigin.mount);
@@ -1112,8 +1136,8 @@ class SimpleMountPointingResult extends ConsumerWidget {
                 ? const SizedBox.shrink()
                 : Text(
                     name == null
-                        ? l10n.pointingFromLastGoto(simpleSeparation(off))
-                        : l10n.pointingFrom(simpleSeparation(off), name),
+                        ? l10n.pointingFromLastGoto(simpleSeparation(l10n, off))
+                        : l10n.pointingFrom(simpleSeparation(l10n, off), name),
                     key: const Key('simple-mount-pointing-offset'),
                     style: kSimpleText,
                   ),
@@ -1135,9 +1159,17 @@ class SimpleMountPointingResult extends ConsumerWidget {
               label: l10n.pointingCentre,
               onTap: busy != null
                   ? null
+                  // Item L — an unverified mount asks "Is the mount at Home?" here.
                   : () => ref
                         .read(simplePointingProvider.notifier)
-                        .centre(target.raDeg, target.decDeg),
+                        .centre(
+                          target.raDeg,
+                          target.decDeg,
+                          askHome: mountHomeAsk(
+                            context,
+                            MountHomeAction.center,
+                          ),
+                        ),
             ),
         ],
       ),

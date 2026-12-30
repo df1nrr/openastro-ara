@@ -153,6 +153,15 @@ namespace OpenAstroAra.Equipment.Equipment.MyTelescope {
             }
         }
 
+        /// <summary>#2356: the pier side the driver reported when the mount was last seen before the meridian, if it has only
+        /// followed the sky since. Null: it was not seen there, or it was moved since. With the target past the meridian now, the
+        /// mount crossed it without a flip.</summary>
+        public PierSide? SideBeforeMeridian { get; set; }
+
+        /// <summary>#2355: Ara neither saw this mount before the meridian nor saw it move to where it points, so with the target past
+        /// the meridian nobody can say if the mount made its flip. A driver can work its side out from the hour angle alone.</summary>
+        public bool SideInDoubt { get; set; }
+
         private double altitude = double.NaN;
 
         public double Altitude {
@@ -265,6 +274,10 @@ namespace OpenAstroAra.Equipment.Equipment.MyTelescope {
         private IList<TrackingMode> trackingModes = new List<TrackingMode>();
 
         public IList<TrackingMode> TrackingModes => trackingModes;
+
+        /// <summary>True while the mount has not answered which tracking rates it offers (or whether tracking can be
+        /// set at all): a mode missing from <see cref="TrackingModes"/> is then not known to be unsupported.</summary>
+        public bool TrackingModesUnread { get; set; }
 
         private bool atHome;
 

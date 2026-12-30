@@ -46,5 +46,43 @@ namespace OpenAstroAra.Test {
 
             Assert.That(offenders, Is.Empty, "the Connect family reaches a device through the connections port, not reflection");
         }
+
+        // The roles that have moved to a narrow port, or that no instruction takes. Add a role here when its mediator goes.
+        [TestCase("WeatherData")]
+        [TestCase("FlatDevice")]
+        [TestCase("SafetyMonitor")]
+        [TestCase("Switch")]
+        [TestCase("Focuser")]
+        [TestCase("Guider")]
+        [TestCase("Rotator")]
+        [TestCase("Dome")]
+        [TestCase("Camera")]
+        [TestCase("FilterWheel")]
+        [TestCase("Imaging")]
+        public void A_retired_role_has_no_mediator_left(string role) {
+            string[] retired = { $"I{role}Mediator", $"I{role}Consumer", $"Headless{role}Mediator" };
+            var assemblies = new[] {
+                typeof(OpenAstroAra.Equipment.Interfaces.IDevice).Assembly,
+                typeof(OpenAstroAra.Sequencer.ISequencerFactory).Assembly,
+                typeof(OpenAstroAra.Server.Services.HeadlessSequencerFactory).Assembly,
+            };
+
+            var left = assemblies.SelectMany(a => a.GetTypes()).Select(t => t.Name).Intersect(retired).ToList();
+
+            Assert.That(left, Is.Empty, $"nothing in the Sequencer goes through the {role} mediator (ADR 0023)");
+        }
+
+        // Rule 9: the plate solvers ask for a device through the narrow ports of their own project.
+        [Test]
+        public void PlateSolving_names_no_mediator() {
+            var files = Directory.GetFiles(Path.Combine(FindRepoRoot(), "OpenAstroAra.PlateSolving"), "*.cs", SearchOption.AllDirectories);
+            Assert.That(files, Is.Not.Empty);
+
+            var offenders = files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(f), @"\bI\w+Mediator\b"))
+                .Select(Path.GetFileName)
+                .ToList();
+
+            Assert.That(offenders, Is.Empty, "a plate solver takes a port of OpenAstroAra.PlateSolving, not a mediator (ADR 0023 rule 9)");
+        }
     }
 }

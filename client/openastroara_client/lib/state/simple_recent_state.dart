@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../services/custom_targets_service.dart';
 import '../services/dso_catalog_service.dart';
 import '../models/stats/stats_target.dart';
-import '../util/tonight_sky_local.dart' show restOfNightSpan;
+import '../util/sky_tonight.dart' show restOfNightSpan;
 import 'settings/site_settings_state.dart';
 import 'sky_atlas/custom_targets_state.dart';
 import 'sky_atlas/tonight_sky_state.dart' show clockProvider, skyClockProvider;
@@ -31,6 +31,11 @@ List<RecentTarget> mergeRecentTargets(
   PlanningDso? Function(String name) resolve,
 ) {
   final byKey = <String, RecentTarget>{};
+  // Imaged since, a typed target is still where it was typed.
+  final own = {
+    for (final t in saved)
+      if (t.source == 'typed') designationKey(t.name): t,
+  };
   void add(String name, double ra, double dec, DateTime when) {
     final key = designationKey(name);
     final old = byKey[key];
@@ -54,6 +59,10 @@ List<RecentTarget> mergeRecentTargets(
     if (byKey.values.where((e) => e.when.isAfter(when)).length >=
         kRecentTargets) {
       break;
+    }
+    if (own[designationKey(t.targetName)] case final at?) {
+      add(t.targetName, at.raDeg, at.decDeg, when);
+      continue;
     }
     final d = resolve(t.targetName);
     if (d != null) add(t.targetName, d.raDeg, d.decDeg, when);
@@ -84,7 +93,7 @@ final simpleRestOfNightProvider =
     Provider.autoDispose<({DateTime from, DateTime to})?>((ref) {
       ref.watch(skyClockProvider);
       return restOfNightSpan(
-        ref.watch(siteSettingsProvider).value ?? const SiteSettings(),
+        ref.watch(siteSettingsProvider).value,
         ref.watch(clockProvider)().toUtc(),
       );
     });

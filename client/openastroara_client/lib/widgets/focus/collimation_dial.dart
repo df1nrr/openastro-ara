@@ -1,8 +1,9 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../l10n/l10n.dart';
 import '../../models/collimation_verdict.dart';
 import '../../state/settings/autofocus_settings_state.dart';
 import '../../theme/ara_colors.dart';
@@ -12,11 +13,14 @@ import '../help_icon.dart';
 /// sweep saw it, with the obstruction shadow drawn where the daemon measured
 /// it (offset exaggerated so a 5 % shift is visible), the headline, the
 /// numbers, and what it usually means for this optical design. Rendered in
-/// the IMAGE frame, as displayed — the eyepiece view needs the train's mirror
-/// flips, which the client cannot know, and the caption says so.
+/// the IMAGE frame, as displayed: the text names the picture. The eyepiece view
+/// needs the train's mirror flips, which the client cannot know; the help says so.
 class CollimationCard extends ConsumerWidget {
   final CollimationVerdict verdict;
-  const CollimationCard({super.key, required this.verdict});
+
+  /// Simple has no help buttons.
+  final bool help;
+  const CollimationCard({super.key, required this.verdict, this.help = true});
 
   static Color colorFor(CollimationSeverity s) => switch (s) {
     CollimationSeverity.good => AraColors.accentConnected,
@@ -27,6 +31,7 @@ class CollimationCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
+    final l10n = context.l10n;
     final color = colorFor(verdict.severity);
     final scopeType = ref.watch(
       autofocusSettingsProvider.select(
@@ -34,7 +39,7 @@ class CollimationCard extends ConsumerWidget {
         (s) => telescopeTypeToWire(s.value?.telescopeType ?? TelescopeType.other),
       ),
     );
-    final hint = collimationHintFor(scopeType, verdict.severity);
+    final hint = collimationHintFor(l10n, scopeType, verdict.severity);
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -46,8 +51,7 @@ class CollimationCard extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Semantics(
-            label:
-                'Donut with the shadow offset ${verdict.offsetPercent.toStringAsFixed(1)} percent toward ${verdict.clockHour} o\'clock',
+            label: l10n.collimationSemantics(verdict.size(l10n), verdict.clockHour),
             child: CustomPaint(
               size: const Size(72, 72),
               painter: CollimationDialPainter(verdict: verdict, color: color),
@@ -62,24 +66,33 @@ class CollimationCard extends ConsumerWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        verdict.headline,
+                        verdict.headline(l10n),
                         style: theme.textTheme.titleSmall?.copyWith(
                           color: color,
                         ),
                       ),
                     ),
-                    const HelpIcon(helpKey: 'focus.collimation'),
+                    if (help) const HelpIcon(helpKey: 'focus.collimation'),
                   ],
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  verdict.detail,
+                  verdict.detail(l10n),
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: AraColors.textSecondary,
                   ),
                 ),
                 if (verdict.severity != CollimationSeverity.good) ...[
+                  if (verdict.focuserPosition case final position?)
+                    Text(
+                      l10n.collimationPicture(position),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: AraColors.textSecondary,
+                      ),
+                    ),
                   const SizedBox(height: 4),
+                  if (verdict.canBeMoreThanSlight)
+                    Text(l10n.collimationCanBeMore, style: theme.textTheme.bodySmall),
                   Text(hint, style: theme.textTheme.bodySmall),
                 ],
               ],

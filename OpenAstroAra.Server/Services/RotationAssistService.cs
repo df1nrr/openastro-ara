@@ -36,9 +36,15 @@ public class RotationAssistNotReadyException : InvalidOperationException {
 /// <summary>The readout's control surface: what the REST endpoints need.</summary>
 public interface IRotationAssistService {
     bool IsActive { get; }
+    /// <summary>#2143 — the readout holds the camera: its loop runs, or Confirm takes its frame. Its reading in
+    /// <see cref="RigOccupancy"/>.</summary>
+    bool IsBusy { get; }
     Task StartAsync(RotationAssistStartRequestDto request, CancellationToken ct);
     /// <summary>Stop the readout (idempotent; waits for the in-flight solve to drain).</summary>
     Task StopAsync();
+    /// <summary>#2344 — drop what an earlier readout measured: a plan asks for a turn now, and the camera may have moved
+    /// since. A readout that runs keeps its own.</summary>
+    void Forget();
     /// <summary>Done: stop the loop and take ONE 1×1 frame at the full plate-solve exposure; the readout ends
     /// <c>confirmed</c> (within tolerance) or <c>not_confirmed</c>.</summary>
     Task ConfirmAsync(CancellationToken ct);
@@ -78,6 +84,7 @@ public sealed partial class RotationAssistService : IRotationAssistService, IDis
     private readonly Func<double> _toleranceDeg;
     private readonly Func<double> _defaultExposureSeconds;
     private readonly ILogger<RotationAssistService> _logger;
+    internal CameraAngleFeed? CameraAngles { get; }
     private readonly SemaphoreSlim _opLock = new(1, 1);
     private readonly object _gate = new();
 
@@ -101,7 +108,9 @@ public sealed partial class RotationAssistService : IRotationAssistService, IDis
     private bool _disposed;
 
     public RotationAssistService(IPositionAngleSolver solver, Func<double> toleranceDeg,
-            Func<double>? defaultExposureSeconds = null, ILogger<RotationAssistService>? logger = null) {
+            Func<double>? defaultExposureSeconds = null, ILogger<RotationAssistService>? logger = null,
+            CameraAngleFeed? cameraAngles = null) {
+        CameraAngles = cameraAngles;
         _solver = solver ?? throw new ArgumentNullException(nameof(solver));
         _toleranceDeg = toleranceDeg ?? throw new ArgumentNullException(nameof(toleranceDeg));
         _defaultExposureSeconds = defaultExposureSeconds ?? (() => 2.0);
@@ -116,7 +125,7 @@ public sealed partial class RotationAssistService : IRotationAssistService, IDis
         }
     }
 
-    private bool IsBusy {
+    public bool IsBusy {
         get {
             lock (_gate) {
                 return _state is "running" or "confirming";
@@ -298,6 +307,24 @@ public sealed partial class RotationAssistService : IRotationAssistService, IDis
         }
     }
 
+    public void Forget() {
+        lock (_gate) {
+            if (_state is "running" or "confirming") {
+                return;
+            }
+            _state = "idle";
+            _target = null;
+            _latest = null;
+            _confirmation = null;
+            _recent.Clear();
+            _frame = null;
+            _frameSeq = 0;
+            _error = null;
+            _cameraLost = false;
+            _consecutiveFailures = 0;
+        }
+    }
+
     public RotationAssistStatusDto GetStatus() {
         var tolerance = ToleranceQuietly();
         var defaultExposure = DefaultExposureQuietly();
@@ -375,6 +402,7 @@ public sealed partial class RotationAssistService : IRotationAssistService, IDis
                     LogSolveFaulted(ex);
                 }
                 if (solved is { } s && double.IsFinite(s.PositionAngleDeg)) {
+                    CameraAngles?.Report(s);
                     var pa = s.PositionAngleDeg;
                     var delta = CenteringService.FoldRotationDelta(target, pa);
                     var jpeg = RenderQuietly(s.Frame);
@@ -464,6 +492,7 @@ public sealed partial class RotationAssistService : IRotationAssistService, IDis
             return;
         }
         if (solved is { } s && double.IsFinite(s.PositionAngleDeg)) {
+            CameraAngles?.Report(s);
             var delta = CenteringService.FoldRotationDelta(target, s.PositionAngleDeg);
             var jpeg = RenderQuietly(s.Frame);
             var tolerance = ToleranceQuietly();

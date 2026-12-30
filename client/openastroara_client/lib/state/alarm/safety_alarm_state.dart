@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,6 +10,10 @@ import 'package:path_provider/path_provider.dart';
 import '../settings/notifications_settings_state.dart';
 import '../simple_mode_state.dart' show companionModeProvider;
 import '../ws/ws_providers.dart';
+import 'alarm_sound_state.dart';
+import 'local_emergency_stop_state.dart';
+
+export 'alarm_sound_state.dart' show SafetyAlarmPlayer, AudioplayersAlarmPlayer;
 
 /// §35.5 bundled tones (generated sine-synth loops shipped in assets/audio/).
 const safetyAlarmTones = <String, String>{
@@ -18,33 +21,6 @@ const safetyAlarmTones = <String, String>{
   'beeps': 'audio/alarm_beeps.wav',
   'chime': 'audio/alarm_chime.wav',
 };
-
-/// The audio surface the controller drives — a seam so tests assert plays
-/// without real audio output.
-abstract interface class SafetyAlarmPlayer {
-  Future<void> playLoop(String assetPath);
-  Future<void> stop();
-  void dispose();
-}
-
-/// Production player: audioplayers at forced-max volume, looping until
-/// stopped — a safety alarm that respects a muted mixer defeats its purpose.
-class AudioplayersAlarmPlayer implements SafetyAlarmPlayer {
-  final AudioPlayer _player = AudioPlayer();
-
-  @override
-  Future<void> playLoop(String assetPath) async {
-    await _player.setReleaseMode(ReleaseMode.loop);
-    await _player.setVolume(1.0);
-    await _player.play(AssetSource(assetPath));
-  }
-
-  @override
-  Future<void> stop() => _player.stop();
-
-  @override
-  void dispose() => _player.dispose();
-}
 
 /// The vibration surface (§41.1, a phone only) — a seam beside
 /// [SafetyAlarmPlayer] so tests assert it without a device motor.
@@ -181,12 +157,29 @@ class SafetyAlarmState {
 /// 3 a.m. siren for a passing cloud you were watching anyway). `safety.safe`
 /// auto-silences; the modal's Silence button stops it manually. The master
 /// on/off is the existing Notifications "Sound alert" toggle.
+///
+/// 2026-12-03 — a run held because the mount stopped tracking
+/// (`sequence.paused` with reason_code `tracking_lost`) rings too, with the
+/// daemon's plain reason; that run's resume or end silences it, and so does
+/// a later `sequence.paused` for that run with no `tracking_lost` reason.
 class SafetyAlarmController extends Notifier<SafetyAlarmState> {
   Timer? _delayTimer;
   SafetyAlarmPlayer? _player;
+  // The runs whose tracking-stop hold rang the alarm; only their resume or
+  // end silences it (never a weather alarm). A set: parallel runs can both be
+  // held (2026-12-04 review).
+  final Set<String> _trackingRunIds = {};
+  // A weather alarm or emergency stop stands until `safety.safe` (2026-12-04
+  // review): with a tracking stop at the same time, the alarm ends only when
+  // both are settled.
+  bool _weatherActive = false;
   bool _delayTouched = false;
   bool _toneTouched = false;
   Future<void>? _restoreDone;
+
+  /// Done once this device's saved tone and delay are in [state]: the flip
+  /// alert rings with them too.
+  Future<void> get restored => _restoreDone ?? Future<void>.value();
 
   // ─── test seams ───
   SafetyAlarmPlayer Function()? playerFactory;
@@ -199,6 +192,7 @@ class SafetyAlarmController extends Notifier<SafetyAlarmState> {
       if (event == null) return;
       switch (event.type) {
         case 'safety.unsafe':
+          _weatherActive = true; // a weather alarm: a resume must not end it
           final reasons = event.payload['reasons'];
           trigger(
             reasons is List && reasons.isNotEmpty
@@ -206,9 +200,42 @@ class SafetyAlarmController extends Notifier<SafetyAlarmState> {
                 : 'Conditions are UNSAFE',
           );
         case 'safety.emergency_stop':
+          // Pressed on this device: no alarm for the person who is standing
+          // here. One that already stands for another reason stays.
+          if (ref.read(localEmergencyStopProvider.notifier).recent) return;
+          _weatherActive = true;
           trigger(kEmergencyStopReason, urgent: true);
         case 'safety.safe':
+          // A tracking-stop alarm is not the weather's: only its run's
+          // resume or end (or Silence) stops it.
+          _weatherActive = false;
+          if (_trackingRunIds.isNotEmpty) return;
           silence();
+        case 'sequence.paused':
+          if (event.payload['reason_code'] != 'tracking_lost') {
+            // The held run paused again for another reason: the user's
+            // Resume settled the tracking stop (the daemon took its reason)
+            // and the run now waits on something else, such as a mount at
+            // rest after a flip. That pause says so on its own.
+            if (!_trackingRunIds.remove(event.payload['sequence_id'])) return;
+            if (_trackingRunIds.isEmpty && !_weatherActive) silence();
+            return;
+          }
+          final text = event.payload['reason_text'];
+          trigger(
+            text is String && text.isNotEmpty ? text : kTrackingLostReason,
+          );
+          // Recorded even under a weather alarm, so `safety.safe` leaves the
+          // ringing to this held run.
+          final heldRun = event.payload['sequence_id'];
+          if (heldRun is String) _trackingRunIds.add(heldRun);
+        case 'sequence.resumed' ||
+            'sequence.stopped' ||
+            'sequence.aborted' ||
+            'sequence.complete' ||
+            'sequence.failed':
+          if (!_trackingRunIds.remove(event.payload['sequence_id'])) return;
+          if (_trackingRunIds.isEmpty && !_weatherActive) silence();
       }
     });
     _restoreDone = _restore();
@@ -298,17 +325,23 @@ class SafetyAlarmController extends Notifier<SafetyAlarmState> {
     if (ref.read(companionModeProvider)) {
       ref.read(safetyAlarmHapticsProvider).start();
     }
-    _player ??= (playerFactory ?? AudioplayersAlarmPlayer.new)();
+    final player = _player ??=
+        (playerFactory ?? AudioplayersAlarmPlayer.new)();
+    final tone = safetyAlarmTones[state.tone] ?? safetyAlarmTones['siren']!;
     unawaited(
-      _player!
-          .playLoop(safetyAlarmTones[state.tone] ?? safetyAlarmTones['siren']!)
-          .catchError((Object e) => debugPrint('safety alarm play failed: $e')),
+      ref
+          .read(alarmSoundProblemProvider.notifier)
+          .ring(() => player.playLoop(tone)),
     );
   }
 
   /// Stops the countdown and/or the tone — the modal's Silence button and
   /// the daemon's `safety.safe` both land here.
   void silence() {
+    _trackingRunIds.clear();
+    // Silenced is answered: a held run's later resume must not keep ringing
+    // for a weather alarm the user already silenced (2026-12-04 review).
+    _weatherActive = false;
     _delayTimer?.cancel();
     _delayTimer = null;
     if (state.ringing) {
@@ -330,7 +363,16 @@ class SafetyAlarmController extends Notifier<SafetyAlarmState> {
 /// The alarm's reason for a `safety.emergency_stop` on its own.
 const kEmergencyStopReason = 'EMERGENCY STOP triggered';
 
+/// The alarm's reason for a tracking-stop hold whose `sequence.paused` frame
+/// carries no text.
+const kTrackingLostReason = 'The mount stopped tracking. The run is paused.';
+
 final safetyAlarmProvider =
     NotifierProvider<SafetyAlarmController, SafetyAlarmState>(
       SafetyAlarmController.new,
     );
+
+/// The alarm is on the screen, ringing or about to.
+final safetyAlarmShowingProvider = Provider<bool>(
+  (ref) => ref.watch(safetyAlarmProvider.select((a) => a.pending || a.ringing)),
+);

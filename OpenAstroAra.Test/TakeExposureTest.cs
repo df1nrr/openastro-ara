@@ -14,6 +14,7 @@
 
 using NUnit.Framework;
 using OpenAstroAra.Core.Model.Equipment;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem.Imaging;
 using OpenAstroAra.Server.Services;
 using OpenAstroAra.Server.Services.Equipment;
@@ -26,13 +27,13 @@ namespace OpenAstroAra.Test {
     /// NINA-verbatim JSON surface round-trips through the real engine (including the §38k-6
     /// namespace remap that resolves NINA-exported <c>$type</c> strings), clone preserves every
     /// JsonProperty, and Validate gates on the camera mediator. The live capture is exercised by
-    /// the camera integration test via <c>IImagingMediator.CaptureImage</c>.
+    /// the camera integration test via <c>IImagingRole.CaptureImage</c>.
     /// </summary>
     [TestFixture]
     public class TakeExposureTest {
 
         private static TakeExposure NewPrototype() =>
-            new(new HeadlessCameraMediator(), new HeadlessImagingMediator());
+            new(Moq.Mock.Of<ICameraRole>(), Moq.Mock.Of<IImagingRole>());
 
         [Test]
         public void Validate_fails_when_camera_not_connected() {

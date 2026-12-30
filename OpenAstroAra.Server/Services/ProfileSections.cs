@@ -12,6 +12,7 @@
 
 #endregion "copyright"
 
+using OpenAstroAra.Equipment.Equipment.MyGuider.PHD2;
 using OpenAstroAra.Server.Contracts;
 using System;
 using System.Collections.Generic;
@@ -191,12 +192,21 @@ internal static class ProfileSections {
             MeridianRecalGuider: true, OnAltitudeLimit: "skip_target",
             ParkIfNoMoreTargets: true, OnGuiderLost: "pause_and_retry",
             GuiderRetryTimeoutSec: 60, SkipTargetIfRecoveryFails: true),
-        kept: ["OnUnsafe", "AutoResumeWhenSafe", "ResumeDelayMin", "MeridianFlipAuto", "MeridianPauseMin", "MeridianRecenter", "MeridianRecalGuider", "OnAltitudeLimit", "ParkIfNoMoreTargets", "OnGuiderLost", "GuiderRetryTimeoutSec", "SkipTargetIfRecoveryFails", "OnDiskSpaceCritical", "CalibrationCaptureDefault", "FlipSafetyEnabled", "ExpectedFlipSlewSeconds", "UnattendedEscalation", "UnattendedShutdownEnabled", "UnattendedShutdownWaitMinutes", "WeatherTriggersEnabled", "MaxWindKmh", "MaxHumidityPct", "MinDewDeltaC", "FlatTargetAdu", "FlatTargetAduTolerancePct", "FlatFramesPerFilter", "PostFlatParkMount", "SkyFlatTargetAdu", "SkyFlatFramesPerFilter", "SkyFlatTargetAzimuth", "SkyFlatTargetAltitude", "SkyFlatStopAtMaxAdu", "SkyFlatStopAtMinAdu", "SkyFlatSunAltitude", "HotReconnectEnabled", "OnCameraLost", "OnMountLost", "OnTrackingLost", "SwitchValueTolerancePct", "MeridianRefocus", "MeridianRefocusTempThresholdC", "MeridianGuiderRecal", "UnattendedWindowStart", "UnattendedWindowEnd", "FlatTargetPercent", "MinutesAfterMeridian", "MaxMinutesAfterMeridian", "StopBeforeMeridianMin"],
+        kept: ["OnUnsafe", "AutoResumeWhenSafe", "ResumeDelayMin", "MeridianFlipAuto", "MeridianPauseMin", "MeridianRecenter", "MeridianRecalGuider", "OnAltitudeLimit", "ParkIfNoMoreTargets", "OnGuiderLost", "GuiderRetryTimeoutSec", "SkipTargetIfRecoveryFails", "OnDiskSpaceCritical", "CalibrationCaptureDefault", "FlipSafetyEnabled", "ExpectedFlipSlewSeconds", "UnattendedEscalation", "UnattendedShutdownEnabled", "UnattendedShutdownWaitMinutes", "WeatherTriggersEnabled", "MaxWindKmh", "MaxHumidityPct", "MinDewDeltaC", "FlatTargetAdu", "FlatTargetAduTolerancePct", "FlatFramesPerFilter", "PostFlatParkMount", "SkyFlatTargetAdu", "SkyFlatFramesPerFilter", "SkyFlatTargetAzimuth", "SkyFlatTargetAltitude", "SkyFlatStopAtMaxAdu", "SkyFlatStopAtMinAdu", "SkyFlatSunAltitude", "HotReconnectEnabled", "OnCameraLost", "OnMountLost", "OnTrackingLost", "SwitchValueTolerancePct", "MeridianRefocus", "MeridianRefocusTempThresholdC", "MeridianGuiderRecal", "UnattendedWindowStart", "UnattendedWindowEnd", "FlatTargetPercent", "MinutesAfterMeridian", "MaxMinutesAfterMeridian", "StopBeforeMeridianMin", "ClearanceLimitEnabled", "ClearanceMaxAltitudeDeg", "MeridianUseSideOfPier"],
         stripped: ["FirstFlipConfirmed", "FirstFlipCompletedUtc", "FirstFlipPierSideChanged"],
         strip: WithoutFirstFlip,
-        heal: // #1589 - a confirmation always has its completed flip on record. A true without one was written
-              // before any flip ran (the old executor confirmed when its 60 s wait ended), so it proves nothing.
-            (v, _) => v.FirstFlipConfirmed && v.FirstFlipCompletedUtc is null ? v with { FirstFlipConfirmed = false } : v);
+        heal: (v, _) => HealSafetyPolicies(v));
+
+    /// <summary>#1589 — the stored safety policies repaired:
+    /// - a confirmation always has its completed flip on record. A true without one was written before any
+    ///   flip ran (the old executor confirmed when its 60 s wait ended), so it proves nothing.
+    /// - "Stop before meridian" is one of <see cref="MeridianPause.Choices"/>; an older value (0, 7, 45 ...)
+    ///   snaps up to the next choice, so the PUT check never refuses what a client loaded.</summary>
+    internal static SafetyPoliciesDto HealSafetyPolicies(SafetyPoliciesDto v) {
+        var healed = v.FirstFlipConfirmed && v.FirstFlipCompletedUtc is null ? v with { FirstFlipConfirmed = false } : v;
+        var pause = MeridianPause.Snap(healed.MeridianPauseMin);
+        return pause == healed.MeridianPauseMin ? healed : healed with { MeridianPauseMin = pause };
+    }
 
     /// <summary>Method, sweep and trigger judgement; the focuser backlash is measured on the donor's focuser.</summary>
     public static readonly ProfileSection<AutofocusSettingsDto> Autofocus = new(
@@ -228,12 +238,24 @@ internal static class ProfileSections {
             DownsampleFactor: 0, // 0 = auto from the pixel scale (#1136)
             TimeoutSeconds: 60, UseBlindFallback: true,
             CenterAfterSlew: true, SyncToCoordinates: true, MaxIterations: 5,
-            ConvergenceToleranceArcsec: 60.0),
-        kept: ["Engine", "SearchRadiusDeg", "DownsampleFactor", "TimeoutSeconds", "UseBlindFallback", "CenterAfterSlew", "SyncToCoordinates", "MaxIterations", "ConvergenceToleranceArcsec"],
+            ConvergenceToleranceArcsec: 60.0, RetryDelaySec: 0),
+        kept: ["Engine", "SearchRadiusDeg", "DownsampleFactor", "TimeoutSeconds", "UseBlindFallback", "CenterAfterSlew", "SyncToCoordinates", "MaxIterations", "ConvergenceToleranceArcsec", "RetryDelaySec"],
         stripped: ["PathOrEndpoint", "IndexDownloadPath"],
         strip: v => v with { PathOrEndpoint = "", IndexDownloadPath = "" },
         heal: // #1121/#1136 - a stock solver path becomes the bundled /opt/openastroara/astap_cli once it is on disk.
-            (v, fileExists) => SolverPathMigration.Migrate(v, fileExists));
+            (v, fileExists) => SolverPathMigration.Migrate(HealPlateSolve(v), fileExists));
+
+    /// <summary>#1589 — the longest wait between solve tries, in seconds (10 minutes).</summary>
+    internal const int MaxRetryDelaySec = 600;
+
+    /// <summary>#1589 — the wait between solve tries is 0 to <see cref="MaxRetryDelaySec"/>, so the PUT check
+    /// never refuses what a client loaded (a hand-edited profile.json or an imported share file may hold any
+    /// number), and a profile without the key (older than the key) reads 0.</summary>
+    internal static PlateSolveSettingsDto HealPlateSolve(PlateSolveSettingsDto v) => v.RetryDelaySec switch {
+        not >= 0 => v with { RetryDelaySec = 0 },
+        > MaxRetryDelaySec => v with { RetryDelaySec = MaxRetryDelaySec },
+        _ => v,
+    };
 
     /// <summary>A single enum; notify_only never auto-pauses a sequence (§51).</summary>
     public static readonly ProfileSection<DiagnosticsModeDto> DiagnosticsMode = new(
@@ -255,12 +277,14 @@ internal static class ProfileSections {
         (st, v) => st.PutPhd2Settings(v!),
         new(
             Host: "localhost", Port: DefaultPhd2Port, Phd2Profile: "Default",
-            DitherEnabled: true, DitherEveryNFrames: 1, DitherPixels: 5.0,
-            SettlePixels: 1.5, SettleTimeSec: 10, SettleTimeoutSec: 60,
-            ForceCalibrationEachSession: false,
+            DitherEnabled: true, DitherEveryNFrames: 1, DitherMainPx: GuidingUnits.DefaultDitherMainPx,
+            SettleArcsec: GuidingUnits.DefaultSettleArcsec, SettleTimeSec: 10, SettleTimeoutSec: 60,
             GuideFocalLength: 0, GuidePixelSize: 0, RaAggressiveness: 0.7,
-            DecAggressiveness: 0.7, MinimumMove: 0.15, DecGuideMode: "auto", DecMinimumMove: 0.15),
-        kept: ["DitherEnabled", "DitherEveryNFrames", "DitherPixels", "SettlePixels", "SettleTimeSec", "SettleTimeoutSec", "ForceCalibrationEachSession", "RaAggressiveness", "DecAggressiveness", "MinimumMove", "DecGuideMode", "GuideExposureMinMs", "GuideExposureMaxMs", "GuideExposureMs", "DecMinimumMove", "GuideCameraGain"],
+            // RA Hysteresis and Dec Resist Switch, PHD2's defaults. The minimum move is PHD2's floor until the
+            // guide optics are known; then it follows the guide image scale (GuidingUnits.DefaultMinMovePx).
+            DecAggressiveness: 1.0, MinimumMove: GuidingUnits.FallbackMinMovePx, DecGuideMode: "auto",
+            DecMinimumMove: GuidingUnits.FallbackMinMovePx),
+        kept: ["DitherEnabled", "DitherEveryNFrames", "DitherMainPx", "SettleArcsec", "SettleTimeSec", "SettleTimeoutSec", "RaAggressiveness", "DecAggressiveness", "MinimumMove", "DecGuideMode", "GuideExposureMinMs", "GuideExposureMaxMs", "GuideExposureMs", "DecMinimumMove", "GuideCameraGain"],
         stripped: ["Host", "Port", "Phd2Profile", "GuideFocalLength", "GuidePixelSize", "GuiderCamera", "GuiderCameraId", "GuiderCameraAlpacaUniqueId", "GuiderMount", "GuiderAuxMount", "GuiderRotator", "GuiderAlpacaHost", "GuiderAlpacaPort", "GuiderSetupType", "Phd2ProfileId"],
         strip: v => v with {
             Host = "",
@@ -280,7 +304,17 @@ internal static class ProfileSections {
             GuiderAlpacaHost = "",
             GuiderAlpacaPort = 0,
             GuiderSetupType = "guide_scope",
-        });
+        },
+        // #2249 - a section written before the dither and settle tolerance moved to main-camera pixels and
+        // arc-seconds has neither key, so both read 0, which the daemon already guides with as unset
+        // (StoreBackedProfileService's mapping). Heal them to those defaults, so the stored section,
+        // GET /profile/phd2 and a share say what the daemon does.
+        heal: (v, _) => v.DitherMainPx > 0 && v.SettleArcsec > 0
+            ? v
+            : v with {
+                DitherMainPx = v.DitherMainPx > 0 ? v.DitherMainPx : GuidingUnits.DefaultDitherMainPx,
+                SettleArcsec = v.SettleArcsec > 0 ? v.SettleArcsec : GuidingUnits.DefaultSettleArcsec,
+            });
 
     /// <summary>Every type auto-connects by default: auto-connect only tries devices the user connected before, so all-on is safe for unconfigured types and a working rig comes back after a reboot. A share keeps the booleans.</summary>
     public static readonly ProfileSection<EquipmentConnectionDto> EquipmentConnection = new(
@@ -388,7 +422,7 @@ internal static class ProfileSections {
         (st, v) => st.PutFocusCalibration(v),
         null,
         kept: [],
-        stripped: ["Samples", "CalibratedUtc", "FocuserTemperatureC", "Filter", "CurveHalfWidthSteps", "InFocusHfr", "BacklashUpSteps", "BacklashVerified"],
+        stripped: ["Samples", "CalibratedUtc", "FocuserTemperatureC", "Filter", "CurveHalfWidthSteps", "InFocusHfr", "BacklashUpSteps", "BacklashVerified", "InFocusBinnedHfr"],
         strip: _ => null);
 
     /// <summary>Everything invalid until a build stamps it. The donor's dark library and defect map live on the donor's guider host (§30.7.4).</summary>
@@ -400,12 +434,16 @@ internal static class ProfileSections {
         (st, v) => st.PutCalibrationState(v!),
         CalibrationStateDto.Empty,
         kept: [],
-        stripped: ["DarkLibrary", "DefectMap"],
+        stripped: ["DarkLibrary", "DefectMap", "GuiderCalibration", "GuidingAssistant", "GuideDarks", "CameraAngle"],
         strip: _ => CalibrationStateDto.Empty,
         heal: // e-4b-2 - back-fill missing entries too; never-calibrated is the safe default for any hole.
             (v, _) => new CalibrationStateDto(
                 DarkLibrary: (GuiderCalibrationEntryDto?)v.DarkLibrary ?? new GuiderCalibrationEntryDto(),
-                DefectMap: (GuiderCalibrationEntryDto?)v.DefectMap ?? new GuiderCalibrationEntryDto()));
+                DefectMap: (GuiderCalibrationEntryDto?)v.DefectMap ?? new GuiderCalibrationEntryDto(),
+                GuiderCalibration: v.GuiderCalibration,
+                GuidingAssistant: v.GuidingAssistant,
+                GuideDarks: v.GuideDarks,
+                CameraAngle: v.CameraAngle));
 
     /// <summary>Polar-alignment tuning (exposure, tolerance, loop cadence); no path, network or identity.</summary>
     public static readonly ProfileSection<PolarAlignSettingsDto> PolarAlign = new(
@@ -415,7 +453,7 @@ internal static class ProfileSections {
         st => st.GetPolarAlignSettings(),
         (st, v) => st.PutPolarAlignSettings(v!),
         new(),
-        kept: ["ExposureSeconds", "Binning", "TargetToleranceArcmin", "SeedRotationDeg", "LoopCadenceMs", "SettleSeconds", "LoopMode", "CheckStepDeg", "CoarseExposureSeconds", "PolarAlignerAuto", "StopTrackingWhenDone", "Camera", "FramesPerPoint"],
+        kept: ["ExposureSeconds", "Binning", "TargetToleranceArcmin", "TurnSpreadDeg", "LoopCadenceMs", "SettleSeconds", "LoopMode", "CoarseExposureSeconds", "PolarAlignerAuto", "Camera", "FramesPerPoint", "EastDirection", "StartMode"],
         stripped: []);
 
     /// <summary>Guard thresholds and probe ladder: tuning judgement.</summary>
@@ -437,7 +475,7 @@ internal static class ProfileSections {
         st => st.GetGuiderAdvancedSettings(),
         (st, v) => st.PutGuiderAdvancedSettings(v!),
         new(),
-        kept: ["MultiStarEnabled", "FastRecenter", "TolerateJumps", "TolerateJumpsThresholdPx", "MinStarHfd", "MaxStarHfd", "MinStarSnr", "MassChangeThresholdEnabled", "MassChangeThreshold", "SearchRegionPx", "AutoExposureMinMs", "AutoExposureMaxMs", "AutoExposureTargetSnr", "NoiseReduction", "UseSubframes", "MaxRaDurationMs", "MaxDecDurationMs", "BacklashEnabled", "BacklashPulseMs", "BacklashFloorMs", "BacklashCeilingMs", "AssumeOrthogonal", "StopGuidingWhenSlewing", "CalFlipRequiresDecFlip", "VariableDelayEnabled", "VariableDelayShortS", "VariableDelayLongS", "DitherScaleFactor", "DitherRaOnly", "RaAlgorithm", "DecAlgorithm"],
+        kept: ["MultiStarEnabled", "FastRecenter", "TolerateJumps", "TolerateJumpsThresholdPx", "MinStarHfd", "MaxStarHfd", "MinStarSnr", "MassChangeThresholdEnabled", "MassChangeThreshold", "SearchRegionPx", "AutoExposureMinMs", "AutoExposureMaxMs", "AutoExposureTargetSnr", "NoiseReduction", "UseSubframes", "MaxRaDurationMs", "MaxDecDurationMs", "BacklashEnabled", "BacklashPulseMs", "BacklashFloorMs", "BacklashCeilingMs", "AssumeOrthogonal", "StopGuidingWhenSlewing", "CalFlipRequiresDecFlip", "VariableDelayEnabled", "VariableDelayShortS", "VariableDelayLongS", "DitherScaleFactor", "DitherRaOnly", "RaAlgorithm", "DecAlgorithm", "GuideCameraFixedPatternNoise", "AraTunesGuiding"],
         stripped: []);
 
     /// <summary>Home on first connect is on by default. Both fields are the donor's tuning judgement, so a share keeps them.</summary>
@@ -539,6 +577,19 @@ internal static class ProfileSections {
         stripped: ["FollowMount", "DomeRadiusMm", "ScopePositionNorthSouthMm", "ScopePositionEastWestMm", "ScopePositionUpDownMm", "MountType", "GemAxisMm", "LateralAxisMm", "DecOffsetHorizontalMm", "AzimuthToleranceDegrees", "SynchronizeDuringMountSlew", "DomeSyncTimeoutSeconds"],
         strip: _ => null);
 
+    /// <summary>Nothing set until the wizard writes it. The rotator limits are the donor's cables and the address is the donor's network; the settle time is tuning judgement.</summary>
+    public static readonly ProfileSection<RigSetupDto> RigSetup = new(
+        "RigSetup",
+        s => s.RigSetup,
+        (s, v) => s with { RigSetup = v! },
+        st => st.GetRigSetup(),
+        (st, v) => st.PutRigSetup(v!),
+        RigSetupDto.Default,
+        kept: ["SlewSettleSeconds"],
+        stripped: ["RotatorMinAngleDeg", "RotatorMaxAngleDeg", "AlpacaBridgeAddress"],
+        strip: v => v with { RotatorMinAngleDeg = null, RotatorMaxAngleDeg = null, AlpacaBridgeAddress = null },
+        heal: (v, _) => RigSetupValidator.Heal(v));
+
     /// <summary>
     /// Every section, in the order Apply writes them. The order matters in one place: Safety policies come
     /// before Optics, because a store resets the first-flip confirmation when Optics changes (§58.8).
@@ -574,6 +625,7 @@ internal static class ProfileSections {
         CoolingFan,
         FilterFocusOffsets,
         Dome,
+        RigSetup,
     ];
 
     /// <summary>

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../l10n/l10n.dart';
@@ -10,6 +10,7 @@ import '../../../util/friendly_error.dart';
 import '../../../widgets/settings/editable_field.dart';
 import '../../../widgets/settings/section_panel.dart';
 import '../../../widgets/settings/settings_row.dart';
+import '../../../theme/ara_colors.dart';
 
 /// #1736 Imaging → Polar align: the routine's knobs (profile section
 /// `polar_align`). Each edit saves at once through
@@ -25,6 +26,16 @@ class ImagingPolarPanel extends ConsumerStatefulWidget {
 
 class _ImagingPolarPanelState extends ConsumerState<ImagingPolarPanel>
     with SectionPanel {
+  static const _auto = 'auto';
+  static const _east = 'east';
+  static const _west = 'west';
+
+  static String _eastDirectionKey(bool? east) => switch (east) {
+    null => _auto,
+    true => _east,
+    false => _west,
+  };
+
   @override
   List<PanelSection> get sections => [polarAlignSettingsProvider];
 
@@ -64,11 +75,11 @@ class _ImagingPolarPanelState extends ConsumerState<ImagingPolarPanel>
       label: label,
       helpKey: helpKey,
       hint: hint,
-      currentValue: polarKnobText(current),
+      currentValue: polarKnobText(l10n, current),
       getCanonical: () =>
-          polarKnobText(read(ref.read(polarAlignSettingsProvider).value ?? s)),
+          polarKnobText(l10n, read(ref.read(polarAlignSettingsProvider).value ?? s)),
       parse: (text) {
-        final v = double.tryParse(text);
+        final v = context.l10n.readNumber(text);
         final now = ref.read(polarAlignSettingsProvider).value ?? s;
         if (v != null && v >= range.min && v <= range.max && v != read(now)) {
           save((x) => apply(x, v));
@@ -98,41 +109,24 @@ class _ImagingPolarPanelState extends ConsumerState<ImagingPolarPanel>
           onChanged: (v) => save((x) => x.copyWith(polarAlignerAuto: v)),
           hint: s.polarAlignerAuto ? l10n.polarKnobAlignerAutoOn : l10n.polarKnobAlignerAutoOff,
         ),
-        // #2048 NINA's StopTrackingWhenDone: on by default.
-        SettingsSwitchRow(
-          label: l10n.polarKnobStopTracking,
-          helpKey: 'img.polar.stop_tracking_when_done',
-          value: s.stopTrackingWhenDone,
-          onChanged: (v) => save((x) => x.copyWith(stopTrackingWhenDone: v)),
-          hint: s.stopTrackingWhenDone ? l10n.polarKnobStopTrackingOn : l10n.polarKnobStopTrackingOff,
+        number(
+          l10n.paKnobSpread,
+          s.turnSpreadDeg,
+          (x) => x.turnSpreadDeg,
+          (x, v) => x.copyWith(turnSpreadDeg: v),
+          helpKey: 'img.polar.turn_spread_deg',
+          range: polarTurnSpreadRange,
+          hint: l10n.paKnobSpreadHint,
         ),
         number(
-          l10n.polarKnobTurn,
-          s.seedRotationDeg,
-          (x) => x.seedRotationDeg,
-          (x, v) => x.copyWith(seedRotationDeg: v),
-          helpKey: 'img.polar.seed_rotation_deg',
-          range: polarSeedRotationRange,
-          hint: l10n.polarKnobTurnHint,
-        ),
-        number(
-          l10n.polarKnobVerifyStep,
-          s.checkStepDeg,
-          (x) => x.checkStepDeg,
-          (x, v) => x.copyWith(checkStepDeg: v),
-          helpKey: 'img.polar.check_step_deg',
-          range: polarCheckStepRange,
-          hint: l10n.polarKnobVerifyStepHint,
-        ),
-        number(
-          l10n.polarKnobRoughExposure,
+          l10n.polarKnobMainExposure,
           s.coarseExposureSeconds,
           (x) => x.coarseExposureSeconds,
           (x, v) => x.copyWith(coarseExposureSeconds: v),
           helpKey: 'img.polar.coarse_exposure_seconds',
           range: polarCoarseExposureRange,
         ),
-        // #2082 the measurement's camera; Rough first is always the main one.
+        // #2082 the measurement's camera.
         SettingsDropdownRow<String>(
           key: const Key('polar-knob-camera'),
           label: l10n.polarKnobCamera,
@@ -166,6 +160,37 @@ class _ImagingPolarPanelState extends ConsumerState<ImagingPolarPanel>
               save((x) => x.copyWith(framesPerPoint: v));
             }
           },
+        ),
+        // #2081 the way a run's turns go (NINA's East direction).
+        SettingsDropdownRow<String>(
+          key: const Key('polar-knob-east-direction'),
+          label: l10n.polarKnobEastDirection,
+          helpKey: 'img.polar.east_direction',
+          value: _eastDirectionKey(s.eastDirection),
+          items: {
+            _auto: l10n.polarKnobEastDirectionAuto,
+            _east: l10n.polarKnobEastDirectionEast,
+            _west: l10n.polarKnobEastDirectionWest,
+          },
+          onChanged: (v) {
+            final now = ref.read(polarAlignSettingsProvider).value ?? s;
+            if (v == null || v == _eastDirectionKey(now.eastDirection)) return;
+            final east = switch (v) {
+              _east => true,
+              _west => false,
+              _ => null,
+            };
+            save((x) => x.withEastDirection(east));
+          },
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(
+            l10n.polarKnobEastDirectionHint,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: AraColors.textDisabled,
+            ),
+          ),
         ),
       ],
     );

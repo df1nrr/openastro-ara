@@ -1,15 +1,19 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../models/equipment_device_status.dart';
 import '../../../models/flat_panel_status.dart';
+import '../../../state/equipment/device_command_state.dart';
+import '../../../state/equipment/flat_panel_command_state.dart';
 import '../../../state/equipment/flat_panel_state.dart';
 import '../../../state/settings/equipment_connection_state.dart';
 import '../../../state/settings/safety_policies_state.dart';
 import '../../../theme/ara_colors.dart';
 import '../../../widgets/help_icon.dart';
+import '../../../widgets/equipment/ask_before_gear_moves.dart';
 import '../../../widgets/equipment/equipment_connection_card.dart';
 import '../../../widgets/settings/auto_connect_row.dart';
+import '../../../widgets/settings/section_load_state.dart';
 import '../../../widgets/settings/settings_row.dart';
 import '../../../util/friendly_error.dart';
 import '../../../l10n/l10n.dart';
@@ -26,21 +30,20 @@ class EquipmentFlatPanel extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Read only: the rig's copy once it loads (ADR 0015), the defaults until.
-    final policies =
-        ref.watch(safetyPoliciesProvider).value ?? const SafetyPolicies();
+    // Read only: the rig's copy once it loads (ADR 0015); not loaded until.
+    final policies = ref.watch(safetyPoliciesProvider).value;
     final status = ref.watch(flatPanelProvider);
     final notifier = ref.read(flatPanelProvider.notifier);
 
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const SettingsSectionHeader('Connection'),
+        SettingsSectionHeader(context.l10n.wizardReviewSecConnection),
         EquipmentConnectionCard<FlatPanelStatus>(
           status: status,
           deviceType: EquipmentDeviceType.flatPanel,
-          deviceTypeLabel: 'flat panel',
-          emptyLabel: 'No flat panel connected.',
+          deviceTypeLabel: context.l10n.equipmentTypeWord('flatPanel'),
+          emptyLabel: context.l10n.equipmentNone('flatPanel'),
           onConnect: notifier.connect,
           onDisconnect: notifier.disconnect,
           onReconnect: notifier.reconnect,
@@ -49,25 +52,33 @@ class EquipmentFlatPanel extends ConsumerWidget {
           connectedBody: (context, s) => _FlatBody(status: s),
         ),
         AutoConnectRow(EquipmentDeviceType.flatPanel),
-        const SettingsSectionHeader('Flat capture'),
-        SettingsRow(
-          label: 'Auto-brightness target',
-          helpKey: 'eq.flat.auto_brightness_target',
-          value: '${policies.flatTargetPercent.toStringAsFixed(0)}% of the camera\'s range',
-          hint: 'Edit in Settings → Your night → Calibration',
-        ),
-        SettingsRow(
-          label: 'Target tolerance (%)',
-          helpKey: 'eq.flat.target_tolerance',
-          value: policies.flatTargetAduTolerancePct.toString(),
-          hint: 'Edit in Settings → Your night → Calibration',
-        ),
-        SettingsRow(
-          label: 'Frames per filter',
-          helpKey: 'eq.flat.frames_per_filter',
-          value: policies.flatFramesPerFilter.toString(),
-          hint: 'Edit in Settings → Your night → Calibration',
-        ),
+        SettingsSectionHeader(context.l10n.flatPanelCapture),
+        if (policies == null)
+          SectionNotLoadedRows(safetyPoliciesProvider)
+        else ...[
+          SettingsRow(
+            label: context.l10n.flatPanelBrightnessTarget,
+            helpKey: 'eq.flat.auto_brightness_target',
+            value: context.l10n.flatPanelOfCameraRange(
+              policies.flatTargetPercent.toStringAsFixed(0),
+            ),
+            hint: context.l10n.equipmentEditCalibration,
+          ),
+          SettingsRow(
+            label: context.l10n.flatPanelTolerance,
+            helpKey: 'eq.flat.target_tolerance',
+            value: context.l10n.decimalSign(
+              policies.flatTargetAduTolerancePct.toString(),
+            ),
+            hint: context.l10n.equipmentEditCalibration,
+          ),
+          SettingsRow(
+            label: context.l10n.flatPanelFramesPerFilter,
+            helpKey: 'eq.flat.frames_per_filter',
+            value: policies.flatFramesPerFilter.toString(),
+            hint: context.l10n.equipmentEditCalibration,
+          ),
+        ],
       ],
     );
   }
@@ -84,14 +95,14 @@ class _FlatBody extends StatelessWidget {
   Widget build(BuildContext context) {
     return switch (status.connectionState) {
       EquipmentConnectionState.connected => _FlatControls(status: status),
-      EquipmentConnectionState.error => const Row(
+      EquipmentConnectionState.error => Row(
         children: [
-          Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
-          SizedBox(width: 8),
-          Expanded(child: Text('Flat panel read failed — check the device.')),
+          const Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
+          const SizedBox(width: 8),
+          Expanded(child: Text(context.l10n.equipmentReadFailed('flatPanel'))),
         ],
       ),
-      _ => const Text('Reading…'),
+      _ => Text(context.l10n.domePanelReadingSettings),
     };
   }
 }
@@ -110,27 +121,40 @@ class _FlatControls extends ConsumerStatefulWidget {
 }
 
 class _FlatControlsState extends ConsumerState<_FlatControls> {
-  /// The light state we just commanded, held only while the apply is in flight so
-  /// the switch moves under the finger instead of waiting for the device to be
-  /// re-read. Cleared once the daemon confirms (or the command fails), and the
-  /// device's own reading takes over again.
-  bool? _pendingLight;
-
-  /// Brightness being dragged. Non-null only between drag start and commit, so
-  /// the slider follows the finger without the 2s poll yanking it back; cleared
-  /// on commit and the daemon's reading takes over again.
+  /// Brightness being dragged. Non-null only between drag start and release, so
+  /// the slider follows the finger without the 2s poll yanking it back; then the
+  /// shared command holds the level until the panel shows it.
   int? _dragging;
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    const move = GearMove.changeFlatPanel;
+    listenForGearQuestion(context, ref, flatCoverCommandProvider, move, by: this);
+    listenForGearQuestion(context, ref, flatLightCommandProvider, move, by: this);
+    final light = ref.watch(flatLightCommandProvider);
+    // The light on its way: the switch moves under the finger instead of waiting
+    // for the device to be re-read.
+    final lightTo = switch (light.inFlight) {
+      final to? => FlatLightCommandNotifier.turnsOn(to),
+      null => null,
+    };
     final s = widget.status;
-    final (coverIcon, coverText) = s.isMoving
-        ? (Icons.sync, 'Cover moving…')
+    final coverMoving =
+        s.isMoving || ref.watch(flatCoverCommandProvider).inFlight != null;
+    final (coverIcon, coverText) = coverMoving
+        ? (Icons.sync, l10n.deviceCoverMoving)
         : s.coverOpen
-        ? (Icons.unfold_more, 'Cover open')
-        : (Icons.unfold_less, 'Cover closed');
+        ? (Icons.unfold_more, l10n.flatPanelCoverOpen)
+        : (Icons.unfold_less, l10n.flatPanelCoverClosed);
     final max = s.maxBrightness;
-    final level = (_dragging ?? s.brightness).clamp(0, max == 0 ? 0 : max);
+    final asked = light.asks(this) || lightTo != null
+        ? light.target?.brightness
+        : null;
+    final level = (_dragging ?? asked ?? s.brightness).clamp(
+      0,
+      max == 0 ? 0 : max,
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -140,7 +164,7 @@ class _FlatControlsState extends ConsumerState<_FlatControls> {
               Icon(
                 coverIcon,
                 size: 20,
-                color: s.isMoving
+                color: coverMoving
                     ? AraColors.accentInfo
                     : AraColors.textSecondary,
               ),
@@ -149,13 +173,13 @@ class _FlatControlsState extends ConsumerState<_FlatControls> {
               OutlinedButton(
                 // The cover is a single motor: block both buttons while it moves
                 // rather than queue a reversal mid-travel.
-                onPressed: s.isMoving ? null : () => _apply(openCover: true),
-                child: const Text('Open'),
+                onPressed: coverMoving ? null : () => _cover(true),
+                child: Text(l10n.flatPanelOpen),
               ),
               const SizedBox(width: 8),
               OutlinedButton(
-                onPressed: s.isMoving ? null : () => _apply(openCover: false),
-                child: const Text('Close'),
+                onPressed: coverMoving ? null : () => _cover(false),
+                child: Text(l10n.rotateClose),
               ),
               HelpIcon(helpKey: 'eq.flat.cover', device: s.name),
             ],
@@ -175,21 +199,22 @@ class _FlatControlsState extends ConsumerState<_FlatControls> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  _pendingLight != null
+                  lightTo != null
                       ? (s.isMoving
-                            ? 'Waiting for the cover, then turning the light '
-                                  '${_pendingLight! ? 'on' : 'off'}…'
+                            ? (lightTo
+                                  ? l10n.flatPanelLightOnAfterCover
+                                  : l10n.flatPanelLightOffAfterCover)
                             : s.lightWarming
-                            ? 'Light warming up…'
-                            : _pendingLight!
-                            ? 'Turning the light on…'
-                            : 'Turning the light off…')
+                            ? l10n.flatPanelLightWarming
+                            : lightTo
+                            ? l10n.flatPanelTurningOn
+                            : l10n.flatPanelTurningOff)
                       : s.lightWarming
-                      ? 'Light warming up…'
+                      ? l10n.flatPanelLightWarming
                       : s.lightOn
-                      ? 'Light on · brightness ${s.brightness}'
-                      : 'Light off',
-                  style: _pendingLight != null
+                      ? l10n.flatPanelLightOn(s.brightness)
+                      : l10n.flatPanelLightOff,
+                  style: lightTo != null
                       ? const TextStyle(color: AraColors.accentInfo)
                       : null,
                 ),
@@ -198,13 +223,11 @@ class _FlatControlsState extends ConsumerState<_FlatControls> {
                 // Keyed: the panel also hosts the auto-connect switch, and both
                 // the tests and any driver need to target this one unambiguously.
                 key: const Key('flat-light-switch'),
-                value: _pendingLight ?? s.lightOn,
-                // Dead while its own command is in flight: the panel is a single
-                // device and a second tap would only be refused by the notifier's
-                // re-entrancy guard.
-                onChanged: _pendingLight != null
+                value: lightTo ?? s.lightOn,
+                // Dead while its own command is in flight.
+                onChanged: lightTo != null
                     ? null
-                    : (on) => _apply(lightOn: on),
+                    : (on) => _light((on: on, brightness: null)),
               ),
               HelpIcon(helpKey: 'eq.flat.light', device: s.name),
             ],
@@ -223,13 +246,16 @@ class _FlatControlsState extends ConsumerState<_FlatControls> {
                   label: level.toString(),
                   // Disabled until the daemon has read a real max — otherwise the
                   // control would command brightnesses the device rejects.
-                  onChanged: max > 0
+                  onChanged: max > 0 && lightTo == null
                       ? (v) => setState(() => _dragging = v.round())
                       : null,
                   // Commit on release only: dragging fires continuously and each
                   // change is a blocking ASCOM CalibratorOn round-trip.
-                  onChangeEnd: max > 0
-                      ? (v) => _apply(brightness: v.round())
+                  onChangeEnd: max > 0 && lightTo == null
+                      ? (v) {
+                          setState(() => _dragging = null);
+                          _light((on: null, brightness: v.round()));
+                        }
                       : null,
                 ),
               ),
@@ -244,11 +270,11 @@ class _FlatControlsState extends ConsumerState<_FlatControls> {
             ],
           ),
           if (max == 0)
-            const Padding(
-              padding: EdgeInsets.only(left: 28),
+            Padding(
+              padding: const EdgeInsets.only(left: 28),
               child: Text(
-                'Reading the panel\'s brightness range…',
-                style: TextStyle(color: AraColors.textSecondary, fontSize: 12),
+                l10n.flatPanelReadingRange,
+                style: const TextStyle(color: AraColors.textSecondary, fontSize: 12),
               ),
             ),
         ],
@@ -256,58 +282,35 @@ class _FlatControlsState extends ConsumerState<_FlatControls> {
     );
   }
 
-  /// Sends one apply and reports the outcome. Any thrown error surfaces in a
-  /// SnackBar — a silent failure here reads as "the control does nothing", the
-  /// exact complaint this panel exists to fix.
-  Future<void> _apply({bool? openCover, bool? lightOn, int? brightness}) async {
+  /// Both parts change through the shared command: it asks first while a plan
+  /// is on the rig (the light would end up in its frames), and says so when the
+  /// panel does not make the change.
+  void _cover(bool open) => ref
+      .read(flatCoverCommandProvider.notifier)
+      .request(open, by: this, onRefused: _refused());
+
+  void _light(FlatLight to) => ref
+      .read(flatLightCommandProvider.notifier)
+      .request(to, by: this, onRefused: _refused());
+
+  void Function(DeviceCommandRefusal, Object?) _refused() {
     final messenger = ScaffoldMessenger.of(context);
-    // A brightness-only command implies the light's end state too (the daemon maps
-    // any positive level to CalibratorOn and 0 to CalibratorOff), so the switch
-    // must follow the slider — otherwise dragging up from 0 leaves the switch
-    // reading "off" until the next poll, contradicting the light itself.
-    final impliedLight = lightOn ?? (brightness == null ? null : brightness > 0);
-    if (impliedLight != null) setState(() => _pendingLight = impliedLight);
     final l10n = context.l10n;
-    try {
-      final notifier = ref.read(flatPanelProvider.notifier);
-      final performed = await notifier.apply(
-        openCover: openCover,
-        lightOn: lightOn,
-        brightness: brightness,
-      );
-      if (!performed) {
-        messenger.showSnackBar(
-          const SnackBar(content: Text('Another action is still in progress.')),
-        );
-      } else if (!notifier.lastApplyConfirmed) {
-        // The command was accepted but the device never showed it — a jammed
-        // cover, or a panel that refused it in the background. Say so rather than
-        // letting the controls quietly snap back.
-        messenger.showSnackBar(
-          const SnackBar(
-            content: Text(
-              "The panel didn't apply that — check it isn't jammed or busy.",
-            ),
-            backgroundColor: AraColors.accentError,
-          ),
-        );
-      }
-    } catch (e) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text("Couldn't drive the flat panel: ${failureReason(l10n, e)}"),
-          backgroundColor: AraColors.accentError,
-        ),
-      );
-    } finally {
-      // Drop both overrides either way: on success the confirmed reading owns the
-      // value again, on failure the controls must snap back to the device's truth.
-      if (mounted) {
-        setState(() {
-          _dragging = null;
-          _pendingLight = null;
-        });
-      }
-    }
+    return (refusal, error) => messenger.showSnackBar(
+      SnackBar(
+        content: Text(switch (refusal) {
+          DeviceCommandRefusal.busy => l10n.filterDropdownBusy,
+          DeviceCommandRefusal.failed =>
+            '${l10n.deviceCouldntChangeFlatPanel}: '
+                '${failureReason(l10n, error!)}',
+          DeviceCommandRefusal.didntMove =>
+            '${l10n.deviceFlatPanelUnconfirmed}. '
+                '${l10n.deviceFlatPanelUnconfirmedDetail}',
+        }),
+        backgroundColor: refusal == DeviceCommandRefusal.busy
+            ? null
+            : AraColors.accentError,
+      ),
+    );
   }
 }

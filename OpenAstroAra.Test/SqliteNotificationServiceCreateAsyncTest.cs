@@ -12,12 +12,16 @@
 
 #endregion "copyright"
 
+using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.WsEvents;
 using OpenAstroAra.Server.Services;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -106,6 +110,41 @@ namespace OpenAstroAra.Test {
             Assert.That(unread.Items.Any(x => x.Id == id), Is.True);
         }
 
+        [Test]
+        public async Task CreateAsync_tells_connected_apps_once_the_row_can_be_read() {
+            var ws = new Mock<IWsBroadcaster>();
+            var svc = new SqliteNotificationService(_db, logger: null, ws: ws.Object);
+            var id = Guid.NewGuid();
+            var sent = new List<(string Token, JsonElement Payload, bool InList)>();
+            ws.Setup(w => w.PublishAsync(It.IsAny<WsEvent>(), It.IsAny<JsonElement>(), It.IsAny<CancellationToken>()))
+                .Returns<WsEvent, JsonElement, CancellationToken>(async (e, p, ct) => {
+                    var page = await svc.ListAsync(50, null, null, ct);
+                    sent.Add((e.Token, p, page.Items.Any(n => n.Id == id)));
+                });
+
+            await svc.CreateAsync(Sample(id, NotificationSeverity.Critical, "Mount NOT parked"), CancellationToken.None);
+
+            Assert.That(sent, Has.Count.EqualTo(1));
+            Assert.That(sent[0].Token, Is.EqualTo("notification.posted"));
+            Assert.That(sent[0].Payload.GetProperty("id").GetString(), Is.EqualTo(id.ToString()));
+            Assert.That(sent[0].Payload.GetProperty("severity").GetString(), Is.EqualTo("critical"));
+            Assert.That(sent[0].InList, Is.True, "an app that reads the list on the event finds it there");
+        }
+
+        [Test]
+        public async Task A_broadcast_that_fails_does_not_lose_the_notification() {
+            var ws = new Mock<IWsBroadcaster>();
+            ws.Setup(w => w.PublishAsync(It.IsAny<WsEvent>(), It.IsAny<JsonElement>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new InvalidOperationException("no sockets"));
+            var svc = new SqliteNotificationService(_db, logger: null, ws: ws.Object);
+            var id = Guid.NewGuid();
+
+            await svc.CreateAsync(Sample(id, NotificationSeverity.Warning, "Low disk space"), CancellationToken.None);
+
+            var page = await svc.ListAsync(50, null, null, CancellationToken.None);
+            Assert.That(page.Items.Any(n => n.Id == id), Is.True);
+        }
+
         // ─── §58.10 — unattended-hours severity escalation at the CreateAsync chokepoint ───
 
         // Winter solstice at lat 40 N, lon 0: local midnight has the sun ~73° below the horizon
@@ -131,6 +170,35 @@ namespace OpenAstroAra.Test {
             Assert.That(hit.Severity, Is.EqualTo(NotificationSeverity.Error), "Warning bumps one level unattended");
             Assert.That(hit.Message, Does.Contain("unattended hours"),
                 "morning triage must see WHY the severity is higher than the event usually carries");
+        }
+
+        // #1185 — the person has just pressed Start.
+        [Test]
+        public async Task At_night_the_notice_that_a_plan_ended_the_sky_flats_stays_a_warning() {
+            var svc = UnattendedAwareService(WinterMidnightUtc);
+            var id = Guid.NewGuid();
+            await svc.CreateAsync(Sample(id, NotificationSeverity.Warning, "Twilight flats canceled: another plan is running") with {
+                RelatedEntityType = "condition", RelatedEntityId = "flats.sky_other_plan",
+            }, CancellationToken.None);
+
+            var hit = (await svc.ListAsync(50, null, null, CancellationToken.None)).Items.First(x => x.Id == id);
+            Assert.That(hit.Severity, Is.EqualTo(NotificationSeverity.Warning));
+            Assert.That(hit.Message, Does.Not.Contain("unattended hours"));
+        }
+
+        // #2321 — Ara has already done the right thing, and guiding goes on.
+        [Test]
+        public async Task At_night_the_notice_of_a_replaced_guide_exposure_stays_a_warning_and_keeps_its_values() {
+            var svc = UnattendedAwareService(WinterMidnightUtc);
+            var id = Guid.NewGuid();
+            await svc.CreateAsync(Sample(id, NotificationSeverity.Warning, "Guide exposure changed") with {
+                RelatedEntityType = "condition", RelatedEntityId = "guider.exposure_replaced",
+                Payload = System.Text.Json.JsonElement.Parse("""{"asked_ms":250,"used_ms":200}"""),
+            }, CancellationToken.None);
+
+            var hit = (await svc.ListAsync(50, null, null, CancellationToken.None)).Items.First(x => x.Id == id);
+            Assert.That(hit.Severity, Is.EqualTo(NotificationSeverity.Warning));
+            Assert.That(hit.Payload?.GetProperty("used_ms").GetInt32(), Is.EqualTo(200));
         }
 
         [Test]

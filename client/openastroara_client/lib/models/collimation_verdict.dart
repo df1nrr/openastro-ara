@@ -1,3 +1,5 @@
+import '../l10n/l10n.dart';
+
 /// §59.10 / #1139 — the collimation health verdict the daemon derives from a
 /// completed autofocus sweep's donut stars (`autofocus.collimation_verdict`).
 /// Pure data plus the presentation maths the pane needs.
@@ -32,6 +34,15 @@ class CollimationVerdict {
   /// image" and never pretends otherwise.
   final double directionDegrees;
   final int starsUsed;
+
+  /// Where the focuser stood for the picture that was measured. The direction
+  /// is that picture's: a shadow off the axis changes sides when the focuser
+  /// crosses focus. Null from a daemon that does not say.
+  final int? focuserPosition;
+
+  /// [offsetPercent] is a lower limit: the rings show a tilted mirror, and the
+  /// size then reads too small (#2363). False from a daemon that does not say.
+  final bool atLeast;
   final DateTime atUtc;
 
   const CollimationVerdict({
@@ -39,12 +50,14 @@ class CollimationVerdict {
     required this.offsetPercent,
     required this.directionDegrees,
     required this.starsUsed,
+    this.focuserPosition,
+    this.atLeast = false,
     required this.atUtc,
   });
 
   /// Parse the WS payload `{severity, offset_percent, direction_degrees,
-  /// stars_used}`; null when the severity is missing or "insufficient" (no
-  /// verdict, not "fine") or the offset is not a number.
+  /// stars_used, focuser_position, at_least}`; null when the severity is missing or
+  /// "insufficient" (no verdict, not "fine") or the offset is not a number.
   static CollimationVerdict? fromPayload(
     Map<String, dynamic> p, {
     required DateTime at,
@@ -54,11 +67,14 @@ class CollimationVerdict {
     if (severity == null || offset is! num || !offset.isFinite) return null;
     final dir = p['direction_degrees'];
     final stars = p['stars_used'];
+    final position = p['focuser_position'];
     return CollimationVerdict(
       severity: severity,
       offsetPercent: offset.toDouble(),
       directionDegrees: dir is num && dir.isFinite ? dir.toDouble() : 0,
       starsUsed: stars is num ? stars.toInt() : 0,
+      focuserPosition: position is num ? position.toInt() : null,
+      atLeast: p['at_least'] == true,
       atUtc: at,
     );
   }
@@ -71,35 +87,34 @@ class CollimationVerdict {
     return hour == 0 ? 12 : hour;
   }
 
+  /// "Slight" is then only the least it can be, and must not read as all of it.
+  bool get canBeMoreThanSlight => atLeast && severity == CollimationSeverity.slight;
+
+  /// The size as a number, or as "at least" that number.
+  String size(AppLocalizations l) {
+    final number = l.decimal(offsetPercent, 1);
+    return atLeast ? l.collimationAtLeast(number) : number;
+  }
+
   /// One line for the headline.
-  String get headline => switch (severity) {
-    CollimationSeverity.good => 'Collimation looks good',
-    CollimationSeverity.slight => 'Slight miscollimation detected',
-    CollimationSeverity.significant =>
-      'Significant miscollimation — collimate before continuing',
+  String headline(AppLocalizations l) => switch (severity) {
+    CollimationSeverity.good => l.collimationGood,
+    CollimationSeverity.slight => atLeast ? l.collimationSlightOrMore : l.collimationSlight,
+    CollimationSeverity.significant => l.collimationSignificant,
   };
 
   /// The measurement in words.
-  String get detail =>
-      'Obstruction-shadow centroid offset ${offsetPercent.toStringAsFixed(1)} % '
-      'of the donut diameter toward $clockHour o\'clock in the image '
-      '(before any mirror flip), from $starsUsed donut star${starsUsed == 1 ? '' : 's'}.';
+  String detail(AppLocalizations l) => l.collimationDetail(size(l), clockHour, starsUsed);
 }
 
 /// What a decentered donut usually means for this optical design (§59.10):
 /// a hint, never a screw-turning instruction.
-String collimationHintFor(String telescopeTypeWire, CollimationSeverity s) {
-  if (s == CollimationSeverity.good) return 'Nothing to do.';
+String collimationHintFor(AppLocalizations l, String telescopeTypeWire, CollimationSeverity s) {
+  if (s == CollimationSeverity.good) return l.collimationHintGood;
   return switch (telescopeTypeWire) {
-    'sct' || 'mak' || 'rc' =>
-      'On a Schmidt-Cassegrain, Maksutov or Ritchey-Chrétien this usually means the '
-          'secondary mirror is tilted. Consult your scope\'s collimation procedure.',
-    'newtonian' =>
-      'On a Newtonian this usually means primary and/or secondary tilt. Consult your '
-          'scope\'s collimation procedure.',
-    'refractor' =>
-      'A refractor rarely shows a decentered donut; check for a tilted camera or a '
-          'loose focuser before anything else.',
-    _ => 'Consult your scope\'s collimation procedure.',
+    'sct' || 'mak' || 'rc' => l.collimationHintFolded,
+    'newtonian' => l.collimationHintNewtonian,
+    'refractor' => l.collimationHintRefractor,
+    _ => l.collimationHintOther,
   };
 }

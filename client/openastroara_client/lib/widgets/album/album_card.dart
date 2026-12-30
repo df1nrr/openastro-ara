@@ -6,7 +6,7 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -478,7 +478,11 @@ class AlbumCard extends StatelessWidget {
     // The flip draws the plain front, so a reveal still running ends here, not mid-colour.
     onRevealed?.call();
     final box = context.findRenderObject()! as RenderBox;
-    final from = box.localToGlobal(Offset.zero) & box.size;
+    // As drawn: a page may be drawn larger than it is laid out.
+    final from = Rect.fromPoints(
+      box.localToGlobal(Offset.zero),
+      box.localToGlobal(box.size.bottomRight(Offset.zero)),
+    );
     showGeneralDialog<void>(
       context: context,
       barrierDismissible: true,

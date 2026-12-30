@@ -1,3 +1,4 @@
+import '../l10n/l10n.dart';
 import '../models/sequence/sequence_summary.dart';
 import '../services/notifications_api.dart';
 
@@ -8,6 +9,8 @@ import '../services/notifications_api.dart';
 class SessionSummary {
   final String sequenceId;
   final String runId;
+
+  /// As the user named it; may be empty.
   final String sequenceName;
   final SequenceRunState state;
   final String? targetName;
@@ -21,6 +24,15 @@ class SessionSummary {
   /// Warning-and-above notifications posted during the run, newest first.
   final List<AraNotification> incidents;
 
+  /// The three to name where there is no room for all: worst first.
+  List<AraNotification> get worstIncidents =>
+      ([...incidents]..sort(worstFirst)).take(3).toList();
+
+  /// The run's end-state reason (`instruction_failed` when a step failed,
+  /// `run_failed` when the run stopped on an error) and the rig's words.
+  final String? reasonCode;
+  final String? reasonText;
+
   const SessionSummary({
     required this.sequenceId,
     required this.runId,
@@ -31,32 +43,49 @@ class SessionSummary {
     this.endedUtc,
     this.framesCaptured = 0,
     this.incidents = const [],
+    this.reasonCode,
+    this.reasonText,
   });
 
-  /// "Session finished overnight" / "Session ended overnight" / "Session needs you".
-  String get title => switch (state) {
-    SequenceRunState.completed => 'Session finished overnight',
-    SequenceRunState.pausedAwaitingUser => 'Session paused — the rig needs you',
-    _ => 'Session ended overnight',
+  /// A step failed or the run stopped on an error: not a clean night
+  /// (2026-12-03: a refused go-to read "ran to completion" with no reason).
+  bool get hadErrors =>
+      state == SequenceRunState.failed ||
+      (state == SequenceRunState.completed &&
+          (reasonCode == 'instruction_failed' || reasonCode == 'run_failed'));
+
+  /// "Session finished overnight" / "Session ended with errors" /
+  /// "Session ended overnight" / "Session needs you".
+  String title(AppLocalizations l) => switch (state) {
+    SequenceRunState.completed when hadErrors => l.morningTitleErrors,
+    SequenceRunState.completed => l.morningTitleFinished,
+    SequenceRunState.pausedAwaitingUser => l.morningTitleNeedsYou,
+    _ => l.morningTitleEnded,
   };
 
   /// The one-paragraph account: what happened to which sequence and when.
-  String get headline {
-    final when = endedUtc == null ? '' : ' at ${_hhmm(endedUtc!)}';
+  String headline(AppLocalizations l) {
+    final at = endedUtc == null ? null : _hhmm(endedUtc!);
+    final name = sequenceName.trim().isEmpty ? l.morningUnnamed : sequenceName;
     final on = targetName == null || targetName!.trim().isEmpty
-        ? sequenceName
-        : '$sequenceName ($targetName)';
-    return switch (state) {
-      SequenceRunState.completed => '$on ran to completion$when.',
-      SequenceRunState.failed => '$on failed$when.',
-      SequenceRunState.stopped => '$on was stopped$when.',
+        ? name
+        : '$name ($targetName)';
+    final what = switch (state) {
+      SequenceRunState.completed when hadErrors =>
+        at == null ? l.morningErrors(on) : l.morningErrorsAt(on, at),
+      SequenceRunState.completed =>
+        at == null ? l.morningCompleted(on) : l.morningCompletedAt(on, at),
+      SequenceRunState.failed =>
+        at == null ? l.morningFailed(on) : l.morningFailedAt(on, at),
+      SequenceRunState.stopped =>
+        at == null ? l.morningStopped(on) : l.morningStoppedAt(on, at),
       SequenceRunState.pausedAwaitingUser =>
-        endedUtc == null
-            ? '$on paused and is waiting for you — resume it or stop it.'
-            : '$on paused and is waiting for you; the rig was dealt with$when. '
-                  'Resume it or stop it.',
-      _ => '$on ended$when.',
+        at == null ? l.morningPaused(on) : l.morningPausedAt(on, at),
+      _ => at == null ? l.morningEnded(on) : l.morningEndedAt(on, at),
     };
+    // The rig's own words for what went wrong, after the line.
+    final why = reasonText?.trim() ?? '';
+    return hadErrors && why.isNotEmpty ? '$what $why' : what;
   }
 
   /// What an acknowledgement is keyed on: the run AND the state it was seen
@@ -67,14 +96,18 @@ class SessionSummary {
   static String ackKeyFor(String runId, SequenceRunState state) =>
       '$runId:${state.name}';
 
-  String get framesLine => framesCaptured == 1
-      ? '1 frame captured'
-      : '$framesCaptured frames captured';
+  String framesLine(AppLocalizations l) => l.morningFrames(framesCaptured);
 
   static String _hhmm(DateTime utc) {
     final d = utc.toLocal();
     return '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
   }
+}
+
+/// The worst notification first; of two as bad, the newest.
+int worstFirst(AraNotification a, AraNotification b) {
+  final worse = b.severity.index.compareTo(a.severity.index);
+  return worse != 0 ? worse : b.postedUtc.compareTo(a.postedUtc);
 }
 
 /// The run states a session summary is about: the run is over, or the daemon
@@ -111,9 +144,10 @@ DateTime? sessionEndAnchor(
 
 /// Incidents are warning-and-above notifications posted from the run's start
 /// until shortly after its end anchor (the shutdown ladder posts its record a
-/// few minutes after the pause), newest first, capped so the card stays a
-/// card. With no anchor at all only notifications the daemon tied to this
-/// sequence count — a dew warning the morning after is not the night's story.
+/// few minutes after the pause), newest first. The card has room for [cap]:
+/// the worst stay, so later warnings never push a critical one out. With no
+/// anchor at all only notifications the daemon tied to this sequence count — a
+/// dew warning the morning after is not the night's story.
 /// Pure: no wall clock.
 List<AraNotification> incidentsFor(
   SequenceRunStateInfo run,
@@ -136,8 +170,9 @@ List<AraNotification> incidentsFor(
                 (end != null ? !n.postedUtc.isAfter(end) : related(n)),
           )
           .toList()
-        ..sort((a, b) => b.postedUtc.compareTo(a.postedUtc));
-  return hits.take(cap).toList();
+        ..sort(worstFirst);
+  return hits.take(cap).toList()
+    ..sort((a, b) => b.postedUtc.compareTo(a.postedUtc));
 }
 
 /// Build the card for one run, or null when its state is not worth a card.
@@ -151,15 +186,15 @@ SessionSummary? buildSessionSummary({
   return SessionSummary(
     sequenceId: run.sequenceId.isEmpty ? sequence.id : run.sequenceId,
     runId: run.runId,
-    sequenceName: sequence.name.trim().isEmpty
-        ? 'Your sequence'
-        : sequence.name,
+    sequenceName: sequence.name,
     state: state,
     targetName: run.currentTargetName,
     startedUtc: run.startedUtc,
     endedUtc: sessionEndAnchor(run, notifications),
     framesCaptured: run.framesCaptured,
     incidents: incidentsFor(run, notifications),
+    reasonCode: run.reasonCode,
+    reasonText: run.reasonText,
   );
 }
 

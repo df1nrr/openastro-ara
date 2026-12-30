@@ -1,7 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/screens/settings/panels/safety_site_panel.dart';
 import 'package:openastroara/services/simple_mode_prefs_service.dart';
 import 'package:openastroara/state/profile_management_state.dart';
@@ -13,6 +14,7 @@ import 'package:openastroara/state/time_sync_state.dart';
 
 import '../../support/fake_section_rig.dart';
 import '../../support/site_section.dart';
+import '../../support/settings_values.dart';
 
 // ADR 0015: the Location & sky panel edits the rig's copy of the site section.
 
@@ -33,7 +35,7 @@ void main() {
     addTearDown(tester.view.reset);
     final section = FakeSiteSection(
       initial: loaded
-          ? const SiteSettings(
+          ? const TestSiteSettings(
               siteName: 'Sydney',
               latitudeDeg: -33.856784,
               longitudeDeg: 151.215297,
@@ -54,7 +56,7 @@ void main() {
           timeSyncApiProvider.overrideWithValue(null),
         ],
         child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: appLocalizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(

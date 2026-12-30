@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -22,6 +22,7 @@ import 'package:openastroara/state/guider/guider_state.dart';
 import 'package:openastroara/state/guider/guiding_assistant_state.dart';
 import 'package:openastroara/widgets/imaging/guide_camera_panel.dart';
 import 'package:openastroara/widgets/imaging/guiding_assistant_dialog.dart';
+import '../../support/settings_values.dart';
 
 /// What the daemon's profile holds after an Apply: the guider's North (#1448).
 class _Profile extends ProfileApi {
@@ -31,7 +32,7 @@ class _Profile extends ProfileApi {
   Future<({Phd2Settings value, String? etag})> getPhd2Section() async {
     reads++;
     return (
-      value: const Phd2Settings(decGuideMode: 'north', guideExposureMs: 2000),
+      value: const TestPhd2Settings(decGuideMode: 'north', guideExposureMs: 2000),
       etag: '"v$reads"',
     );
   }
@@ -676,6 +677,31 @@ void main() {
     await t.pump();
     await t.pump();
     expect(_container(t).read(guidingAssistantAppliedProvider), isEmpty);
+  });
+
+  testWidgets("the guider's focus advice reads as a plain tip, not its own words", (t) async {
+    await _pump(
+      t,
+      GuidingAssistantStatus.fromJson({
+        'connected': true,
+        'state': 'done',
+        'samples': 60,
+        'ra_rms_px': 0.3,
+        'recommendations': {
+          'messages': [
+            {'id': 'StarHFD', 'text': 'Consider trying to improve focus on the guide camera'},
+            {'id': 'BLT', 'text': 'Backlash is small, no compensation needed'},
+          ],
+        },
+      }),
+    );
+    expect(find.byKey(const Key('ga-tip-focusGuideCamera')), findsOneWidget);
+    expect(
+      find.text("Guide camera looks out of focus: adjust the guide scope's focus for smaller stars."),
+      findsOneWidget,
+    );
+    expect(find.text('Consider trying to improve focus on the guide camera'), findsNothing);
+    expect(find.text('Backlash is small, no compensation needed'), findsOneWidget);
   });
 
   testWidgets('a missing drift reads a bare dash', (t) async {

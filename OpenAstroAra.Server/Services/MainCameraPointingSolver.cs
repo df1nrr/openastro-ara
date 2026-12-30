@@ -26,20 +26,20 @@ using System.Threading.Tasks;
 
 namespace OpenAstroAra.Server.Services;
 
-/// <summary>The polar-align coarse stage's frame source: one main-camera snapshot, solved with the
+/// <summary>The frame source of a polar-align measurement on the main camera: one main-camera snapshot, solved with the
 /// main optics, returned as an apparent-of-date pointing. Failure to solve is <c>Success=false</c>;
 /// a busy camera throws a <see cref="RefusalException"/> (<c>camera-busy</c>), unset optics
 /// <see cref="PlateSolverConfigurationException"/>.</summary>
 public interface IPolarAlignMainCameraSolver {
     /// <param name="blindFailover">Walk the staged search (wider radii, then the blind solver) when the near
-    /// solve misses: right for a seed frame (the mount may be degrees off), wrong for the live loop, whose
+    /// solve misses: right for a measurement's point (the mount may be degrees off), wrong for the live loop, whose
     /// contract is fail fast and shoot again (#1136) — a blind cascade there freezes the readout for minutes.</param>
     Task<PolarAlignSolveOutcome> CaptureAndSolveAsync(
         double exposureSeconds, (double RaDeg, double DecDeg)? hintJnow, bool blindFailover, CancellationToken ct);
 
     /// <summary>Why the main camera cannot shoot right now (not connected), or null when it can — or
-    /// when the daemon has no camera service to ask. The coarse stage's Start checks this before it
-    /// moves the mount, so a camera that is off refuses at once instead of homing, slewing and then
+    /// when the daemon has no camera service to ask. A main-camera Start checks this before it
+    /// moves the mount, so a camera that is off refuses at once instead of turning the mount and then
     /// blaming the sky.</summary>
     Task<string?> UnavailableReasonAsync(CancellationToken ct);
 }
@@ -47,33 +47,33 @@ public interface IPolarAlignMainCameraSolver {
 /// <summary>
 /// One main-camera snapshot (SNAPSHOT type — never catalogued), plate-solved with the profile's main
 /// optics and the mount's reported pointing as the hint. The shared capture-and-solve behind §57.4
-/// Verify Position and the polar-align coarse stage: both only LOOK — one attempt, no sync, no slew.
+/// Verify Position and a main-camera polar-align measurement: both only LOOK — one attempt, no sync, no slew.
 /// </summary>
 public sealed class MainCameraPointingSolver : IPolarAlignMainCameraSolver {
-    /// <summary>The camera-busy sentence. Polar align's coarse stage shows the exception's message, so it stays.</summary>
+    /// <summary>The camera-busy sentence. A main-camera polar-align measurement shows the exception's message, so it stays.</summary>
     public const string CameraBusyMessage = "The camera is busy with an exposure — try Verify Position again once it has read out.";
 
     private readonly IProfileService _profileService;
     private readonly IProfileStore? _profileStore;
     private readonly IPlateSolverFactory _plateSolverFactory;
-    private readonly IImagingMediator _imagingMediator;
+    private readonly IPlateSolveCamera _solveCamera;
     private readonly ITelescopeMediator _telescopeMediator;
-    private readonly IFilterWheelMediator _filterWheelMediator;
+    private readonly IPlateSolveFilterWheel _filterWheel;
     private readonly ICameraService? _camera;
 
     public MainCameraPointingSolver(
             IProfileService profileService,
             IPlateSolverFactory plateSolverFactory,
-            IImagingMediator imagingMediator,
+            IPlateSolveCamera solveCamera,
             ITelescopeMediator telescopeMediator,
-            IFilterWheelMediator filterWheelMediator,
+            IPlateSolveFilterWheel filterWheel,
             IProfileStore? profileStore = null,
             ICameraService? camera = null) {
         _profileService = profileService;
         _plateSolverFactory = plateSolverFactory;
-        _imagingMediator = imagingMediator;
+        _solveCamera = solveCamera;
         _telescopeMediator = telescopeMediator;
-        _filterWheelMediator = filterWheelMediator;
+        _filterWheel = filterWheel;
         _profileStore = profileStore;
         _camera = camera;
     }
@@ -133,9 +133,12 @@ public sealed class MainCameraPointingSolver : IPolarAlignMainCameraSolver {
     }
 
     /// <summary>Capture one snapshot and solve it. <paramref name="purpose"/> prefixes the
-    /// configuration messages ("Cannot verify the position", "Cannot polar-align").</summary>
+    /// configuration messages ("Cannot verify the position", "Cannot polar-align"). <paramref name="exposed"/>
+    /// (#2173) runs once, synchronously, when the frame is read out and before it is solved.
+    /// <paramref name="quietWhenUnsolved"/> keeps a frame that does not solve out of the messages.</summary>
     public async Task<PlateSolveResult> CaptureAndSolveRawAsync(
-            double exposureSeconds, Coordinates? hint, bool blindFailover, string purpose, CancellationToken ct) {
+            double exposureSeconds, Coordinates? hint, bool blindFailover, string purpose, CancellationToken ct, Action? exposed = null,
+            bool quietWhenUnsolved = false) {
         LegacyProfileBridge.SyncPlateSolve(_profileService, _profileStore);
         var profile = _profileService.ActiveProfile
             ?? throw new PlateSolverConfigurationException($"{purpose}: no active profile is loaded.");
@@ -154,7 +157,7 @@ public sealed class MainCameraPointingSolver : IPolarAlignMainCameraSolver {
         }
 
         var captureSolver = _plateSolverFactory.GetCaptureSolver(
-            _plateSolverFactory.GetPlateSolver(settings), _plateSolverFactory.GetBlindSolver(settings), _imagingMediator, _filterWheelMediator);
+            _plateSolverFactory.GetPlateSolver(settings), _plateSolverFactory.GetBlindSolver(settings), _solveCamera, _filterWheel);
         // SNAPSHOT: never catalogued, like the centering exposures.
         var sequence = new CaptureSequence(exposureSeconds, ImageTypes.SNAPSHOT, filterType: null,
             binning: new BinningMode(settings.Binning, settings.Binning), exposureCount: 1) { Gain = settings.Gain };
@@ -172,8 +175,22 @@ public sealed class MainCameraPointingSolver : IPolarAlignMainCameraSolver {
             StagedSearchEnabled = blindFailover, // no widening either when the caller wants one fast look
             Attempts = 1,                    // one look; the caller decides what to do next
             ReattemptDelay = TimeSpan.Zero,
+            QuietWhenUnsolved = quietWhenUnsolved,
         };
-        return await captureSolver.Solve(sequence, parameter, null, null, ct).ConfigureAwait(false);
+        var solveProgress = exposed is null ? null : new ExposedOnce(exposed);
+        return await captureSolver.Solve(sequence, parameter, solveProgress, null, ct).ConfigureAwait(false);
+    }
+
+    // #2173 — CaptureSolver reports the frame's thumbnail once it is read out, before it solves: the caller's hook runs
+    // then, inline (a Progress<T> would post it later).
+    private sealed class ExposedOnce(Action exposed) : IProgress<PlateSolveProgress> {
+        private int _done;
+
+        public void Report(PlateSolveProgress value) {
+            if (value?.PlateSolveResult is null && Interlocked.Exchange(ref _done, 1) == 0) {
+                exposed();
+            }
+        }
     }
 
     /// <summary>Coarse-stage frame. A seed frame keeps the blind fallback (the mount at Home may be degrees
@@ -183,11 +200,25 @@ public sealed class MainCameraPointingSolver : IPolarAlignMainCameraSolver {
         Coordinates? hint = hintJnow is { } h
             ? new Coordinates(h.RaDeg, h.DecDeg, Epoch.JNOW, Coordinates.RAType.Degrees)
             : MountPointing();
-        var result = await CaptureAndSolveRawAsync(exposureSeconds, hint, blindFailover, "Cannot polar-align", ct).ConfigureAwait(false);
+        var result = await CaptureAndSolveRawAsync(exposureSeconds, hint, blindFailover, "Cannot polar-align", ct,
+            quietWhenUnsolved: !blindFailover).ConfigureAwait(false); // a live frame: a turning knob blurs it, and the loop shows that itself
         if (result?.Success != true || result.Coordinates is null) {
             return new PolarAlignSolveOutcome(false, 0, 0);
         }
         var apparent = result.Coordinates.Transform(Epoch.JNOW);
-        return new PolarAlignSolveOutcome(true, apparent.RADegrees, apparent.Dec);
+        return new PolarAlignSolveOutcome(true, apparent.RADegrees, apparent.Dec, PolarAlignSolveOutcome.PositionAngleOf(result),
+            PixelScaleArcsec: SolvePixelScaleArcsec(), ExposureStart: result.ExposureStart,
+            PositionAngleJnowDeg: PolarAlignSolveOutcome.PositionAngleOfDate(result, apparent));
+    }
+
+    /// <summary>#2072 — the arcsec per pixel of the frame the capture solves: the main optics and the plate-solve
+    /// binning it was told (<see cref="CaptureAndSolveRawAsync"/>); null with no profile or unset optics.</summary>
+    private double? SolvePixelScaleArcsec() {
+        if (_profileService.ActiveProfile is not { } profile) {
+            return null;
+        }
+        var (focalLength, pixelSize) = PlateSolveService.ResolveSolveGeometry(
+            _profileStore?.GetOpticsSettings(), profile.TelescopeSettings.FocalLength, profile.CameraSettings.PixelSize);
+        return PolarAlignFrameSolver.PixelScaleArcsecOrNull(pixelSize * Math.Max((short)1, profile.PlateSolveSettings.Binning), focalLength);
     }
 }

@@ -4,6 +4,8 @@
 /// /equipment/guider`, `GET /equipment/guider/pa-residuals`).
 library;
 
+import 'dart:math' as math;
+
 enum PaResidualStatus { measuring, done, unavailable }
 
 class PaResidual {
@@ -27,6 +29,11 @@ class PaResidual {
 
   /// Tonight's last Polar Align result, for comparison.
   final double? alignErrorArcmin;
+
+  /// #2072 that result's own 1σ (`align_sigma_arcmin`, kept with a stored
+  /// row too); null from an older daemon, a row stored before it, or an
+  /// alignment measured before it.
+  final double? alignSigmaArcmin;
   final DateTime? alignEndedUtc;
   final DateTime? completedUtc;
 
@@ -34,9 +41,18 @@ class PaResidual {
   final String? reason;
 
   /// #2072 the daemon's own call that this figure disagrees with
-  /// [alignErrorArcmin] (`above_align`); null from an older daemon, a stored
-  /// row, or with no Polar Align result to compare.
+  /// [alignErrorArcmin] (`above_align`, kept with a stored row too); null from
+  /// an older daemon, a row stored before it (#2103), or with no Polar Align
+  /// result to compare.
   final bool? aboveAlignFlag;
+
+  /// #2072 the star did not answer the Dec pulses (`dec_pulses_unanswered`):
+  /// Dec backlash, so the figure is the pulses, not drift. Nullable with no
+  /// default because an older daemon does not send it, and a missing key must
+  /// not make the whole residual unreadable: it only picks the wording (null
+  /// reads as plain "noisy"). A display hint, not a safety key, so it is not
+  /// in `ProfileApi.safetyModeledKeys`.
+  final bool? decPulsesUnanswered;
 
   const PaResidual({
     required this.id,
@@ -51,31 +67,42 @@ class PaResidual {
     this.hourAngleHours,
     this.decDeg,
     this.alignErrorArcmin,
+    this.alignSigmaArcmin,
     this.alignEndedUtc,
     this.completedUtc,
     this.reason,
     this.aboveAlignFlag,
+    this.decPulsesUnanswered,
   });
+
+  /// #2072 the figure is Dec backlash: worded as such, never as a rating or a
+  /// disagreement with Polar Align.
+  bool get backlash => decPulsesUnanswered == true;
 
   /// #1731 / #2072 — the lower bound sits past the total error Polar Align
   /// measured: the two numbers disagree. The daemon's `above_align` decides;
-  /// without it (an older daemon, a stored row) the same rule is applied here:
-  /// the value less 2σ more than [alignDisagreementMarginArcmin] above Align.
+  /// without it (an older daemon, a row stored before it, #2103) the same rule
+  /// is applied here: with Align's own 1σ, the value more than twice their
+  /// combined 1σ above Align; without it, the value less 2σ more than
+  /// [alignDisagreementMarginArcmin] above Align.
   bool get aboveAlign {
+    if (backlash) return false; // the daemon sends no verdict: the figure says nothing about the alignment
     final flag = aboveAlignFlag;
     if (flag != null) return flag;
     final value = paErrorMinArcmin,
         sigma = uncertaintyArcmin,
-        align = alignErrorArcmin;
-    return !reliable &&
-        value != null &&
-        sigma != null &&
-        align != null &&
-        value - 2 * sigma > align + alignDisagreementMarginArcmin;
+        align = alignErrorArcmin,
+        alignSigma = alignSigmaArcmin;
+    if (value == null || sigma == null || align == null) return false;
+    if (alignSigma != null) {
+      return value - align > 2 * math.sqrt(sigma * sigma + alignSigma * alignSigma);
+    }
+    return !reliable && value - 2 * sigma > align + alignDisagreementMarginArcmin;
   }
 
   /// The daemon's margin for Polar Align's own error
-  /// (`GuiderService.AlignDisagreementMarginArcmin`).
+  /// (`GuiderService.AlignDisagreementMarginArcmin`). Used only for a residual
+  /// with neither the daemon's verdict nor Align's own 1σ.
   static const alignDisagreementMarginArcmin = 2.0;
 
   /// Null for `{status: "idle"}` (nothing measured) or an unreadable payload.
@@ -106,10 +133,12 @@ class PaResidual {
       hourAngleHours: _d(json['hour_angle_hours']),
       decDeg: _d(json['dec_deg']),
       alignErrorArcmin: _d(json['align_error_arcmin']),
+      alignSigmaArcmin: _d(json['align_sigma_arcmin']),
       alignEndedUtc: _t(json['align_ended_utc']),
       completedUtc: _t(json['completed_utc']),
       reason: json['reason'] is String ? json['reason'] as String : null,
       aboveAlignFlag: json['above_align'] is bool ? json['above_align'] as bool : null,
+      decPulsesUnanswered: json['dec_pulses_unanswered'] is bool ? json['dec_pulses_unanswered'] as bool : null,
     );
   }
 
@@ -130,8 +159,10 @@ class PaResidual {
       other.paErrorMinArcmin == paErrorMinArcmin &&
       other.uncertaintyArcmin == uncertaintyArcmin &&
       other.alignErrorArcmin == alignErrorArcmin &&
+      other.alignSigmaArcmin == alignSigmaArcmin &&
       other.reason == reason &&
-      other.aboveAlignFlag == aboveAlignFlag;
+      other.aboveAlignFlag == aboveAlignFlag &&
+      other.decPulsesUnanswered == decPulsesUnanswered;
 
   @override
   int get hashCode => Object.hash(
@@ -142,7 +173,9 @@ class PaResidual {
     paErrorMinArcmin,
     uncertaintyArcmin,
     alignErrorArcmin,
+    alignSigmaArcmin,
     reason,
     aboveAlignFlag,
+    decPulsesUnanswered,
   );
 }

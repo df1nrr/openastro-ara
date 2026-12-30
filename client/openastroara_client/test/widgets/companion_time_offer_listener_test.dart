@@ -1,9 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/services/time_sync_api.dart';
 import 'package:openastroara/services/ws_event_stream.dart';
 import 'package:openastroara/state/profile_management_state.dart';
@@ -17,6 +18,7 @@ import 'package:openastroara/widgets/time_sync_on_connect.dart';
 
 import '../support/fake_section_rig.dart';
 import '../support/site_section.dart';
+import '../support/settings_values.dart';
 
 class _Rig implements TimeSyncClient {
   _Rig({required this.synced});
@@ -73,7 +75,7 @@ void main() {
         container: container,
         child: MaterialApp(
           locale: locale,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: appLocalizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: const Scaffold(
             body: TimeSyncOnConnectListener(
@@ -138,7 +140,7 @@ void main() {
     tester,
   ) async {
     final section = FakeSiteSection(
-      initial: const SiteSettings(siteName: 'Dark site', bortleClass: 2),
+      initial: const TestSiteSettings(siteName: 'Dark site', bortleClass: 2),
     );
     final (c, link, rig) = await pump(tester, site: section);
     await connect(tester, link);
@@ -169,7 +171,7 @@ void main() {
       final (c, link, _) = await pump(tester, site: section);
       c
           .read(siteSettingsProvider.notifier)
-          .seed(const SiteSettings(siteName: 'Cached', latitudeDeg: 10));
+          .seed(const TestSiteSettings(siteName: 'Cached', latitudeDeg: 10));
       await connect(tester, link);
       c.read(simpleMessagesProvider).single.actions.last.onPressed();
       await tester.pump(const Duration(seconds: 4));

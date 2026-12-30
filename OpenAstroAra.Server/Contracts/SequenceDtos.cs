@@ -120,12 +120,23 @@ public sealed record SequenceRunStateDto(
     // autofocus); null otherwise. Cleared when the next instruction starts.
     double? CurrentInstructionProgress = null,
     // #1596 — why the run ended without imaging ("target_skipped") or is waiting on the meridian
-    // ("meridian"), or a flip the flight check refused ("meridian_refused", #1747); code is for clients to
-    // branch on, text is shown as-is. Both null otherwise.
+    // ("meridian"), or a flip the flight check refused ("meridian_refused", #1747), or it is held because
+    // the mount stopped tracking ("tracking_lost", 2026-12-03: the client's safety alarm rings on it; it wins
+    // over "meridian" and "meridian_refused" until the user's Resume) or because the camera's cooler stopped
+    // ("cooler_stopped", 2026-12-21: it wins over the same two until the user's Resume); a Completed or Failed run
+    // with a step, trigger or condition that failed ("instruction_failed": "A step failed in <target>: <error>",
+    // plus "N steps failed in all." when more than one did; it wins over "target_skipped"), and a Failed run
+    // the engine ended or whose plan did not load ("run_failed": "The run stopped on an error: ..." or "The
+    // plan could not be loaded ..."), and a Failed run that gave up before its first step because the run before it did
+    // not let go of the rig in time ("rig_not_free", #1185: the plan did not begin, so a client keeps it ready to start). Code is for clients to branch on, text is shown as-is. Both null
+    // otherwise (a Stopped run never carries one).
     string? ReasonCode = null,
     string? ReasonText = null,
     // #1747 — whole seconds left on the meridian wait; set only with ReasonCode "meridian", null otherwise.
     int? MeridianWaitSecondsLeft = null,
+    // #1589 — a flip is coming on a profile with no confirmed flip: true from its alert until the mount moves, through
+    // the notice and the wait for the meridian, so a client that connects late can still warn. False otherwise.
+    bool MeridianFlipUnconfirmed = false,
     // #1597 — the next meridian flip as the run's trigger sees it; null when no run is active.
     MeridianFlipStatusDto? MeridianFlip = null,
     // #1557 — the run ends as Stopped once the exposure in progress is filed.
@@ -133,9 +144,15 @@ public sealed record SequenceRunStateDto(
     // #1875 — the plan's own count: the sum of every served plan row's done count (GET /sequences/{id}/plan),
     // not the session's frames. A client re-reads the plan when it or CurrentBlockName changes.
     int PlanFramesDone = 0,
-    // #1875 — the name of the plan entry whose block holds the running instruction; null when it is in
-    // none (the run's own start and end steps). Unlike CurrentTargetName it names a target-less block (Flats).
-    string? CurrentBlockName = null);
+    // #1875 — the name of the plan entry whose block is in hand, also while the run is paused between two of its
+    // steps; null when none is (the run's own start and end steps). Unlike CurrentTargetName it names a target-less block (Flats).
+    string? CurrentBlockName = null,
+    // #1185 — flats that Ara started by itself after a night: they do not stand in the way of a plan that a person
+    // starts, which ends them first. False for every run that a person started.
+    bool GivesWay = false,
+    // #2344 — the run waits for a person to turn the camera to the target's angle (no rotator is connected): set only
+    // while State is paused_awaiting_user, null otherwise.
+    SequenceCameraTurnDto? CameraTurn = null);
 
 /// <summary>#1875 — GET /api/v1/sequences/{id}/plan: the queued plan read off the rig. A read-only view of the
 /// sequence (ADR 0018), never a format: the entries in queue order, from the running tree while a run exists,
@@ -166,6 +183,19 @@ public static class SequencePlanFlats {
     /// <summary>The text of the Annotation a target block set to End of night holds (the rig holds that choice nowhere else).</summary>
     public const string EndOfNightMarker = "Flats: end of night";
 }
+
+/// <summary>#2344 — what the run asks about the camera's angle. <c>TurnDeg</c> is the plan's angle minus the camera's, in
+/// (-90, +90]: a frame turned by 180° is the same framing. It is what the by-hand rotation readout calls <c>delta_deg</c>, and
+/// is more than <c>ToleranceDeg</c>, the profile's rotation tolerance. <c>RotatorNotConnected</c>: the rig has a rotator that
+/// is not connected, so the person can connect it instead. Resume centers and looks again; Resume with
+/// <c>keep_camera_angle</c> images this target at the angle the camera has.</summary>
+public sealed record SequenceCameraTurnDto(
+    string? TargetName,
+    double PositionAngleDeg,
+    double CameraAngleDeg,
+    double TurnDeg,
+    double ToleranceDeg,
+    bool RotatorNotConnected);
 
 /// <summary>#1597 — the run's next flip. State: due_at, waiting_for_exposure, flipping, auto_flip_off or none_tonight.</summary>
 public sealed record MeridianFlipStatusDto(DateTimeOffset? ExpectedUtc, string State, string? Target);
@@ -226,8 +256,15 @@ public sealed record SequenceShareDto(
 /// imaging continues (null = true when the run is still on the same target it
 /// paused on). <c>Refocus</c>: also run an autofocus sweep after the re-center
 /// (null = false). Both are best-effort — a missing solver/equipment skips
-/// gracefully and the resume proceeds with an honest notification.</summary>
-public sealed record SequenceResumeRequestDto(bool? Recenter, bool? Refocus);
+/// gracefully and the resume proceeds with an honest notification. <c>KeepCameraAngle</c> (#2344): true answers the
+/// run's <c>camera_turn</c> with "use the angle the camera has now"; the run does not ask again for this target. Only
+/// for a run that asks, else 409 <c>camera-turn-not-asked</c>.</summary>
+public sealed record SequenceResumeRequestDto(bool? Recenter, bool? Refocus, bool? KeepCameraAngle = null);
+
+/// <summary>POST /api/v1/sequences/{id}/pause optional body (#2172). <c>AfterFrame</c>: true = let the
+/// exposure in progress finish and be filed, then pause; null or false = pause now (the exposure in
+/// progress stops, is not saved or counted, and is taken again on Resume).</summary>
+public sealed record SequencePauseRequestDto(bool? AfterFrame);
 
 /// <summary>POST /api/v1/sequences/{id}/run/items body — §38.9 live mid-run edit:
 /// insert <c>Item</c> (a NINA-$type node, same schema as body nodes) into the
@@ -249,6 +286,28 @@ public sealed record SequenceRunItemRemoveRequestDto(IReadOnlyList<int> Path);
 public sealed record SequenceRunItemMoveRequestDto(
     IReadOnlyList<int> Path,
     int NewIndex);
+
+/// <summary>POST /api/v1/sequences/{id}/run/fields body — #2168: change settings on the LIVE
+/// run (and the stored body) while it runs or is paused, NINA-style: every step that starts
+/// after the change uses the new value; the frame in hand and finished counts are kept.
+/// Applied all-or-nothing. <c>BaseModifiedUtc</c>: the stored sequence's <c>modified_utc</c> the
+/// client's paths were worked out against. When set and the plan has changed since (an item
+/// added, removed or moved by someone else), nothing is applied and the answer is 409
+/// <c>sequence-plan-changed</c>: positions in an old copy could point at a different item.</summary>
+public sealed record SequenceRunFieldsRequestDto(
+    IReadOnlyList<SequenceRunFieldChangeDto> Changes,
+    DateTimeOffset? BaseModifiedUtc = null);
+
+/// <summary>One field change. <c>Path</c> addresses a node like the other live edits (empty =
+/// the body's top container). <c>Target</c>: <c>item</c> (the node itself), <c>condition</c> or
+/// <c>trigger</c> (then <c>Index</c> picks it from the node's list). <c>Key</c> is the field's
+/// name in the stored body; <c>Value</c> its new JSON value.</summary>
+public sealed record SequenceRunFieldChangeDto(
+    IReadOnlyList<int> Path,
+    string Target,
+    int? Index,
+    string Key,
+    System.Text.Json.JsonElement Value);
 
 /// <summary>POST /api/v1/sequences/{id}/autoflats body — §48.1: the user's answer to
 /// the "capture calibration tonight?" prompt. Choice: <c>panel_at_end</c> |

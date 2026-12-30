@@ -1,8 +1,12 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/guider_status.dart';
 import '../../state/guider/guider_state.dart';
+import '../../state/settings/equipment_connection_state.dart'
+    show EquipmentDeviceType;
 import '../../state/settings/settings_nav.dart';
 import '../../state/ws/ws_providers.dart';
 import '../../l10n/l10n.dart';
@@ -23,11 +27,13 @@ StatusLevel guiderChipLevel(AsyncValue<GuiderStatus?> async) {
 
 /// The status dot for a resolved [GuiderStatus]: the link state, with the
 /// runtime phase overriding it when connected (a lost star is a warning,
-/// amber; calibrating, settling or dithering is changing, blue).
+/// amber; calibrating, settling or dithering is changing, blue). A guider
+/// without its camera is not a healthy one (#1871): red.
 StatusLevel guiderStatusLevel(GuiderStatus? status) {
   if (status == null) return StatusLevel.disconnected;
   switch (status.connectionState) {
     case GuiderConnectionState.connected:
+      if (status.cameraGone) return StatusLevel.error;
       switch (status.runtimeState) {
         case GuiderRuntimeState.starLost:
           // A warning: the guider is still looking, and a cloud passing often
@@ -54,6 +60,8 @@ StatusLevel guiderStatusLevel(GuiderStatus? status) {
       }
     case GuiderConnectionState.connecting:
       return StatusLevel.info;
+    case GuiderConnectionState.waiting:
+      return StatusLevel.waiting;
     case GuiderConnectionState.error:
       return StatusLevel.error;
     case GuiderConnectionState.disconnected:
@@ -69,6 +77,13 @@ class GuiderChip extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // What changed while the link was lost, such as a restart of the rig's
+    // computer, is read once it is back: the rig pushes no guider link.
+    ref.listen(serverLinkUpProvider, (was, up) {
+      if (was == false && up) {
+        unawaited(ref.read(guiderStatusProvider.notifier).refresh());
+      }
+    });
     // Stale-guard: grey the dot when the server link is down (last status stale).
     final level = ref.watch(serverLinkUpProvider)
         ? guiderChipLevel(ref.watch(guiderStatusProvider))
@@ -77,8 +92,9 @@ class GuiderChip extends ConsumerWidget {
     final simple = EquipmentChipHideDisconnected.of(context);
     return EquipmentChip(
       icon: simple ? Icons.videocam_outlined : Icons.gps_fixed,
-      label: simple ? context.l10n.deviceGuiderCamera : 'Guider',
+      label: simple ? context.l10n.deviceGuiderCamera : context.l10n.equipmentChipName('guider'),
       status: level,
+      waiting: context.l10n.equipmentWaiting(EquipmentDeviceType.guider.name),
       onTap: () => openSettingsPanel(ref, 'eq.guider'),
     );
   }

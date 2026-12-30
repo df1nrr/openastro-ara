@@ -1,12 +1,19 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../services/planetarium_overlay.dart';
+import '../../state/alarm/safety_alarm_state.dart'
+    show safetyAlarmShowingProvider;
+import '../../state/alarm/flip_alert_state.dart';
 import '../../state/app_shell_state.dart';
+import '../../state/shutdown_state.dart';
+import '../../state/simple_mode_state.dart';
+import '../../state/sky_atlas/sky_page_state.dart';
 import '../../theme/ara_colors.dart';
+import 'over_sky.dart';
 
 /// Route observer that lets the Linux planetarium overlay hide itself when a
 /// full-screen route or dialog (Image Library, Stats, Wizard, command palette…)
@@ -23,14 +30,17 @@ final RouteObserver<ModalRoute<void>> planetariumRouteObserver =
 ///
 /// The widget itself paints only the planetarium's background — the actual sky
 /// map is a native webview GTK composites on top of `FlView`. This widget's job
-/// is to keep that overlay (a) loaded with the loopback URL, (b) positioned over
-/// this widget's on-screen rect, and (c) visible only while Planning is the
-/// active tab and no route covers it. The webview is never torn down on a
-/// tab-switch, so the atlas keeps its state (matching the IndexedStack contract).
+/// is to keep that overlay (a) positioned over this widget's on-screen rect, and
+/// (b) visible only while Planning is the active tab, or Simple Mode shows its
+/// sky, and no route covers it. What it shows is [skyPageProvider]'s: the
+/// webview is never torn down, so the atlas keeps its state.
+///
+/// In Simple Mode the panels, Switch look, the messages and Emergency Stop lie
+/// over this widget's rect, so the overlay takes the largest part of it that
+/// none of them is on (see [OverSky]), and the page hears of them as they are
+/// from there ([SkyPageNotifier.standsAt]).
 class LinuxPlanetariumOverlay extends ConsumerStatefulWidget {
-  final String url;
-
-  const LinuxPlanetariumOverlay({super.key, required this.url});
+  const LinuxPlanetariumOverlay({super.key});
 
   @override
   ConsumerState<LinuxPlanetariumOverlay> createState() =>
@@ -48,14 +58,15 @@ class _LinuxPlanetariumOverlayState
   Rect? _lastBounds;
   bool _routeOnTop = false;
   bool? _lastVisible;
+  bool _wanted = false;
+  bool _inSimple = false;
+  bool _following = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    // Load the page once (creates the native webview on the first call), then
-    // push the initial geometry after the first layout.
-    _overlay.setUrl(widget.url);
+    // The initial geometry, after the first layout.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _pushBounds();
     });
@@ -73,10 +84,13 @@ class _LinuxPlanetariumOverlayState
     if (route != null) planetariumRouteObserver.subscribe(this, route);
   }
 
+  /// On its way to the other look: hidden at once, since that look's Emergency
+  /// Stop and Switch look may be where the sky was. It shows again in its new
+  /// place once that is laid out.
   @override
-  void didUpdateWidget(LinuxPlanetariumOverlay oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url) _overlay.setUrl(widget.url);
+  void deactivate() {
+    _applyVisibility(false);
+    super.deactivate();
   }
 
   @override
@@ -118,17 +132,61 @@ class _LinuxPlanetariumOverlayState
   // ARA_OVERLAY_DEBUG=1 (with the native side's logging) traces each push.
   static final bool _debug = Platform.environment.containsKey('ARA_OVERLAY_DEBUG');
 
-  void _pushBounds() {
+  /// Where the overlay goes; null when there is no room for it.
+  Rect? _place() {
     final box = context.findRenderObject();
     if (box is! RenderBox || !box.hasSize) {
       if (_debug) debugPrint('planetarium_overlay: no box to push');
-      return;
+      return null;
     }
     final rect = box.localToGlobal(Offset.zero) & box.size;
+    return _inSimple ? clearSky(rect) : rect;
+  }
+
+  void _pushBounds() {
+    final rect = _place();
     if (_debug) debugPrint('planetarium_overlay: push $rect (last $_lastBounds)');
+    if (rect == null) return;
+    if (_inSimple) {
+      ref
+          .read(skyPageProvider.notifier)
+          .standsAt(rect, MediaQuery.sizeOf(context));
+    }
     if (rect == _lastBounds) return;
     _lastBounds = rect;
     _overlay.setBounds(rect);
+  }
+
+  /// Shows the overlay where it may be now, or hides it.
+  void _sync() {
+    if (!_wanted || _place() == null) {
+      _applyVisibility(false);
+      return;
+    }
+    // Becoming visible: in its place already, never for a moment where it was
+    // last. Then show, and push the bounds again even when they match
+    // the last push. A resize while Planning was hidden reached the hidden
+    // webview, and WebKit kept drawing at the old size until the next bounds
+    // change (a dead strip right and bottom, KDE Wayland 2026-10-08).
+    if (_lastVisible != true) {
+      _pushBounds();
+      _applyVisibility(true);
+      _lastBounds = null;
+    }
+    _pushBounds();
+  }
+
+  /// A panel that opens or moves over the sky does not rebuild this widget, so
+  /// in Simple Mode every frame checks again. It asks for no frame itself.
+  void _follow() {
+    if (_following) return;
+    _following = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _following = false;
+      if (!mounted) return;
+      _sync();
+      if (_wanted && _inSimple) _follow();
+    });
   }
 
   void _applyVisibility(bool visible) {
@@ -139,28 +197,25 @@ class _LinuxPlanetariumOverlayState
 
   @override
   Widget build(BuildContext context) {
-    final isPlanning = ref.watch(selectedTabIndexProvider) == _planningTabIndex;
-    // Simple Mode keeps the sky loaded while it shows a frame, offstage with
-    // its tickers off: the native overlay must hide then too.
-    final visible =
-        isPlanning && !_routeOnTop && TickerMode.valuesOf(context).enabled;
-    // Geometry and visibility can only be read/applied after this frame lays the
-    // slot out. Becoming visible: show first, then push the bounds even when
-    // they match the last push — a resize while Planning was hidden reached
-    // the hidden webview, and WebKit kept drawing at the old size until the
-    // next bounds change (a dead strip right and bottom, KDE Wayland
-    // 2026-10-08).
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (visible && _lastVisible != true) {
-        _applyVisibility(true);
-        _lastBounds = null;
-        _pushBounds();
-        return;
-      }
-      if (visible) _pushBounds();
-      _applyVisibility(visible);
-    });
+    _inSimple = ref.watch(simpleModeActiveProvider);
+    // Simple Mode has no tabs: whatever the full UI's is, the sky shows there
+    // when it is asked for.
+    final isPlanning =
+        _inSimple || ref.watch(selectedTabIndexProvider) == _planningTabIndex;
+    _wanted =
+        isPlanning &&
+        !_routeOnTop &&
+        // Simple Mode keeps the sky loaded while it shows a frame, offstage
+        // with its tickers off: the native overlay must hide then too.
+        TickerMode.valuesOf(context).enabled &&
+        // The alarm, the flip alert and the shutdown window lie over every
+        // route but are none.
+        !ref.watch(safetyAlarmShowingProvider) &&
+        ref.watch(flipAlertProvider.select((a) => a == null)) &&
+        !ref.watch(shutdownProvider.select((s) => s.open));
+    // Geometry and visibility can only be read/applied after this frame lays
+    // the slot out.
+    _follow();
     // Background only — the live sky map is the native webview on top of this.
     return const ColoredBox(
       color: AraColors.bgPrimary,

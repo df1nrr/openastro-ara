@@ -1,6 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/state/settings/loaded_section.dart';
 import 'package:openastroara/state/simple_messages_state.dart';
 import 'package:openastroara/state/simple_mode_state.dart';
@@ -16,6 +18,8 @@ import 'package:openastroara/widgets/imaging/exposure_controls_panel.dart';
 import 'package:openastroara/theme/ara_colors.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
+
+import '../../support/screen_words.dart';
 
 class _FakeWheelNotifier extends FilterWheelNotifier {
   final List<int> changeCalls = [];
@@ -112,10 +116,15 @@ Future<ProviderContainer> _pump(WidgetTester tester,
     {List<String>? labels,
     CameraStatus? cameraStatus,
     int initialBin = 1,
-    bool awaitCamera = true}) async {
+    bool awaitCamera = true,
+    Locale? locale}) async {
   final container = ProviderContainer(overrides: [
-    if (labels != null)
+    if (labels != null) ...[
       filterWheelLabelsProvider.overrideWith(_FixedLabels.new),
+      // The picker shows only with a wheel connected (#2248): one named by
+      // the labels, its slot not reported yet so nothing re-tags the capture.
+      filterWheelProvider.overrideWith(() => _ParkedWheel(labels)),
+    ],
     cameraStatusProvider.overrideWith(() => _FixedCameraStatus(cameraStatus)),
     exposureControllerProvider.overrideWith(() => _FixedExposure(initialBin)),
   ]);
@@ -128,9 +137,33 @@ Future<ProviderContainer> _pump(WidgetTester tester,
   addTearDown(container.dispose);
   await tester.pumpWidget(UncontrolledProviderScope(
     container: container,
-    child: const MaterialApp(home: Scaffold(body: ExposureControlsPanel())),
+    child: MaterialApp(
+      locale: locale,
+      localizationsDelegates: appLocalizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: const Scaffold(body: ExposureControlsPanel()),
+    ),
   ));
   return container;
+}
+
+/// A connected wheel whose slots carry [names] (blanks skipped), slot unknown.
+class _ParkedWheel extends _FakeWheelNotifier {
+  final List<String> names;
+  _ParkedWheel(this.names);
+  @override
+  Future<FilterWheelStatus?> build() async => FilterWheelStatus(
+    deviceId: 'fw',
+    name: 'FILTERWHEEL',
+    connectionState: EquipmentConnectionState.connected,
+    runtimeState: 'idle',
+    currentSlot: null,
+    slots: [
+      for (var i = 0; i < names.length; i++)
+        if (names[i].isNotEmpty)
+          FilterSlot(position: i, name: names[i], focusOffset: 0),
+    ],
+  );
 }
 
 class _FixedLabels extends FilterWheelLabelsNotifier {
@@ -176,10 +209,28 @@ CameraStatus _cameraWithMaxBin(int max) => CameraStatus.fromJson({
     });
 
 void main() {
+  testWidgets('no line of the capture controls stays English in Brazilian Portuguese (#1751)', (tester) async {
+    Future<Set<String>> lines(Locale locale) async {
+      await _pump(tester, labels: const ['Ha'], locale: locale);
+      await tester.pumpAndSettle();
+      return linesIn(find.byType(ExposureControlsPanel));
+    }
+
+    expect(
+      leftEnglish(
+        await lines(const Locale('en')),
+        await lines(const Locale('pt', 'BR')),
+        shared: {'Offset', 'Bin', '1x1', 'Light', 'Ha', 'L'},
+      ),
+      isEmpty,
+    );
+  });
+
   testWidgets('PR #71: the filter picker exists and drives filterSlot',
       (tester) async {
     final container =
         await _pump(tester, labels: ['L', 'Ha', 'OIII', '', '']);
+    await tester.pumpAndSettle();
     expect(find.text('Filter'), findsOneWidget);
 
     await tester.tap(find.text('L').last);
@@ -187,8 +238,10 @@ void main() {
     await tester.tap(find.text('Ha').last);
     await tester.pumpAndSettle();
 
-    expect(container.read(exposureControllerProvider).filterSlot, 'Ha',
-        reason: 'the picker mutates the exposure params sent as filter_name');
+    // The pick moves the wheel to Ha's slot; the wheel's landing (not the
+    // pick) then names the capture.
+    final wheel = container.read(filterWheelProvider.notifier) as _FakeWheelNotifier;
+    expect(wheel.changeCalls, [1], reason: 'picking Ha commands the wheel there');
     // Empty slots never appear as choices.
     expect(find.text(''), findsNothing);
   });
@@ -198,18 +251,21 @@ void main() {
     // Two slots labelled 'Ha' would trip DropdownButtonFormField's
     // exactly-one-item-per-value assertion without the keep-first dedupe.
     final container = await _pump(tester, labels: ['L', 'Ha', 'Ha', 'OIII']);
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('L').last);
     await tester.pumpAndSettle();
     expect(find.text('Ha'), findsOneWidget, reason: 'the duplicate collapses to one choice');
     await tester.tap(find.text('Ha').last);
     await tester.pumpAndSettle();
-    expect(container.read(exposureControllerProvider).filterSlot, 'Ha');
+    final wheel = container.read(filterWheelProvider.notifier) as _FakeWheelNotifier;
+    expect(wheel.changeCalls, [1], reason: 'the kept-first Ha is slot 1');
   });
 
   testWidgets('a stored filter not among the labels stays selectable',
       (tester) async {
     final container = await _pump(tester, labels: ['Ha', 'OIII']);
+    await tester.pumpAndSettle();
     // The default filterSlot 'L' isn't in the labels — it must still render
     // as the current selection rather than being silently dropped.
     expect(container.read(exposureControllerProvider).filterSlot, 'L');
@@ -683,10 +739,8 @@ void main() {
     // The capture is tagged 'Ha' offline, then a one-slot wheel ('L' only)
     // connects without reporting its slot yet, so the follow-logic can't
     // re-tag it: the stale value stays at the head of the picker, not blanked.
-    await tester.tap(find.text('L').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Ha').last);
-    await tester.pumpAndSettle();
+    container.read(exposureControllerProvider.notifier).setFilterSlot('Ha');
+    await tester.pump();
     expect(container.read(exposureControllerProvider).filterSlot, 'Ha');
 
     final wheel = container.read(filterWheelProvider.notifier)
@@ -863,7 +917,7 @@ void main() {
     await pick('OIII', 'OIII');
   });
 
-  testWidgets('picking a filter with no connected wheel only tags the capture',
+  testWidgets('with no connected wheel Standard shows no filter picker',
       (tester) async {
     final container = ProviderContainer(overrides: [
       filterWheelLabelsProvider.overrideWith(_FixedLabels.new),
@@ -878,19 +932,18 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
+    // #2248: a pick here moved nothing, so there is no picker, as in Simple.
     final wheel = container.read(filterWheelProvider.notifier)
         as _FakeWheelNotifier;
-    wheel.park(_wheelAt(0, connected: false)); // wheel disconnected
+    wheel.park(_wheelAt(0, connected: false));
     await tester.pump();
+    expect(find.text('Filter'), findsNothing);
+    expect(find.text('Frame type'), findsOneWidget);
 
-    await tester.tap(find.text('L').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Ha').last);
-    await tester.pumpAndSettle();
-
-    expect(container.read(exposureControllerProvider).filterSlot, 'Ha');
-    expect(wheel.changeCalls, isEmpty,
-        reason: 'no wheel to move — the picker only tags the capture');
+    // A wheel connects: the picker comes back.
+    wheel.park(_wheelAt(0));
+    await tester.pump();
+    expect(find.text('Filter'), findsOneWidget);
   });
 
   testWidgets('a failed wheel move does not tag the capture and shows an error',
@@ -1050,6 +1103,52 @@ void main() {
       expect(container.read(exposureControllerProvider).exposure,
           const Duration(milliseconds: 2500));
       expect(shown(tester), '2.5');
+    });
+
+    testWidgets('the exposure keeps its decimal comma in Brazilian Portuguese (#1751)',
+        (tester) async {
+      const pt = Locale('pt', 'BR');
+      final container = await _pump(tester, locale: pt);
+      final field = find.widgetWithText(TextField, 'Exposição (s)');
+      String text() => tester.widget<TextField>(field).controller!.text;
+      await tester.enterText(field, '0,5');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(container.read(exposureControllerProvider).exposure,
+          const Duration(milliseconds: 500));
+      expect(text(), '0,5');
+
+      await tester.enterText(field, 'abc');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(text(), '0,5', reason: 'put back');
+
+      container.read(exposureControllerProvider.notifier)
+          .setExposure(const Duration(milliseconds: 2125));
+      await tester.pumpAndSettle();
+      expect(text(), '2,125', reason: 'changed elsewhere');
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+          locale: pt,
+          localizationsDelegates: appLocalizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(body: ExposureControlsPanel()),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(text(), '2,125', reason: 'opened again');
+    });
+
+    testWidgets('a comma before three digits marks thousands in English',
+        (tester) async {
+      final container = await _pump(tester);
+      await submit(tester, '1,200');
+      expect(container.read(exposureControllerProvider).exposure,
+          const Duration(seconds: 1200));
+      expect(shown(tester), '1200');
     });
 
     testWidgets('whole seconds still display without a decimal',

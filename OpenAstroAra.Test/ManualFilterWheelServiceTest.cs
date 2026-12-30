@@ -12,10 +12,12 @@
 
 #endregion "copyright"
 
+using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Model.Equipment;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 using OpenAstroAra.Server.Contracts.WsEvents;
 using OpenAstroAra.Server.Services;
 using System;
@@ -37,6 +39,8 @@ namespace OpenAstroAra.Test {
         private static readonly string[] FiveFilters = ["L", "R", "G", "B", "Ha"];
         private static readonly string[] EfwThenManual = ["efw-1", ManualFilterWheelService.DeviceUniqueId];
         private static readonly string[] EfwOnly = ["efw-1"];
+        private static readonly int[] HaThreeTimes = [4, 4, 4];
+        private static readonly bool[] FirstThenAgainTwice = [false, true, true];
 
         private string _dir = null!;
         private InMemoryProfileStore _store = null!;
@@ -113,7 +117,7 @@ namespace OpenAstroAra.Test {
                 await wheel.ReportInstalledAsync(4, CancellationToken.None);
                 Assert.That((await wheel.GetAsync(CancellationToken.None))!.Runtime,
                     Is.EqualTo(new FilterWheelStateDto("idle", 4)));
-                Assert.That(wheel.GetInfo().SelectedFilter?.Name, Is.EqualTo("Ha"));
+                Assert.That(wheel.GetReading().Filter?.Name, Is.EqualTo("Ha"));
             }
             // A new daemon session remembers what is in the train.
             using var next = NewWheel();
@@ -138,8 +142,8 @@ namespace OpenAstroAra.Test {
             await wheel.ChangeFilterAsync(new FilterChangeRequestDto(0), null, CancellationToken.None);
             Assert.That((await wheel.GetAsync(CancellationToken.None))!.Runtime.State, Is.EqualTo("idle"));
             Assert.That(_ws.Events.Any(e => e.EventType == WsEventCatalog.FilterWheelManualSwap), Is.False);
-            var reached = await wheel.ChangeFilter(Filter("L", 0)).WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.That(reached.Name, Is.EqualTo("L"));
+            await wheel.ChangeFilter(Filter("L", 0)).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.That(wheel.GetInstalledFilter(), Is.EqualTo("L"));
         }
 
         [Test]
@@ -150,17 +154,40 @@ namespace OpenAstroAra.Test {
             var change = wheel.ChangeFilter(Filter("R", 1), new Progress<ApplicationStatus>(s => statuses.Add(s.Status)));
             await Task.Delay(200);
             Assert.That(change.IsCompleted, Is.False, "no time limit: the run waits for the person");
-            Assert.That(wheel.GetInfo().IsMoving, Is.True);
+            Assert.That(wheel.GetInstalledFilter(), Is.Null);
 
             await wheel.ReportInstalledAsync(3, CancellationToken.None); // wrong filter: still waiting
             await Task.Delay(100);
             Assert.That(change.IsCompleted, Is.False);
 
             await wheel.ReportInstalledAsync(1, CancellationToken.None);
-            var reached = await change.WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.That(reached.Name, Is.EqualTo("R"));
-            Assert.That(wheel.GetInfo().IsMoving, Is.False);
+            await change.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.That(wheel.GetInstalledFilter(), Is.EqualTo("R"));
             Assert.That(statuses, Has.Some.Contains("install the R filter"));
+        }
+
+        // "Later" put the question away on every screen; a plan that wants the same filter would wait without a word.
+        [Test]
+        public async Task Asking_again_for_the_filter_that_is_waited_for_tells_the_apps_again_and_a_plan_notifies_too() {
+            var notices = new List<NotificationDto>();
+            var inbox = new Mock<INotificationService>();
+            inbox.Setup(n => n.CreateAsync(It.IsAny<NotificationDto>(), It.IsAny<CancellationToken>()))
+                .Callback((NotificationDto n, CancellationToken _) => { lock (notices) { notices.Add(n); } });
+            using var wheel = new ManualFilterWheelService(profileStore: _store, profileService: _profile,
+                events: new EquipmentEventPublisher(_ws), notifications: inbox.Object, profileDir: _dir);
+            await wheel.ConnectAsync(Manual(), null, CancellationToken.None);
+
+            await wheel.ChangeFilterAsync(new FilterChangeRequestDto(4), null, CancellationToken.None);
+            await wheel.ChangeFilterAsync(new FilterChangeRequestDto(4), null, CancellationToken.None);
+            lock (notices) { Assert.That(notices, Has.Count.EqualTo(1), "the person who asks again is at the screen"); }
+            var plan = wheel.ChangeFilter(Filter("Ha", 4));
+
+            var asked = _ws.Events.Where(e => e.EventType == WsEventCatalog.FilterWheelManualSwap).Select(e => e.Payload).ToList();
+            Assert.That(asked.Select(p => p.GetProperty("pending_slot").GetInt32()), Is.EqualTo(HaThreeTimes));
+            Assert.That(asked.Select(p => p.TryGetProperty("asked_again", out var again) && again.GetBoolean()), Is.EqualTo(FirstThenAgainTwice));
+            lock (notices) { Assert.That(notices, Has.Count.EqualTo(2), "nobody may be at the screen when a plan asks"); }
+            await wheel.ReportInstalledAsync(4, CancellationToken.None);
+            await plan.WaitAsync(TimeSpan.FromSeconds(2));
         }
 
         [Test]
@@ -229,12 +256,12 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        public async Task Out_of_range_and_unconnected_requests_are_refused_or_skipped() {
+        public async Task Out_of_range_and_unconnected_requests_are_refused() {
             using var wheel = NewWheel();
-            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            var away = await Assert.ThrowsAsync<RefusalException>(() =>
                 wheel.ChangeFilterAsync(new FilterChangeRequestDto(0), null, CancellationToken.None));
-            var skipped = await wheel.ChangeFilter(Filter("L", 0));
-            Assert.That(skipped.Name, Is.EqualTo("L"), "not connected: a logged no-op, like the Alpaca wheel");
+            Assert.That(away!.Cause, Is.EqualTo(RefusalCatalog.FilterWheelNotConnected));
+            await Assert.ThrowsAsync<OpenAstroAra.Sequencer.Connections.EquipmentRefusedException>(() => wheel.ChangeFilter(Filter("L", 0)));
 
             await wheel.ConnectAsync(Manual(), null, CancellationToken.None);
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
@@ -242,9 +269,10 @@ namespace OpenAstroAra.Test {
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => wheel.ReportInstalledAsync(-1, CancellationToken.None));
 
             _store.PutFilterWheelLabels(new FilterWheelLabelsDto(["", ""]));
-            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            var empty = await Assert.ThrowsAsync<RefusalException>(() =>
                 wheel.ChangeFilterAsync(new FilterChangeRequestDto(0), null, CancellationToken.None),
                 "no filters configured");
+            Assert.That(empty!.Cause, Is.EqualTo(RefusalCatalog.ManualWheelNoFilters));
         }
 
         [Test]
@@ -265,7 +293,20 @@ namespace OpenAstroAra.Test {
             Assert.That(router.ManualSelected, Is.False);
             Assert.That(manual.RetainedDevice, Is.Null);
             Assert.That((await router.GetAsync(CancellationToken.None))!.DeviceId, Is.EqualTo("efw-1"));
-            Assert.That(router.GetInfo().DeviceId, Is.EqualTo("efw-1"));
+        }
+
+        [Test]
+        public async Task Router_tells_the_plate_solvers_the_filter_of_the_selected_wheel() {
+            using var alpaca = new FilterWheelService();
+            using var manual = NewWheel();
+            using var router = new FilterWheelRouter(alpaca, manual);
+            var solvers = (OpenAstroAra.PlateSolving.Interfaces.IPlateSolveFilterWheel)router;
+            Assert.That(solvers.SelectedFilter, Is.Null, "no wheel is connected");
+
+            await router.ConnectAsync(Manual(), null, CancellationToken.None);
+            await manual.ReportInstalledAsync(4, CancellationToken.None);
+
+            Assert.That(solvers.SelectedFilter?.Name, Is.EqualTo("Ha"));
         }
 
         [Test]

@@ -89,6 +89,10 @@ namespace OpenAstroAra.Test {
             camera.Object, () => sequencer.Object, guider.Object,
             telescope.Object, flat.Object, notifications.Object, ws.Object);
 
+        // The time limit ends the hung rung alone: a short one for all of them ends a good rung too when the machine is slow.
+        private static Func<string, TimeSpan> ShortFor(params string[] hungRungs) =>
+            rung => Array.IndexOf(hungRungs, rung) >= 0 ? TimeSpan.FromMilliseconds(50) : TimeSpan.FromMinutes(1);
+
         [Test]
         public async Task Execute_RunsEveryRung_AndReportsHonestly() {
             var result = await Build().ExecuteAsync();
@@ -120,7 +124,7 @@ namespace OpenAstroAra.Test {
             var result = await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                guideFocus: focus.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterGuideFocus(() => focus.Object)).ExecuteAsync();
 
             focus.Verify(f => f.StopAsync(), Times.Once);
             Assert.That(result.FailedRungs, Is.Empty);
@@ -135,7 +139,7 @@ namespace OpenAstroAra.Test {
             var result = await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                bahtinov: bahtinov.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterBahtinov(() => bahtinov.Object)).ExecuteAsync();
 
             bahtinov.Verify(b => b.StopAsync(), Times.Once);
             Assert.That(result.FailedRungs, Is.Empty);
@@ -143,14 +147,16 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public async Task Execute_CancelsARunningAutofocus() {
+            // #2143 — autofocus is a Rig Occupancy routine: the run ends when its token is cancelled, as the sweep does.
             var tracker = new AutofocusRunTracker();
             using var run = new CancellationTokenSource();
             tracker.Begin("classic", 100, 5, null, null, run);
+            run.Token.Register(() => tracker.Cancel(restoredPosition: 100));
 
             var result = await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                autofocus: tracker).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterAutofocus(() => tracker)).ExecuteAsync();
 
             Assert.That(run.IsCancellationRequested, Is.True);
             Assert.That(result.FailedRungs, Is.Empty);
@@ -161,13 +167,15 @@ namespace OpenAstroAra.Test {
             var polar = new Mock<IPolarAlignService>();
             polar.Setup(p => p.GetStatusAsync(It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new PolarAlignStateDto("adjusting", 12, 10, 2, 5, null));
-            polar.Setup(p => p.IsActive).Returns(true);
-            polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>())).ReturnsAsync(Accepted);
+            var polarRuns = true; // until its stop lands: the register confirms the stop by this reading
+            polar.Setup(p => p.IsActive).Returns(() => polarRuns);
+            polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()))
+                .Callback(() => polarRuns = false).ReturnsAsync(Accepted);
 
             var result = await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                polarAlign: polar.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterPolarAlign(() => polar.Object)).ExecuteAsync();
 
             polar.Verify(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()), Times.Once);
             Assert.That(result.FailedRungs, Is.Empty);
@@ -180,13 +188,15 @@ namespace OpenAstroAra.Test {
             var polar = new Mock<IPolarAlignService>();
             polar.Setup(p => p.GetStatusAsync(It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new PolarAlignStateDto("checking", null, null, null, 0, null));
-            polar.Setup(p => p.IsActive).Returns(true);
-            polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>())).ReturnsAsync(Accepted);
+            var polarRuns = true; // until its stop lands: the register confirms the stop by this reading
+            polar.Setup(p => p.IsActive).Returns(() => polarRuns);
+            polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()))
+                .Callback(() => polarRuns = false).ReturnsAsync(Accepted);
 
             var result = await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                polarAlign: polar.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterPolarAlign(() => polar.Object)).ExecuteAsync();
 
             polar.Verify(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()), Times.Once);
             Assert.That(result.FailedRungs, Is.Empty);
@@ -204,7 +214,7 @@ namespace OpenAstroAra.Test {
             await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                polarAlign: polar.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterPolarAlign(() => polar.Object)).ExecuteAsync();
 
             polar.Verify(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()), Times.Never);
         }
@@ -217,7 +227,7 @@ namespace OpenAstroAra.Test {
             await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                guideFocus: focus.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterGuideFocus(() => focus.Object)).ExecuteAsync();
 
             focus.Verify(f => f.StopAsync(), Times.Never);
         }
@@ -307,6 +317,20 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
+        public async Task Execute_SwitchesOffACoolerThatStoppedByItself() {
+            // It reads off, but Ara had it on and would switch it on again after the stop.
+            camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new CameraDto(
+                "c1", "Cam", EquipmentConnectionState.Connected, null,
+                new CameraStateDto("idle", CcdTemperature: 2, CoolerPowerPct: 0, CoolerOn: false, ExposureProgressPct: null)));
+            camera.Setup(c => c.CoolerCommandedOn).Returns(true);
+            camera.Setup(c => c.SetCoolerAsync(false, null, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+
+            await Build().ExecuteAsync();
+
+            camera.Verify(c => c.SetCoolerAsync(false, null, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [Test]
         public async Task Execute_ACoolerThatRefuses_IsCalledOut() {
             camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new CameraDto(
                 "c1", "Cam", EquipmentConnectionState.Connected, null,
@@ -331,6 +355,7 @@ namespace OpenAstroAra.Test {
             Assert.That(postedNotifications, Has.Count.EqualTo(1));
             Assert.That(postedNotifications[0].Severity, Is.EqualTo(NotificationSeverity.Critical));
             Assert.That(postedNotifications[0].Category, Is.EqualTo(NotificationCategory.Safety));
+            Assert.That(postedNotifications[0].RelatedEntityId, Is.EqualTo("safety.emergency_stop"));
         }
 
         [Test]
@@ -464,16 +489,70 @@ namespace OpenAstroAra.Test {
             telescope.Setup(t => t.SetTrackingAsync(false, It.IsAny<CancellationToken>()))
                 .Callback(() => calls.Add("tracking_off")).Returns(Task.CompletedTask);
             var polar = new Mock<IPolarAlignService>();
-            polar.Setup(p => p.IsActive).Returns(true);
+            var polarRuns = true;
+            polar.Setup(p => p.IsActive).Returns(() => polarRuns);
             polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()))
-                .Callback(() => calls.Add("polar")).ReturnsAsync(Accepted);
+                .Callback(() => { calls.Add("polar"); polarRuns = false; }).ReturnsAsync(Accepted);
 
             await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                polarAlign: polar.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterPolarAlign(() => polar.Object)).ExecuteAsync();
 
             Assert.That(calls, Is.EqualTo(StoppedAgainAfterPolar));
+        }
+
+        // #2142 — a Center under way (a REST Center job: no run, no token this ladder knows) ends with the stop: its next
+        // attempt does not slew the mount again.
+        [Test]
+        public async Task Execute_EndsACenterUnderWay_SoItSlewsTheMountNoMore() {
+            using var center = await RunningCenter.StartAsync();
+
+            await new EmergencyStopService(
+                camera.Object, () => sequencer.Object, guider.Object,
+                telescope.Object, flat.Object, notifications.Object, ws.Object,
+                occupancy: new RigOccupancy().RegisterCenter(() => center.Service)).ExecuteAsync();
+            await center.ReleaseNextAttemptAsync();
+
+            Assert.Multiple(() => {
+                Assert.That(center.Slewed(), Is.False, "the Center slewed after Emergency Stop");
+                Assert.That(center.Service.IsCentering, Is.False);
+            });
+        }
+
+        private static readonly string[] CameraLoopFailed = { "stop_camera_loop" };
+
+        // #2142 — a routine whose stop never returns is named in failed_rungs, and every rung after it still runs.
+        [Test]
+        public async Task Execute_ARoutineThatDoesNotStop_IsCalledOut_AndTheLadderGoesOn() {
+            var result = await new EmergencyStopService(
+                camera.Object, () => sequencer.Object, guider.Object,
+                telescope.Object, flat.Object, notifications.Object, ws.Object,
+                occupancy: new RigOccupancy().Register("camera loop", RigHolding.MainCamera, () => true, (_, _) => new TaskCompletionSource().Task)) {
+                RungTimeoutFor = ShortFor("stop routines"),
+            }.ExecuteAsync();
+
+            Assert.Multiple(() => {
+                Assert.That(result.FailedRungs, Is.EqualTo(CameraLoopFailed));
+                Assert.That(result.GuidingStopped, Is.True, "stop guiding ran after it");
+                Assert.That(result.FlatPanelLightOff, Is.True, "the flat panel rung ran after it");
+            });
+        }
+
+        // #2142 — the mount is stopped again only after a routine that holds it: one that holds only the camera cannot move it.
+        [Test]
+        public async Task Execute_StopsTheMountAgain_OnlyAfterARoutineThatHoldsIt() {
+            var aborts = 0;
+            telescope.Setup(t => t.AbortSlewAsync(It.IsAny<CancellationToken>())).Callback(() => aborts++).Returns(Task.CompletedTask);
+            var loopRuns = true;
+
+            await new EmergencyStopService(
+                camera.Object, () => sequencer.Object, guider.Object,
+                telescope.Object, flat.Object, notifications.Object, ws.Object,
+                occupancy: new RigOccupancy().Register("camera loop", RigHolding.MainCamera, () => loopRuns,
+                    (_, _) => { loopRuns = false; return Task.CompletedTask; })).ExecuteAsync();
+
+            Assert.That(aborts, Is.EqualTo(1));
         }
 
         // #2066 — the stop is latched in the mount's stop count before the first event and before any rung: a polar
@@ -506,9 +585,10 @@ namespace OpenAstroAra.Test {
         public async Task Execute_StopsThePolarAlignerAgain_AfterARunningPolarAlignmentEnds() {
             var calls = new List<string>();
             var polar = new Mock<IPolarAlignService>();
-            polar.Setup(p => p.IsActive).Returns(true);
+            var polarRuns = true;
+            polar.Setup(p => p.IsActive).Returns(() => polarRuns);
             polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()))
-                .Callback(() => calls.Add("polar")).ReturnsAsync(Accepted);
+                .Callback(() => { calls.Add("polar"); polarRuns = false; }).ReturnsAsync(Accepted);
             var aligner = new Mock<IPolarAlignerService>();
             aligner.Setup(p => p.IsPresent).Returns(true);
             aligner.Setup(p => p.StopAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
@@ -517,7 +597,7 @@ namespace OpenAstroAra.Test {
             var result = await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                polarAlign: polar.Object, polarAligner: aligner.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterPolarAlign(() => polar.Object), polarAligner: aligner.Object).ExecuteAsync();
 
             Assert.That(calls, Is.EqualTo(AlignerStoppedAgainAfterPolar));
             Assert.That(result.FailedRungs, Is.Empty);
@@ -530,13 +610,15 @@ namespace OpenAstroAra.Test {
                 .Returns(() => ++aborts == 2 ? Task.FromException(new InvalidOperationException("second abort refused")) : Task.CompletedTask);
             telescope.Setup(t => t.SetTrackingAsync(false, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
             var polar = new Mock<IPolarAlignService>();
-            polar.Setup(p => p.IsActive).Returns(true);
-            polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>())).ReturnsAsync(Accepted);
+            var polarRuns = true; // until its stop lands: the register confirms the stop by this reading
+            polar.Setup(p => p.IsActive).Returns(() => polarRuns);
+            polar.Setup(p => p.StopForTakeoverAsync("emergency_stop", It.IsAny<CancellationToken>()))
+                .Callback(() => polarRuns = false).ReturnsAsync(Accepted);
 
             var result = await new EmergencyStopService(
                 camera.Object, () => sequencer.Object, guider.Object,
                 telescope.Object, flat.Object, notifications.Object, ws.Object,
-                polarAlign: polar.Object).ExecuteAsync();
+                occupancy: new RigOccupancy().RegisterPolarAlign(() => polar.Object)).ExecuteAsync();
 
             Assert.Multiple(() => {
                 Assert.That(result.MountStopped, Is.False);
@@ -560,7 +642,7 @@ namespace OpenAstroAra.Test {
             var never = new TaskCompletionSource();
             telescope.Setup(t => t.AbortSlewAsync(It.IsAny<CancellationToken>())).Returns(never.Task);
             var service = Build();
-            service.RungTimeout = TimeSpan.FromMilliseconds(50);
+            service.RungTimeoutFor = ShortFor("abort mount slew (first)");
 
             var result = await service.ExecuteAsync();
 
@@ -695,7 +777,7 @@ namespace OpenAstroAra.Test {
             camera.Setup(c => c.AbortExposureAsync(It.IsAny<CancellationToken>()))
                 .Returns(never.Task);
             var service = Build();
-            service.RungTimeout = TimeSpan.FromMilliseconds(50);
+            service.RungTimeoutFor = ShortFor("abort exposure");
 
             var result = await service.ExecuteAsync();
 
@@ -726,7 +808,7 @@ namespace OpenAstroAra.Test {
             var never = new TaskCompletionSource<CameraDto?>();
             camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>())).Returns(never.Task!);
             var service = Build();
-            service.RungTimeout = TimeSpan.FromMilliseconds(500);
+            service.RungTimeoutFor = ShortFor("abort exposure", "cooler off");
 
             var result = await RunWithOuterBoundAsync(service);
 
@@ -745,7 +827,7 @@ namespace OpenAstroAra.Test {
             camera.Setup(c => c.AbortExposureAsync(It.IsAny<CancellationToken>()))
                 .Returns(() => { release.Wait(TimeSpan.FromSeconds(30)); return Task.CompletedTask; });
             var service = Build();
-            service.RungTimeout = TimeSpan.FromMilliseconds(500);
+            service.RungTimeoutFor = ShortFor("abort exposure");
 
             var result = await RunWithOuterBoundAsync(service);
 

@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/guider_status.dart';
@@ -8,6 +8,7 @@ import '../../models/sequence/run_eta.dart';
 import '../../state/equipment/filter_wheel_state.dart';
 import '../../state/guider/guider_state.dart';
 import '../../state/library/live_library_state.dart';
+import '../../state/rig_prompts_state.dart';
 import '../../state/sequencer/run_event_ticker.dart';
 import '../../state/sequencer/run_latest_frame_state.dart';
 import '../../models/sequence/sequence_summary.dart';
@@ -15,11 +16,14 @@ import '../../models/tracking_calibration.dart';
 import '../../state/sequencer/run_spotlight_state.dart';
 import '../../state/sequencer/sequence_editor_state.dart';
 import '../../state/sequencer/sequence_list_state.dart';
+import '../../state/simple_plan_frame_state.dart';
 import '../../state/tracking/tracking_probe_live_state.dart';
 import '../../l10n/l10n.dart';
 import '../../theme/ara_colors.dart';
 import '../../theme/ara_metrics.dart';
 import '../../util/reduce_motion.dart';
+import '../camera_turn_page.dart';
+import '../status_indicator.dart';
 import 'run_state_badge.dart';
 
 /// §Run-redesign S5 — the live run dashboard: a band under the toolbar that
@@ -92,6 +96,17 @@ class _RunDashboardBandState extends ConsumerState<RunDashboardBand> {
         : null;
     final needsAttention =
         state == SequenceRunState.pausedAwaitingUser || handSwap != null;
+
+    // #2344 — the way to the readout once the question was closed.
+    final asked = ref.watch(cameraTurnProvider);
+    final turn = asked?.sequenceId == run.sequenceId ? asked : null;
+
+    // #1911 — a light frame of the app's own plan in the same words as Plan's
+    // line in Simple; any other step, and any other run, in the rig's text.
+    final frame = ref.watch(planFrameProvider);
+    final step = frame == null
+        ? run.currentInstructionDescription
+        : planFrameWords(context.l10n, frame);
 
     // #1068/#1080 — the daemon publishes the sequencer's own estimate and the
     // band shows it as-is; the observed elapsed rate is only the fallback for
@@ -204,11 +219,12 @@ class _RunDashboardBandState extends ConsumerState<RunDashboardBand> {
                       child: Text(
                         handSwap != null
                             ? 'The rig needs you — install the $handSwap filter'
+                            : turn != null
+                            ? cameraTurnWords(context.l10n, turn.turn!).ask
                             : needsAttention
                             ? 'The rig needs you — ${run.currentInstructionDescription ?? 'check the mount/guider and resume'}'
-                            : (run.currentInstructionDescription?.isNotEmpty ==
-                                    true
-                                ? '▶ ${run.currentInstructionDescription}'
+                            : (step?.isNotEmpty == true
+                                ? '▶ $step'
                                 : 'Running…'),
                         style: AraText.caption.copyWith(
                             color: needsAttention
@@ -218,6 +234,12 @@ class _RunDashboardBandState extends ConsumerState<RunDashboardBand> {
                       ),
                     ),
                   ),
+                  if (turn != null)
+                    TextButton(
+                      key: const Key('run-band-turn-camera'),
+                      onPressed: () => unawaited(openCameraTurn(context, turn)),
+                      child: Text(context.l10n.planRotateCamera),
+                    ),
                   // Frames landed so far — the number the user actually watches — then the
                   // instruction count (a loop's exposure stays one instruction for all its frames).
                   if (run.framesCaptured > 0)
@@ -345,11 +367,7 @@ class _TickerStrip extends ConsumerWidget {
   Widget _line(RunTickerEvent e) => Padding(
         padding: const EdgeInsets.only(top: 4),
         child: Row(children: [
-          Container(
-              width: 6,
-              height: 6,
-              decoration:
-                  BoxDecoration(color: _dot(e.kind), shape: BoxShape.circle)),
+          StatusDot(color: _dot(e.kind), size: 6),
           const SizedBox(width: AraSpace.s8),
           Expanded(
               child: Text(e.label,
@@ -425,6 +443,7 @@ class _RunGuiderLineState extends ConsumerState<RunGuiderLine> {
     final status = ref.watch(guiderStatusProvider).asData?.value;
     if (status == null || !status.isConnected) return const SizedBox.shrink();
     final color = switch (status.runtimeState) {
+      _ when status.cameraGone => AraColors.accentError,
       GuiderRuntimeState.guiding => AraColors.accentConnected,
       // DESIGN.md status rule: a lost star is a warning; idle is healthy.
       GuiderRuntimeState.starLost => AraColors.accentBusy,

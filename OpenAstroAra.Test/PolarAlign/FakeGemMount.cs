@@ -41,8 +41,8 @@ namespace OpenAstroAra.Test.PolarAlign {
     /// behaviour PA relies on is modelled here: a lease in 250–5000 ms that stops the axis when it lapses, a renewal
     /// refused after an abort, a routine's move refused while the pose is unverified.</para>
     /// <para>Physics is integrated from the clock (<see cref="TimeProvider"/>: a <see cref="ManualMountClock"/> moved by
-    /// hand in the fake's own tests, or by the routine's own reads through <see cref="FreshReadTakes"/> in a service test
-    /// that measures where a turn lands; the system clock otherwise) in steps of at most 10 ms, lazily on every call: motor
+    /// hand in the fake's own tests, or by the routine's own timed turns in a service test that measures where a turn
+    /// lands; the system clock otherwise) in steps of at most 10 ms, lazily on every call: motor
     /// rates, tracking at the sidereal rate, a firmware GoTo that takes the counterweight-down side, soft limits. The
     /// mount reports from the pose it BELIEVES it has (the true pose plus a zero error), through its own clock
     /// (<see cref="MountClockOffsetHours"/>), its driver cache (<see cref="DriverCache"/>) and the lies a test sets.</para>
@@ -70,6 +70,10 @@ namespace OpenAstroAra.Test.PolarAlign {
         private readonly double[] _rate = new double[2];
         private readonly bool[] _runaway = new bool[2];
         private readonly TimeSpan?[] _leaseUntil = new TimeSpan?[2];
+        // #2067 — TelescopeService's own lease per axis (the rate it last sent and until when): a renewal at that rate while
+        // it lasts only extends it and never reaches the driver, even when the firmware stopped the axis meanwhile (a soft
+        // limit). Cleared by a stop, an abort and its own lapse.
+        private readonly (double Rate, TimeSpan Until)?[] _serviceLease = new (double Rate, TimeSpan Until)?[2];
         private readonly int[] _openMotor = { -1, -1 };
 
         private TimeSpan _t;
@@ -101,11 +105,8 @@ namespace OpenAstroAra.Test.PolarAlign {
         private string? _motionOwner;
         private object? _motionClaim;
         private bool _inhibited;
-        private int _cachedReadsWhileMoving;
         private int _sentinelReads;
         private int _staleReads;
-        private int _reconnectAtMovingRead;
-        private int? _commandsAtReconnect;
         private readonly List<(long Epoch, string Reason)> _abortReasons = new();
 
         /// <param name="truePose">Where the mount really is.</param>
@@ -167,6 +168,9 @@ namespace OpenAstroAra.Test.PolarAlign {
         // ── behaviours a test sets (#2048 "Reporting behaviours", "Motor model", "Firmware GoTo model") ──────────
 
         public PierSideSource PierSource { get; set; } = PierSideSource.HourAngleModel;
+
+        /// <summary>The frame of a fresh reading (<see cref="ReadNowAsync"/>); the other reads stay of date.</summary>
+        public ReportedFrame ReadingFrame { get; set; }
         public DestinationSideMode Dsop { get; set; } = DestinationSideMode.HourAngleModel;
         /// <summary>The driver answers position and Slewing from a cache refreshed at most this often (<c>cache_ms</c>;
         /// AlpacaBridge iOptron: 1 s). Zero: every read is live.</summary>
@@ -184,6 +188,9 @@ namespace OpenAstroAra.Test.PolarAlign {
         public double RaJumpHours { get; set; }
         /// <summary>The motor's true speed once a stop was ignored (<c>runaway_deg_s</c>); null keeps its last rate.</summary>
         public double? RunawayDegPerSec { get; set; }
+        /// <summary>The next MoveAxis 0 on the turning RA axis lands this many degrees late, as over a link that lost it once
+        /// or twice; 0 again after it. It takes no time on the clock.</summary>
+        public double RaStopLandsLateDeg { get; set; }
         /// <summary>The Dec axis really drifts at this rate while the RA motor runs (<c>dec_drift_deg_s</c>).</summary>
         public double DecDriftDegPerSec { get; set; }
         /// <summary>Every non-zero MoveAxis is refused (<c>moveaxis_refused</c>).</summary>
@@ -192,7 +199,7 @@ namespace OpenAstroAra.Test.PolarAlign {
         /// angle falls), the way PA assumes; −1 inverts it.</summary>
         public double RaMotorSign { get; set; } = 1.0;
         /// <summary>The driver's Dec motor sign: +1 = a positive rate lowers the Dec axis angle (from the pole toward the
-        /// equator on the normal side), the way PA's tilt off the axis assumes; −1 inverts it.</summary>
+        /// equator on the normal side); −1 inverts it.</summary>
         public double DecMotorSign { get; set; } = 1.0;
         /// <summary>The firmware GoTo's speed on each axis (degrees per second; the slew rate).</summary>
         public double GoToRateDegPerSec { get; set; } = 4.0;
@@ -207,14 +214,10 @@ namespace OpenAstroAra.Test.PolarAlign {
         /// <summary>#2070 — why the daemon does not trust the reported pose (a routine's motor move is refused); null = trusted.</summary>
         public string? PositionUnverifiedReason { get; set; }
         public bool CanFindHome { get; set; } = true;
+        /// <summary>The mediator's Find Home is refused (<c>findhome_refused</c>): nothing moves and it answers false.</summary>
+        public bool FindHomeRefused { get; set; }
         /// <summary>Where a park takes the mount, as the mount believes it (Home by default).</summary>
         public GemPose? ParkPose { get; set; }
-        /// <summary>How long one fresh driver read (position, Slewing, <see cref="ReadNowAsync"/>) takes on a
-        /// <see cref="ManualMountClock"/>, an Alpaca round trip: the read moves the clock on by it before it answers. A
-        /// routine that polls the mount then sees it move a fixed amount per poll, whatever the scheduler does, so where a
-        /// turn lands does not depend on the test machine's load. Zero (the default) leaves the clock alone.</summary>
-        public TimeSpan FreshReadTakes { get; set; }
-
         /// <summary>Each fresh driver read (position, Slewing, <see cref="ReadNowAsync"/>) first waits this long in real
         /// time and ignores the caller's token: a slow Alpaca GET (#2048 M06's 1 s variant). The physics runs on meanwhile.</summary>
         public TimeSpan SlowReads { get; set; }
@@ -224,7 +227,7 @@ namespace OpenAstroAra.Test.PolarAlign {
         /// when the first read hangs on it.</summary>
         public TaskCompletionSource? HangReads { get; set; }
 
-        /// <summary>Called with the read's kind (<c>pointing</c>, <c>slewing</c>, <c>now</c>, <c>position</c>) as each fresh read starts,
+        /// <summary>Called with the read's kind (<c>pointing</c>, <c>slewing</c>, <c>now</c>) as each fresh read starts,
         /// before <see cref="HangReads"/> is checked: a test can set the hang for a chosen read.</summary>
         public Action<string>? OnFreshRead { get; set; }
 
@@ -271,6 +274,10 @@ namespace OpenAstroAra.Test.PolarAlign {
                 }
             }
         }
+
+        /// <summary>How many of the RA motor's MoveAxis 0 are ignored in a turn, by the number of the turn (from 1): sets
+        /// <see cref="MoveAxisStopIgnored"/> as each one starts.</summary>
+        public Func<int, int>? StopsIgnoredInTurn { get; set; }
 
         /// <summary>The next this many fresh position reads fail (a WiFi hiccup); the daemon's cache then answers the
         /// (0, 0) J2000 placeholder until a read succeeds again.</summary>
@@ -320,44 +327,9 @@ namespace OpenAstroAra.Test.PolarAlign {
         /// <summary>How old a <see cref="FreshReadsStale"/> reading is.</summary>
         public static readonly TimeSpan StaleReadAge = TimeSpan.FromSeconds(3);
 
-        /// <summary>#2066 — while a motor or a GoTo moves the mount, the this-many-th fresh reading (from when it is set)
-        /// comes after a reconnect (<see cref="Reconnect"/>): a new mount session between a routine's checks and its
-        /// read. <see cref="CommandsAtReconnect"/> then says how many commands had reached the mount. Zero: never.</summary>
-        public int ReconnectAtMovingRead {
-            get {
-                lock (_lock) {
-                    return _reconnectAtMovingRead;
-                }
-            }
-            set {
-                lock (_lock) {
-                    _reconnectAtMovingRead = value;
-                }
-            }
-        }
-
-        /// <summary>The ledger's command count when <see cref="ReconnectAtMovingRead"/> reconnected; null before.</summary>
-        public int? CommandsAtReconnect {
-            get {
-                lock (_lock) {
-                    return _commandsAtReconnect;
-                }
-            }
-        }
-
         /// <summary>#2066 — the reported Dec is off by this much and never folded over the pole: a synced mount whose Dec
         /// axis zero is off reads past ±90° near the pole (an iOptron HAE29C read 90.9°, #2075).</summary>
         public double ReportedDecOffsetDeg { get; set; }
-
-        /// <summary>#2066 — how often the daemon's refresh cache (<see cref="GetCurrentPosition"/>, <see cref="GetInfo"/>) was
-        /// read while a motor or a GoTo truly moved the mount.</summary>
-        public int CachedReadsWhileMoving {
-            get {
-                lock (_lock) {
-                    return _cachedReadsWhileMoving;
-                }
-            }
-        }
 
         /// <summary>The clock the fake runs on: a routine that ages its readings must read the same one.</summary>
         public TimeProvider Clock => _clock;
@@ -398,24 +370,6 @@ namespace OpenAstroAra.Test.PolarAlign {
             }
         }
 
-        /// <summary>The mount is moved by other means: by its own motors (the hand pad, another app's slew), so it
-        /// knows where it is (<paramref name="encodersFollow"/>), or by hand with the clutches open, so it does not.</summary>
-        public void MoveByOtherMeans(GemPose truePose, bool encodersFollow = true) {
-            lock (_lock) {
-                IntegrateLocked();
-                var believed = BelievedLocked();
-                _true = Normalized(truePose);
-                if (!encodersFollow) {
-                    _zeroErrHaDeg = GemGeometry.Wrap180(believed.MechHaDeg - _true.MechHaDeg);
-                    _zeroErrDecDeg = believed.DecAxisDeg - _true.DecAxisDeg;
-                }
-                _homeFlag = false;
-                _sample = null;
-                NotePoseLocked();
-                AddSampleLocked(force: true);
-            }
-        }
-
         /// <summary>The mount loses power and comes back: every motion stops for real, tracking is off and the daemon sees
         /// a new mount session. With <paramref name="reportsHome"/> the firmware wakes up believing it is at Home
         /// (<c>power_cycle_reports_home</c>, the false zero of #2070) wherever it really is.</summary>
@@ -434,6 +388,7 @@ namespace OpenAstroAra.Test.PolarAlign {
                 }
                 _tracking = false;
                 _sessionEpoch++;
+                (_connectedAt, _connectSample, _homeAtConnect) = (_t, null, null);
                 if (reportsHome) {
                     var home = GemGeometry.Home(South);
                     _zeroErrHaDeg = GemGeometry.Wrap180(home.MechHaDeg - _true.MechHaDeg);
@@ -448,8 +403,8 @@ namespace OpenAstroAra.Test.PolarAlign {
         /// <summary>The mount disconnects and connects again: a new mount session (#2089), nothing moves.</summary>
         public void Reconnect() {
             lock (_lock) {
-                _sessionEpoch++;
-                _sample = null;
+                IntegrateLocked();
+                NewSessionLocked();
             }
         }
 
@@ -553,43 +508,216 @@ namespace OpenAstroAra.Test.PolarAlign {
 
         public long SessionEpoch => Interlocked.Read(ref _sessionEpoch);
 
-        /// <summary>The syncs the mount accepted (#2083): a test bumps it to play a plate-solve sync (Sync itself is forbidden here).</summary>
-        public long SyncEpoch { get; set; }
+        // When the present session began, on the fake's clock: an hour before a test begins.
+        private TimeSpan _connectedAt = TimeSpan.FromHours(-1);
 
-        /// <summary>A plate-solve sync as TelescopeService takes one (#2066, #2083): not sent while a routine holds the
-        /// mount's motion owner (false); else the mount accepts it and <see cref="SyncEpoch"/> moves (true).</summary>
-        public bool SyncAsTheDaemonDoes() {
-            lock (_lock) {
-                if (_motionOwner is not null) {
-                    CommandLocked("sync refused: " + _motionOwner + " holds the mount", isMotion: false);
-                    return false;
+        /// <summary>How long the mount has been connected; set it to say how long before now that was.</summary>
+        public TimeSpan? ConnectedFor {
+            get {
+                lock (_lock) {
+                    IntegrateLocked();
+                    return ConnectedForOver is { } over ? over() : _connected ? _t - _connectedAt : null;
                 }
-                SyncEpoch++;
-                CommandLocked("sync", isMotion: false);
-                return true;
+            }
+            set {
+                lock (_lock) {
+                    IntegrateLocked();
+                    ConnectedAtLocked(_t - (value ?? TimeSpan.Zero));
+                }
             }
         }
 
-        public ASCOM.Common.DeviceInterfaces.AlignmentMode? MountAlignmentMode => ASCOM.Common.DeviceInterfaces.AlignmentMode.GermanPolar;
+        /// <summary>Answers <see cref="ConnectedFor"/> instead of the fake.</summary>
+        public Func<TimeSpan?>? ConnectedForOver { get; set; }
+
+        /// <summary>For this long after it connected the driver answers with the position it connected with, each time as if it had
+        /// just read it (the iOptron driver of AlpacaBridge 5 and 6: 30 s).</summary>
+        public TimeSpan OnePositionAfterConnect { get; set; }
+
+        /// <summary>How much longer than the driver (<see cref="OnePositionAfterConnect"/>) the daemon's status shows the position
+        /// and the Home of the connect: it reads the driver only every few seconds, on a slow link every 15 s.</summary>
+        public TimeSpan StatusLagsBy { get; set; }
+
+        // What the driver said as it connected.
+        private DriverSample? _connectSample;
+        private bool? _homeAtConnect;
+
+        private void NewSessionLocked() {
+            _sessionEpoch++;
+            ConnectedAtLocked(_t);
+        }
+
+        private void ConnectedAtLocked(TimeSpan at) {
+            _connectedAt = TimeSpan.MinValue / 2; // live, for what the driver reads as it connects
+            _sample = null;
+            _connectSample = SampleLocked();
+            _homeAtConnect = ReportedAtHomeLocked();
+            _connectedAt = at;
+        }
+
+        private bool ServesConnectPositionLocked() => _t - _connectedAt < OnePositionAfterConnect;
+
+        public ASCOM.Common.DeviceInterfaces.AlignmentMode? MountAlignmentMode { get; set; } = ASCOM.Common.DeviceInterfaces.AlignmentMode.GermanPolar;
 
         public Task MoveAxisAsync(int axis, double rate, int? leaseMs, CancellationToken ct) =>
             MoveAxisAsync(axis, rate, leaseMs, unlessAbortedSince: null, ct);
 
-        public Task MoveAxisAsync(int axis, double rate, int? leaseMs, long? unlessAbortedSince, CancellationToken ct) {
+        /// <summary>While set, a motor command that renews a running axis (a non-zero rate while it turns) hangs until
+        /// the source completes: a renewal stuck in the telescope service. <see cref="RenewalHung"/> completes when the
+        /// first one hangs on it.</summary>
+        public TaskCompletionSource? HangRenewals { get; set; }
+
+        /// <summary>Completes when a renewal first hangs on <see cref="HangRenewals"/>.</summary>
+        public TaskCompletionSource RenewalHung { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>While set, the next MoveAxis 0 that finds its axis turning (one only, then cleared) hangs until the
+        /// source completes, and reaches the mount only then: a stop PUT stuck on the link. The motor's lease ends at once,
+        /// as TelescopeService ends it before it sends the stop. <see cref="StopHung"/> completes when the stop hangs.</summary>
+        public TaskCompletionSource? HangNextStop { get; set; }
+
+        /// <summary>Completes when a stop first hangs on <see cref="HangNextStop"/>.</summary>
+        public TaskCompletionSource StopHung { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The next this many MoveAxis 0 on a turning axis fail before they reach the mount (an HTTP error). The
+        /// motor's lease ends all the same, as in TelescopeService.</summary>
+        public int AxisStopsFail { get; set; }
+
+        /// <summary>#2067 — called with the number of each RA-axis stop (MoveAxis 0, from 1) once the mount has it; the stop's
+        /// answer comes when the returned task ends, with its fault when it has one (an answer that is slow or never comes).</summary>
+        public Func<int, Task>? RaStopAnswer { get; set; }
+
+        /// <summary>#2067 — the driver refuses every MoveAxis 0, on both axes; none reaches the mount.</summary>
+        public bool RefusesAxisStops { get; set; }
+
+        private int _raStops;
+
+        /// <summary>#2067 — every stop and abort is carried out at once and answered this much later, in real time: a slow link.</summary>
+        public TimeSpan SlowStopAnswers { get; set; }
+
+        /// <summary>While set, the next MoveAxis that starts an axis (one only, then cleared) reaches the mount at once, and
+        /// its answer is held back until the source completes: the motor runs and the caller does not know. As in
+        /// TelescopeService the lease is the caller's only after the answer, so nothing stops the axis meanwhile.
+        /// <see cref="StartHung"/> completes when it hangs.</summary>
+        public TaskCompletionSource? HangNextStartsAnswer { get; set; }
+
+        /// <summary>Completes when a start's answer first hangs on <see cref="HangNextStartsAnswer"/>.</summary>
+        public TaskCompletionSource StartHung { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The driver stamps each state it serves with the time the mount was sampled (ASCOM DeviceState's TimeStamp,
+        /// AlpacaBridge's <c>device_state_age</c>): <see cref="MountReading.SampledAtUtc"/>. False: a driver with no stamp.</summary>
+        public bool StampsReadings { get; set; }
+
+        /// <summary>How far the clock those stamps are taken from is off.</summary>
+        public TimeSpan DriverClockOffset { get; set; }
+
+        /// <summary>The next MoveAxis 0 on a turning axis finds the link stalled: for this long (one time) the driver goes on
+        /// serving the state it sampled as that stop arrived, position and Slewing, as AlpacaBridge serves its last polled
+        /// frame until its polls fail.</summary>
+        public TimeSpan? StallReadingsAtNextStop { get; set; }
+
+        private TimeSpan _readingsStalledUntil;
+
+        /// <summary>The next MoveAxis 0 on a turning axis finds the mount gone (one time): it is refused, the axis runs on, and
+        /// the mount is back after this long.</summary>
+        public TimeSpan? DropLinkAtNextStop { get; set; }
+
+        private TimeSpan? _linkBackAt;
+
+        /// <summary>The daemon lost the mount meanwhile and connected to it anew.</summary>
+        public bool LinkBackIsANewSession { get; set; }
+
+        /// <summary>A stop the mount ignores (<see cref="MoveAxisStopIgnored"/>) makes it pause: from the first time to the
+        /// second after it, the axis stands still, then it turns on.</summary>
+        public (TimeSpan From, TimeSpan To)? PauseAfterIgnoredStop { get; set; }
+
+        private (TimeSpan From, TimeSpan To)? _pause;
+
+        /// <summary>The driver reports Slewing whenever the mount tracks, once anything moved (against ASCOM's rule).</summary>
+        public bool SlewingWhileTracking { get; set; }
+
+        private void EndLease(int axis) {
+            lock (_lock) {
+                IntegrateLocked();
+                _leaseUntil[axis] = null;
+                _serviceLease[axis] = null;
+            }
+        }
+
+        public async Task MoveAxisAsync(int axis, double rate, int? leaseMs, long? unlessAbortedSince, CancellationToken ct) {
             // As TelescopeService: the token is not honoured, a stop always reaches the mount (when it is connected).
             _ = ct;
-            try {
-                MoveAxisCore(axis, rate, leaseMs, unlessAbortedSince);
-                return Task.CompletedTask;
-            } catch (InvalidOperationException ex) {
-                return Task.FromException(ex);
+            if (rate == 0 && RefusesAxisStops) {
+                throw new InvalidOperationException("the driver refuses MoveAxis 0");
+            }
+            if (rate == 0 && StopWaitsFor is { } line) {
+                await line().ConfigureAwait(false);
+            }
+            if (rate == 0 && HangNextStop is { } stuck && MotorRate(axis) != 0) {
+                HangNextStop = null;
+                EndLease(axis);
+                StopHung.TrySetResult();
+                await stuck.Task.ConfigureAwait(false);
+            }
+            if (rate == 0 && MotorRate(axis) != 0) {
+                NoteStopArrives();
+            }
+            if (rate == 0 && AxisStopsFail > 0 && MotorRate(axis) != 0) {
+                AxisStopsFail--;
+                EndLease(axis);
+                throw new InvalidOperationException("the driver answered the stop with an error");
+            }
+            if (rate != 0 && HangRenewals is { } hang && MotorRate(axis) != 0) {
+                RenewalHung.TrySetResult();
+                await hang.Task.ConfigureAwait(false);
+            }
+            if (rate != 0 && HangNextStartsAnswer is { } unanswered && MotorRate(axis) == 0) {
+                HangNextStartsAnswer = null;
+                MoveAxisCore(axis, rate, leaseMs: null, unlessAbortedSince);
+                StartHung.TrySetResult();
+                await unanswered.Task.ConfigureAwait(false);
+                return;
+            }
+            MoveAxisCore(axis, rate, leaseMs, unlessAbortedSince);
+            if (rate == 0 && axis == 0 && Interlocked.Increment(ref _raStops) is var number && RaStopAnswer is { } answer) {
+                await answer(number).ConfigureAwait(false);
+            }
+            if (rate == 0 && SlowStopAnswers > TimeSpan.Zero) {
+                await Task.Delay(SlowStopAnswers, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>A stop for a turning axis is about to reach the mount: the link trouble a test set for it starts.</summary>
+        private void NoteStopArrives() {
+            lock (_lock) {
+                IntegrateLocked();
+                if (StallReadingsAtNextStop is { } stall) {
+                    StallReadingsAtNextStop = null;
+                    _sample = null;
+                    SampleLocked();
+                    _readingsStalledUntil = _t + stall;
+                }
+                if (DropLinkAtNextStop is { } gone) {
+                    DropLinkAtNextStop = null;
+                    _connected = false;
+                    _linkBackAt = _t + gone;
+                }
+                if (PauseAfterIgnoredStop is { } pause) {
+                    PauseAfterIgnoredStop = null;
+                    _pause = (_t + pause.From, _t + pause.To);
+                }
             }
         }
 
         public Task AbortSlewAsync(CancellationToken ct) => AbortSlewAsync("user_request", ct);
 
-        public Task AbortSlewAsync(string reason, CancellationToken ct) {
-            _ = ct;
+        public async Task AbortSlewAsync(string reason, CancellationToken ct) {
+            if (StopWaitsFor is { } line) {
+                await line().ConfigureAwait(false);
+            }
+            await AbortNowAsync(reason).ConfigureAwait(false);
+        }
+
+        private Task AbortNowAsync(string reason) {
             // As TelescopeService: a mount that is not connected refuses the stop before it is counted.
             if (RefuseAbort?.Invoke(reason) == true || !IsConnected) {
                 lock (_lock) {
@@ -598,7 +726,7 @@ namespace OpenAstroAra.Test.PolarAlign {
                 return Task.FromException(new InvalidOperationException("telescope is not connected"));
             }
             Abort(reason);
-            return Task.CompletedTask;
+            return SlowStopAnswers > TimeSpan.Zero ? Task.Delay(SlowStopAnswers, CancellationToken.None) : Task.CompletedTask;
         }
 
         /// <summary>As TelescopeService (#2066): a stop counted in <see cref="AbortEpoch"/> with no command to the mount.</summary>
@@ -632,7 +760,6 @@ namespace OpenAstroAra.Test.PolarAlign {
 
         public async Task<bool?> ReadSlewingNowAsync(CancellationToken ct) {
             await SlowReadAsync("slewing").ConfigureAwait(false);
-            TakeFreshReadTime();
             lock (_lock) {
                 if (!_connected || SlewingReadFails || _slewReadsThrow) {
                     return null;
@@ -643,7 +770,6 @@ namespace OpenAstroAra.Test.PolarAlign {
 
         public async Task<(double RaHours, double DecDegrees)?> ReadPointingNowAsync(CancellationToken ct) {
             await SlowReadAsync("pointing").ConfigureAwait(false);
-            TakeFreshReadTime();
             lock (_lock) {
                 if (FreshReadFailsLocked()) {
                     return null;
@@ -653,20 +779,33 @@ namespace OpenAstroAra.Test.PolarAlign {
             }
         }
 
-        /// <summary>#2066 (ARA-2) — runs at the start of every <see cref="ReadNowAsync"/>, before the mount is read: something
-        /// that happens between two of the routine's full readings (the mount moved by other means).</summary>
-        public Action? OnFullRead { get; set; }
+        /// <summary>#2067 — a fresh reading goes this way instead: over the daemon's own <see cref="MountStateReader"/> and a driver
+        /// the test scripts, which gets the mount's state from <see cref="ReadDriver"/>.</summary>
+        public Func<Task<MountReading?>>? ReadsOver { get; set; }
 
-        public async Task<MountReading?> ReadNowAsync(CancellationToken ct) {
-            OnFullRead?.Invoke();
-            await SlowReadAsync("now").ConfigureAwait(false);
-            TakeFreshReadTime();
+        /// <summary>What the driver answers now, with no wait: the state it samples now, or the one it serves again.</summary>
+        public MountReading? ReadDriver() {
             lock (_lock) {
                 IntegrateLocked();
-                if (TrulyMovingLocked()) {
-                    _fullReadsWhileMoving++;
-                }
-                return ReadLocked(positionOnly: false);
+                return ReadLocked();
+            }
+        }
+
+        /// <summary>#2067 — a stop waits for this before it reaches the mount: the questions that are in the line before it.</summary>
+        public Func<Task>? StopWaitsFor { get; set; }
+
+        public async Task<MountReading?> ReadNowAsync(CancellationToken ct) {
+            if (ReadsOver is { } over) {
+                OnFreshRead?.Invoke("now");
+                return await over().ConfigureAwait(false);
+            }
+            var askedAt = _clock.GetTimestamp();
+            await SlowReadAsync("now").ConfigureAwait(false);
+            lock (_lock) {
+                IntegrateLocked();
+                var reading = ReadLocked();
+                // As the telescope service: a stamp made somewhere during the answer is only good to the time that took.
+                return reading is { SampledAtUtc: not null } ? reading with { SampledWithin = _clock.GetElapsedTime(askedAt) } : reading;
             }
         }
 
@@ -682,43 +821,21 @@ namespace OpenAstroAra.Test.PolarAlign {
             }
         }
 
-        public async Task<MountReading?> ReadPositionNowAsync(CancellationToken ct) {
-            await SlowReadAsync("position").ConfigureAwait(false);
-            TakeFreshReadTime();
-            lock (_lock) {
-                IntegrateLocked();
-                if (TrulyMovingLocked()) {
-                    _positionReadsWhileMoving++;
-                }
-                return ReadLocked(positionOnly: true);
-            }
-        }
+        /// <summary>#2083 — the rate bands the mount reports for its axes (AxisRates); null: any rate is taken as asked.</summary>
+        public IReadOnlyList<(double Min, double Max)>? AxisRateBands { get; set; }
 
-        /// <summary>#2066 — how often <see cref="ReadNowAsync"/> (position, Slewing and pier side) and
-        /// <see cref="ReadPositionNowAsync"/> were called while a motor or a GoTo truly moved the mount.</summary>
-        public (int Full, int PositionOnly) FreshReadsWhileMoving {
-            get {
-                lock (_lock) {
-                    return (_fullReadsWhileMoving, _positionReadsWhileMoving);
-                }
-            }
-        }
+        /// <summary>As TelescopeService: the fastest band rate at or below the request, never above; the request itself
+        /// when the fake reports no bands.</summary>
+        public double? MatchMoveAxisRate(int axis, double requested) =>
+            AxisRateBands is null ? requested : TelescopeService.MatchMoveAxisRateAtOrBelow(requested, AxisRateBands);
 
-        private int _fullReadsWhileMoving;
-        private int _positionReadsWhileMoving;
-
-        private MountReading? ReadLocked(bool positionOnly) {
+        private MountReading? ReadLocked() {
             if (FreshReadFailsLocked()) {
                 return null;
             }
-            if (_reconnectAtMovingRead > 0 && TrulyMovingLocked() && --_reconnectAtMovingRead == 0) {
-                _sessionEpoch++;
-                _sample = null;
-                _commandsAtReconnect = _commands.Count;
-            }
             var s = SampleLocked();
-            bool? slewing = positionOnly || SlewingReadFails || _slewReadsThrow ? null : ReportedSlewingLocked(s);
-            var side = positionOnly || PierSource is PierSideSource.Unknown or PierSideSource.Error ? PierSide.pierUnknown : s.Side;
+            bool? slewing = SlewingReadFails || _slewReadsThrow ? null : ReportedSlewingLocked(s);
+            var side = PierSource is PierSideSource.Unknown or PierSideSource.Error ? PierSide.pierUnknown : s.Side;
             if (_sentinelReads > 0) {
                 _sentinelReads--;
                 return new MountReading(0.0, 0.0, slewing, side, _t0 + _t, _sessionEpoch);
@@ -728,19 +845,55 @@ namespace OpenAstroAra.Test.PolarAlign {
                 _staleReads--;
                 age = StaleReadAge;
             }
-            return new MountReading(s.RaDeg / 15.0, s.DecDeg, slewing, side, _t0 + s.At - age, _sessionEpoch, Epoch.JNOW);
-        }
-
-        private void TakeFreshReadTime() {
-            if (FreshReadTakes <= TimeSpan.Zero) {
-                return;
+            var position = new Coordinates(s.RaDeg, s.DecDeg, Epoch.JNOW, Coordinates.RAType.Degrees);
+            if (ReadingFrame == ReportedFrame.ConvertedToJ2000) {
+                position = position.FoldedOverPole().Transform(Epoch.J2000);
             }
-            var clock = _clock as ManualMountClock
-                ?? throw new InvalidOperationException("FreshReadTakes moves a ManualMountClock; this fake runs on another clock");
-            clock.Advance(FreshReadTakes);
+            var frame = ReadingFrame == ReportedFrame.OfDate ? Epoch.JNOW : Epoch.J2000;
+            if (StampsReadings) {
+                // A driver that polls its mount: the request is answered now, from a sample that says itself how old it is.
+                return new MountReading(position.RA, position.Dec, slewing, side, _t0 + _t, _sessionEpoch, frame) {
+                    SampledAtUtc = _t0 + (ServesConnectPositionLocked() ? _t : s.At) + DriverClockOffset,
+                };
+            }
+            // A stalled driver with no stamp answers as if its sample were new.
+            return new MountReading(position.RA, position.Dec, slewing, side, _t0 + (_t < _readingsStalledUntil || ServesConnectPositionLocked() ? _t : s.At) - age, _sessionEpoch, frame);
         }
 
         public Task<string?> PositionUnverifiedReasonAsync(CancellationToken ct) => Task.FromResult(PositionUnverifiedReason);
+
+        public Task<OpenAstroAra.Server.Contracts.Refusals.RefusalException?> PositionUnverifiedRefusalAsync(CancellationToken ct) =>
+            Task.FromResult(PositionUnverifiedReason is { } reason
+                ? TelescopeService.PositionUnverifiedRefusal(reason, CanFindHome, ((IMountMotionControl)this).HomeIsSensorSearch)
+                : null);
+
+        /// <summary>As TelescopeService (#2173): the device the trust is kept under, while connected.</summary>
+        public string? PoseDeviceId => IsConnected ? "fake-gem" : null;
+
+        /// <summary>As TelescopeService: every command the mount was sent counts.</summary>
+        public long PoseCommandCount {
+            get {
+                lock (_lock) {
+                    return _commands.Count;
+                }
+            }
+        }
+
+        /// <summary>How many times a plate solve trusted the position (<see cref="TrustPositionBySolve"/>).</summary>
+        public int TrustedBySolve { get; private set; }
+
+        /// <summary>As TelescopeService: a solve that agreed trusts the position, unless the session or a command moved on.</summary>
+        public string? TrustPositionBySolve(long sessionEpoch, long commandCount, double decDeg) {
+            lock (_lock) {
+                if (!_connected || _sessionEpoch != sessionEpoch || _commands.Count != commandCount) {
+                    return null;
+                }
+                var cleared = PositionUnverifiedReason;
+                PositionUnverifiedReason = null;
+                TrustedBySolve++;
+                return cleared ?? string.Empty;
+            }
+        }
 
         public Task ConfirmHomeAsync(CancellationToken ct) {
             lock (_lock) {
@@ -783,6 +936,22 @@ namespace OpenAstroAra.Test.PolarAlign {
             }
         }
 
+        private static readonly AsyncLocal<object?> s_acting = new();
+
+        /// <summary>As TelescopeService: the calling flow's moves pass the owner check while <paramref name="hold"/> is live.</summary>
+        public IDisposable ActAsHolder(IDisposable hold) {
+            var prior = s_acting.Value;
+            s_acting.Value = hold;
+            lock (_lock) {
+                CommandLocked("act as holder", isMotion: false);
+            }
+            return new ActingScope(prior);
+        }
+
+        private sealed class ActingScope(object? prior) : IDisposable {
+            public void Dispose() => s_acting.Value = prior;
+        }
+
         private sealed class MotionClaim(FakeGemMount mount) : IDisposable {
             public void Dispose() {
                 lock (mount._lock) {
@@ -797,24 +966,68 @@ namespace OpenAstroAra.Test.PolarAlign {
 
         // ── ITelescopeMediator ──────────────────────────────────────────────────────────────
 
+        /// <summary>The daemon's cache is from before the last tracking write and the end of the last turn: on a slow link one
+        /// refresh of it takes many seconds. The driver asked now (<see cref="ReadTrackingNowAsync"/>) knows better.</summary>
+        public bool DaemonCacheLags { get; set; }
+
+        /// <summary>The driver reports a change of tracking this much later, in the daemon's status and asked now alike.</summary>
+        public TimeSpan TrackingSeenAfter { get; set; }
+
+        private TimeSpan _trackingChangedAt = TimeSpan.MinValue / 2;
+
+        private bool ReportedTrackingLocked() => _t - _trackingChangedAt < TrackingSeenAfter ? !_tracking : _tracking;
+
+        public Task<(bool? Tracking, bool? Slewing)> ReadTrackingNowAsync(CancellationToken ct) {
+            lock (_lock) {
+                IntegrateLocked();
+                return Task.FromResult<(bool?, bool?)>(_connected ? (ReportedTrackingLocked(), ReportedSlewingLocked(SampleLocked())) : (null, null));
+            }
+        }
+
+        /// <summary>The daemon learns this much later that a Find Home arrived, in its cached status and at the end of the Find
+        /// Home alike: on a slow link one round of its questions takes many seconds. The driver asked now
+        /// (<see cref="ReadAtHomeNowAsync"/>) knows better.</summary>
+        public TimeSpan HomeSeenAfter { get; set; }
+
+        private bool HomeNotSeenYetLocked() =>
+            _motions.Count > 0 && _motions[^1] is { Kind: MotionKind.FindHome, End: MotionEnd.Arrived, EndedAt: { } arrived } && _t < arrived + HomeSeenAfter;
+
+        /// <summary>What the driver answers to the question whether the mount is at Home, by its number (from 1). Unset: the truth.</summary>
+        public Func<int, Task<bool?>>? AtHomeAnswer { get; set; }
+
+        /// <summary>How often the driver was asked now whether the mount is at Home.</summary>
+        public int AtHomeAsked { get; set; }
+
+        public Task<bool?> ReadAtHomeNowAsync(CancellationToken ct) {
+            int number;
+            bool atHome;
+            lock (_lock) {
+                IntegrateLocked();
+                number = ++AtHomeAsked;
+                atHome = ReportedAtHomeLocked();
+            }
+            return AtHomeAnswer is { } answer ? answer(number) : Task.FromResult<bool?>(atHome);
+        }
+
         public TelescopeInfo GetInfo() {
             lock (_lock) {
                 IntegrateLocked();
-                if (TrulyMovingLocked()) {
-                    _cachedReadsWhileMoving++;
-                }
                 if (!_connected) {
                     return new TelescopeInfo { Connected = false };
                 }
                 var s = SampleLocked();
+                var atHome = ReportedAtHomeLocked() && !HomeNotSeenYetLocked();
+                if (OnePositionAfterConnect > TimeSpan.Zero && _connectSample is { } old && _t - _connectedAt < OnePositionAfterConnect + StatusLagsBy) {
+                    (s, atHome) = (old, _homeAtConnect ?? atHome);
+                }
                 return new TelescopeInfo {
                     Connected = true,
                     SiderealTime = AraLstDeg / 15.0,
-                    TrackingEnabled = _tracking,
-                    Slewing = !SlewingReadFails && !_slewReadsThrow && ReportedSlewingLocked(s),
+                    TrackingEnabled = DaemonCacheLags && _trackingWrites > 0 ? !_tracking : ReportedTrackingLocked(),
+                    Slewing = (DaemonCacheLags && _everMoved) || (!SlewingReadFails && !_slewReadsThrow && ReportedSlewingLocked(s)),
                     SideOfPier = PierSource is PierSideSource.Unknown or PierSideSource.Error ? PierSide.pierUnknown : s.Side,
                     AtPark = _atPark,
-                    AtHome = ReportedAtHomeLocked(),
+                    AtHome = atHome,
                     CanFindHome = CanFindHome,
                     CanPark = true,
                     CanSlew = true,
@@ -824,6 +1037,7 @@ namespace OpenAstroAra.Test.PolarAlign {
                     AlignmentMode = AlignmentMode.GermanPolar,
                     SiteLatitude = LatitudeDeg,
                     SiteLongitude = LongitudeDeg,
+                    Coordinates = _daemonCacheLost ? null! : new Coordinates(s.RaDeg, s.DecDeg, Epoch.JNOW, Coordinates.RAType.Degrees).FoldedOverPole(),
                     RightAscension = s.RaDeg / 15.0,
                     Declination = s.DecDeg,
                     EquatorialSystem = Epoch.JNOW,
@@ -834,9 +1048,6 @@ namespace OpenAstroAra.Test.PolarAlign {
         public Coordinates GetCurrentPosition() {
             lock (_lock) {
                 IntegrateLocked();
-                if (TrulyMovingLocked()) {
-                    _cachedReadsWhileMoving++;
-                }
                 if (!_connected || _daemonCacheLost) {
                     return new Coordinates(Angle.ByDegree(0), Angle.ByDegree(0), Epoch.J2000);
                 }
@@ -847,7 +1058,17 @@ namespace OpenAstroAra.Test.PolarAlign {
 
         public long TrackingWriteCount => Interlocked.Read(ref _trackingWrites);
 
+        /// <summary>When the mount took its last tracking write; the write itself returns <see cref="TrackingWriteReturnsAfter"/>
+        /// later, as TelescopeService does (it reads the mount again first).</summary>
+        public DateTimeOffset? TrackingWrittenAt { get; private set; }
+
+        public TimeSpan TrackingWriteReturnsAfter { get; set; }
+
+        /// <summary>Called with each tracking write's value before the mount takes it.</summary>
+        public Action<bool>? OnTrackingWrite { get; set; }
+
         public bool SetTrackingEnabled(bool trackingEnabled) {
+            OnTrackingWrite?.Invoke(trackingEnabled);
             lock (_lock) {
                 IntegrateLocked();
                 Interlocked.Increment(ref _trackingWrites);
@@ -855,10 +1076,17 @@ namespace OpenAstroAra.Test.PolarAlign {
                 if (!_connected || (trackingEnabled && (_atPark || _inhibited))) {
                     return false;
                 }
+                if (_tracking != trackingEnabled) {
+                    _trackingChangedAt = _t;
+                }
                 _tracking = trackingEnabled;
                 AddSampleLocked(force: true);
-                return true;
+                TrackingWrittenAt = DateTimeOffset.UtcNow;
             }
+            if (TrackingWriteReturnsAfter > TimeSpan.Zero) {
+                Thread.Sleep(TrackingWriteReturnsAfter);
+            }
+            return true;
         }
 
         /// <summary>The mediator's unleased motor command (production's is a no-op stub; PA takes it only off the daemon).</summary>
@@ -869,7 +1097,7 @@ namespace OpenAstroAra.Test.PolarAlign {
 
         /// <summary>The mediator's GoTo (the sequencer's, Center's). As TelescopeService (#2066 ARA-2): refused, with
         /// nothing sent, while a routine holds the motion owner.</summary>
-        public async Task<bool> SlewToCoordinatesAsync(Coordinates coords, CancellationToken token) {
+        public async Task<bool> SlewToCoordinatesAsync(Coordinates coords, MoveAsker asker, CancellationToken token) {
             ArgumentNullException.ThrowIfNull(coords);
             var jnow = coords.Epoch == Epoch.JNOW ? coords : coords.Transform(Epoch.JNOW);
             int? entry;
@@ -883,36 +1111,29 @@ namespace OpenAstroAra.Test.PolarAlign {
             return entry is int e && await WaitForMotionAsync(e, token).ConfigureAwait(false);
         }
 
-        /// <summary>A GoTo by other means (the hand controller, another program on the driver): the daemon's motion owner
-        /// does not see it. Starts it (JNOW RA and Dec, degrees) and returns at once; false when the mount refused it.</summary>
-        public bool GoToByOtherMeans(double raDeg, double decDeg) {
-            lock (_lock) {
-                return BeginGoToLocked(MotionKind.GoTo, (raDeg, decDeg), fixedTrueTarget: null) is int e && !_motions[e].Refused;
-            }
-        }
-
         /// <summary>#2066 (ARA-2) — opt-in: the mediator's <see cref="FindHome"/> and <see cref="ParkTelescope"/> refuse, as
-        /// TelescopeService's do, while a routine holds the motion owner (the shutdown ladder's). Off by default: other tests
-        /// call <see cref="ParkTelescope"/> as the safety park, which goes through the service's ParkAsync and is never refused.</summary>
+        /// TelescopeService's do, while a routine holds the motion owner (the shutdown ladder's, and any Find Home not sent
+        /// under the holder's <see cref="ActAsHolder"/>). Off by default: other tests call <see cref="ParkTelescope"/> as the safety
+        /// park, which goes through the service's ParkAsync and is never refused.</summary>
         public bool MediatorRefusesHomeAndParkWhileOwned { get; set; }
 
         private void ThrowIfMediatorMoveOwnedLocked(string what) {
-            if (MediatorRefusesHomeAndParkWhileOwned && _motionOwner is { } owner) {
+            if (MediatorRefusesHomeAndParkWhileOwned && _motionOwner is { } owner && !(s_acting.Value is { } acting && ReferenceEquals(acting, _motionClaim))) {
                 CommandLocked(what + " refused: " + owner + " holds the mount", isMotion: false);
                 throw new SequenceEntityFailedException(TelescopeService.MotionOwnedMessage(owner, what));
             }
         }
 
-        public async Task<bool> FindHome(IProgress<ApplicationStatus> progress, CancellationToken token) {
+        public async Task<bool> FindHome(IProgress<ApplicationStatus> progress, MoveAsker asker, CancellationToken token) {
             int? entry;
             lock (_lock) {
                 ThrowIfMediatorMoveOwnedLocked("Find Home");
-                entry = CanFindHome ? BeginGoToLocked(MotionKind.FindHome, target: null, fixedTrueTarget: GemGeometry.Home(South)) : null;
+                entry = CanFindHome && !FindHomeRefused ? BeginGoToLocked(MotionKind.FindHome, target: null, fixedTrueTarget: GemGeometry.Home(South)) : null;
             }
             return entry is int e && await WaitForMotionAsync(e, token).ConfigureAwait(false);
         }
 
-        public async Task<bool> ParkTelescope(IProgress<ApplicationStatus> progress, CancellationToken token) {
+        public async Task<bool> ParkTelescope(IProgress<ApplicationStatus> progress, MoveAsker asker, CancellationToken token) {
             int? entry;
             lock (_lock) {
                 ThrowIfMediatorMoveOwnedLocked("park");
@@ -992,9 +1213,9 @@ namespace OpenAstroAra.Test.PolarAlign {
 
         public Task<bool> Connect() {
             lock (_lock) {
+                IntegrateLocked();
                 _connected = true;
-                _sessionEpoch++;
-                _sample = null;
+                NewSessionLocked();
             }
             return Task.FromResult(true);
         }
@@ -1025,9 +1246,9 @@ namespace OpenAstroAra.Test.PolarAlign {
         public void PulseGuide(GuideDirections direction, int duration) => throw Unmodelled(nameof(PulseGuide));
 
         [Obsolete("Use SlewToTopocentricCoordinates instead.")]
-        public Task<bool> SlewToCoordinatesAsync(TopocentricCoordinates coords, CancellationToken token) => throw Unmodelled("SlewToCoordinatesAsync(topocentric)");
+        public Task<bool> SlewToCoordinatesAsync(TopocentricCoordinates coords, MoveAsker asker, CancellationToken token) => throw Unmodelled("SlewToCoordinatesAsync(topocentric)");
 
-        public Task<bool> SlewToTopocentricCoordinates(TopocentricCoordinates coords, CancellationToken token) => throw Unmodelled(nameof(SlewToTopocentricCoordinates));
+        public Task<bool> SlewToTopocentricCoordinates(TopocentricCoordinates coords, MoveAsker asker, CancellationToken token) => throw Unmodelled(nameof(SlewToTopocentricCoordinates));
 
         public bool SetTrackingMode(TrackingMode trackingMode) => throw Unmodelled(nameof(SetTrackingMode));
 
@@ -1051,6 +1272,7 @@ namespace OpenAstroAra.Test.PolarAlign {
         // ── ITelescopeService: the REST surface PA never touches ────────────────────────────
 
         public Task<TelescopeDto?> GetAsync(CancellationToken ct) => throw Unmodelled(nameof(GetAsync));
+        public MountMotionReading MotionReading => throw Unmodelled(nameof(MotionReading));
         public Task<OperationAcceptedDto> ConnectAsync(ConnectRequestDto request, string? idempotencyKey, CancellationToken ct) => throw Unmodelled(nameof(ConnectAsync));
         public Task<OperationAcceptedDto> DisconnectAsync(string? idempotencyKey, CancellationToken ct) => throw Unmodelled(nameof(DisconnectAsync));
         public Task<bool> ForgetAsync(CancellationToken ct) => throw Unmodelled(nameof(ForgetAsync));
@@ -1090,6 +1312,19 @@ namespace OpenAstroAra.Test.PolarAlign {
             lock (_lock) {
                 IntegrateLocked();
                 var text = string.Create(CultureInfo.InvariantCulture, $"move {(axis == 0 ? "primary" : "secondary")} {rate}");
+                // As TelescopeService: a renewal at the rate the service last sent, while its lease lasts, extends the lease
+                // only (after the pose and abort checks a renewal is refused by) and the driver is not asked again.
+                if (rate != 0 && leaseMs is int renewMs && _serviceLease[axis] is { } held && held.Rate == rate && held.Until > _t
+                        && !(unlessAbortedSince is not null && PositionUnverifiedReason is not null)
+                        && !(unlessAbortedSince is long renewSince && renewSince != _abortEpoch)) {
+                    var until = _t + TimeSpan.FromMilliseconds(Math.Clamp(renewMs, 250, 5000));
+                    _serviceLease[axis] = (rate, until);
+                    if (_rate[axis] != 0 && !_runaway[axis]) {
+                        _leaseUntil[axis] = until;
+                    }
+                    return;
+                }
+                _serviceLease[axis] = null;
                 if (rate == 0) {
                     if (!_connected) {
                         // As TelescopeService: a stop to a mount it lost is refused, and the axis runs on.
@@ -1134,8 +1369,12 @@ namespace OpenAstroAra.Test.PolarAlign {
                     _rate[axis] = effective;
                     _runaway[axis] = false;
                     _openMotor[axis] = OpenMotionLocked(kind, rate, target: null, otherMotion);
+                    if (axis == 0 && StopsIgnoredInTurn is { } ignored) {
+                        _axisStopsToIgnore = ignored(_motions.Count(m => m.Kind == MotionKind.RaMotor));
+                    }
                 }
                 _leaseUntil[axis] = leaseMs is int ms ? _t + TimeSpan.FromMilliseconds(Math.Clamp(ms, 250, 5000)) : null;
+                _serviceLease[axis] = _leaseUntil[axis] is TimeSpan leased ? (rate, leased) : null;
                 FirstMove.TrySetResult();
             }
         }
@@ -1149,6 +1388,8 @@ namespace OpenAstroAra.Test.PolarAlign {
                 _abortCount++;
                 _leaseUntil[0] = null; // TelescopeService cancels every lease on an abort
                 _leaseUntil[1] = null;
+                _serviceLease[0] = null;
+                _serviceLease[1] = null;
                 var honoured = true;
                 // Only an abort with something to stop is ignored: one sent to a still mount would use up the count
                 // and leave the abort the scenario is about honoured (as MoveAxisStopIgnored counts moving axes only).
@@ -1185,6 +1426,10 @@ namespace OpenAstroAra.Test.PolarAlign {
                     honoured = false;
                     _runaway[axis] = true;
                 } else {
+                    if (axis == 0 && RaStopLandsLateDeg > 0.0) {
+                        StepLocked(TimeSpan.FromSeconds(RaStopLandsLateDeg / Math.Abs(_rate[0])));
+                        RaStopLandsLateDeg = 0.0;
+                    }
                     EndMotorLocked(axis, kind == StopKind.LeaseStop ? MotionEnd.LeaseLapsed : MotionEnd.Stopped);
                 }
             }
@@ -1251,7 +1496,9 @@ namespace OpenAstroAra.Test.PolarAlign {
             return entry;
         }
 
-        /// <summary>Waits until the GoTo entry ends (like the mediator, a cancelled wait does not abort it); true when it arrived.</summary>
+        /// <summary>Waits until the GoTo entry ends (like the mediator, a cancelled wait does not abort it); true when it
+        /// arrived. The wait is paced on the fake's own clock: on a <see cref="ManualMountClock"/> that advances by itself
+        /// the move takes no real time, like a routine's timed turn.</summary>
         private async Task<bool> WaitForMotionAsync(int entry, CancellationToken token) {
             while (true) {
                 lock (_lock) {
@@ -1260,11 +1507,11 @@ namespace OpenAstroAra.Test.PolarAlign {
                     if (e.End == MotionEnd.Refused && !_slewReadsThrow) {
                         return false;
                     }
-                    if (e.End is not (MotionEnd.Running or MotionEnd.Refused)) {
+                    if (e.End is not (MotionEnd.Running or MotionEnd.Refused) && !HomeNotSeenYetLocked()) {
                         return e.End == MotionEnd.Arrived;
                     }
                 }
-                await Task.Delay(WaitPoll, token).ConfigureAwait(false);
+                await Task.Delay(WaitPoll, _clock, token).ConfigureAwait(false);
             }
         }
 
@@ -1333,13 +1580,22 @@ namespace OpenAstroAra.Test.PolarAlign {
             new(GemGeometry.Wrap180(believed.MechHaDeg - _zeroErrHaDeg), believed.DecAxisDeg - _zeroErrDecDeg);
 
         private double EffectiveRateLocked(int axis) =>
-            _runaway[axis] && RunawayDegPerSec is double r ? Math.CopySign(r, _rate[axis]) : _rate[axis];
+            _runaway[axis] && _pause is { } p && _t >= p.From && _t < p.To ? 0.0
+            : _runaway[axis] && RunawayDegPerSec is double r ? Math.CopySign(r, _rate[axis]) : _rate[axis];
 
         private bool TrulyMovingLocked() => _rate[0] != 0 || _rate[1] != 0 || _goto is not null;
 
         private void IntegrateLocked() {
             var now = _clock.GetUtcNow() - _t0;
             while (true) {
+                if (_linkBackAt is TimeSpan back && back <= _t) {
+                    _linkBackAt = null;
+                    _connected = true;
+                    if (LinkBackIsANewSession) {
+                        _sessionEpoch++;
+                        (_connectedAt, _sample, _connectSample, _homeAtConnect) = (_t, null, null, null);
+                    }
+                }
                 ExpireLeasesLocked();
                 if (_t >= now) {
                     return;
@@ -1500,13 +1756,14 @@ namespace OpenAstroAra.Test.PolarAlign {
         private PierSide ReportedSideLocked(double reportedRaDeg) => PierSource switch {
             PierSideSource.HourAngleModel => GemGeometry.HourAngleModelSide(MountLstDeg - reportedRaDeg),
             PierSideSource.Mechanical => GemGeometry.Side(BelievedLocked(), South),
+            PierSideSource.Opposite => GemGeometry.HourAngleModelSide(MountLstDeg - reportedRaDeg) == PierSide.pierEast ? PierSide.pierWest : PierSide.pierEast,
             _ => PierSide.pierUnknown,
         };
 
         /// <summary>The driver's answer: live, or its cache when that is younger than <see cref="DriverCache"/>.</summary>
         private DriverSample SampleLocked() {
             IntegrateLocked();
-            if (_sample is { } cached && DriverCache > TimeSpan.Zero && _t - cached.At < DriverCache) {
+            if (_sample is { } cached && ((DriverCache > TimeSpan.Zero && _t - cached.At < DriverCache) || _t < _readingsStalledUntil || ServesConnectPositionLocked())) {
                 return cached;
             }
             var (ra, dec) = ReportedLiveLocked();
@@ -1516,7 +1773,7 @@ namespace OpenAstroAra.Test.PolarAlign {
         }
 
         private bool ReportedSlewingLocked(DriverSample s) {
-            if (SlewingStuck && _everMoved) {
+            if ((SlewingStuck || (SlewingWhileTracking && _tracking)) && _everMoved) {
                 return true;
             }
             if (s.Moving && SlewingFalseAfter is TimeSpan early && s.At - _motionStartedAt >= early) {
@@ -1526,6 +1783,9 @@ namespace OpenAstroAra.Test.PolarAlign {
         }
 
         private bool ReportedAtHomeLocked() {
+            if (ServesConnectPositionLocked() && _homeAtConnect is { } then) {
+                return then;
+            }
             if (TrulyMovingLocked()) {
                 return false;
             }

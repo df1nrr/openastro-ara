@@ -32,6 +32,9 @@ public interface IEquipmentConnections {
     /// <summary>The service's own state for the role.</summary>
     bool IsConnected(EquipmentRole role);
 
+    /// <summary>Whether the rig has a device for the role: remembered, or retained by its service. Connected or not.</summary>
+    bool IsKnown(EquipmentRole role) => false;
+
     /// <summary>True when the user (or a Disconnect Equipment item) disconnected the role's device, so recovery leaves it alone.
     /// Always false for the guider, which records no desired state.</summary>
     bool IsDisconnectedByUser(EquipmentRole role);
@@ -56,7 +59,7 @@ public interface IEquipmentConnections {
 }
 
 /// <summary>Why a command was refused before it touched a device.</summary>
-public enum EquipmentRefusalCause { NotKnown, NotConnected, NotSupported, Busy, Parked, DisconnectedByUser }
+public enum EquipmentRefusalCause { NotKnown, NotConnected, NotSupported, Busy, Parked, DisconnectedByUser, NotGuiding }
 
 /// <summary>A command the rig refused (nothing was sent to a device), as against one that ran and failed.</summary>
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1032:Implement standard exception constructors",
@@ -67,4 +70,9 @@ public sealed class EquipmentRefusedException : SequenceEntityFailedException {
     }
 
     public EquipmentRefusalCause Cause { get; }
+
+    /// <summary>A device answered that it did not do <paramref name="what"/>: a refusal when it is not connected, a plain failure otherwise.</summary>
+    internal static SequenceEntityFailedException NotDone(string what, string device, bool connected) => connected
+        ? new SequenceEntityFailedException($"{what}.")
+        : new EquipmentRefusedException(EquipmentRefusalCause.NotConnected, $"{what}: the {device} is not connected.");
 }

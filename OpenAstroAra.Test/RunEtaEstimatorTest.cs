@@ -15,14 +15,13 @@
 using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Core.Enums;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer;
 using OpenAstroAra.Sequencer.Conditions;
 using OpenAstroAra.Sequencer.Container;
 using OpenAstroAra.Sequencer.SequenceItem;
 using OpenAstroAra.Sequencer.SequenceItem.Imaging;
 using OpenAstroAra.Sequencer.SequenceItem.Utility;
-using OpenAstroAra.Equipment.Equipment.MyCamera;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Server.Services;
 using System;
 using System.Threading.Tasks;
@@ -99,7 +98,7 @@ namespace OpenAstroAra.Test {
             Assert.That(RunEtaEstimator.EstimateTotalSeconds(root), Is.EqualTo(RunEtaEstimator.NominalInstructionSeconds));
             // The real instructions carry the contract.
             Assert.That(new OpenAstroAra.Sequencer.SequenceItem.Camera.SetReadoutMode(null!), Is.InstanceOf<IEstimatesOwnDuration>());
-            Assert.That(new OpenAstroAra.Sequencer.SequenceItem.Camera.SetUSBLimit(null!), Is.InstanceOf<IEstimatesOwnDuration>());
+            Assert.That(new OpenAstroAra.Sequencer.SequenceItem.Camera.SetUSBLimit(), Is.InstanceOf<IEstimatesOwnDuration>());
             Assert.That(new WaitForTimeSpan(), Is.InstanceOf<IEstimatesOwnDuration>());
         }
 
@@ -270,9 +269,9 @@ namespace OpenAstroAra.Test {
             running.Status = SequenceEntityStatus.RUNNING;
             Assert.That(RunEtaEstimator.EstimateRemainingSeconds(running), Is.EqualTo(120), "a running parallel pass is its longest unfinished child");
             var bias = new SequentialContainer();
-            var camera = new Mock<ICameraMediator>();
-            camera.Setup(c => c.GetInfo()).Returns(new CameraInfo { Connected = true }); // Validate() runs on attach
-            var exposure = new TakeExposure(camera.Object, new Mock<IImagingMediator>().Object) { ExposureTime = 0 };
+            var camera = new Mock<ICameraRole>();
+            camera.Setup(c => c.GetReading()).Returns(new CameraReading(true)); // Validate() runs on attach
+            var exposure = new TakeExposure(camera.Object, new Mock<IImagingRole>().Object) { ExposureTime = 0 };
             bias.Add(exposure);
             Assert.That(RunEtaEstimator.EstimateTotalSeconds(bias), Is.EqualTo(0), "a zero exposure (unset/invalid) is zero, not the nominal");
             var wait = new SequentialContainer();

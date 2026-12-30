@@ -16,8 +16,10 @@ using Microsoft.Extensions.Logging;
 using OpenAstroAra.Server.Contracts;
 using TelescopeAxes = OpenAstroAra.Core.Enums.TelescopeAxes;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -25,22 +27,22 @@ namespace OpenAstroAra.Server.Services {
 
     /// <summary>
     /// #2048 — every end of a run leaves the mount stopped, as NINA's Three Point Polar Alignment does: its catch around
-    /// the RA move sends MoveAxis 0 on any error or cancel, and its finally turns tracking off when StopTrackingWhenDone is
-    /// set (NINA PolarAlignment.cs, the MoveAxis catch at 1037-1041 and the finally at 791-805). Here every exit — Stop,
-    /// Done, a sequence start, a failure, an exception, a time bound, a lost guider, daemon shutdown and the check's
-    /// verdict — sends AbortSlew when a motor move may be running (the routine makes no GoTo and no Find Home, #2048),
-    /// then MoveAxis 0 on both axes, then
+    /// the RA move sends MoveAxis 0 on any error or cancel, and its finally turns tracking off (NINA PolarAlignment.cs,
+    /// the MoveAxis catch at 1037-1041 and the finally at 791-805). Here every exit — Stop, a sequence start, a failure,
+    /// an exception, a time bound, a lost guider, daemon shutdown and the verdict — and Done, before the mount goes Home,
+    /// sends AbortSlew when a motor move or the run's own Find Home may be running, then MoveAxis 0 on both axes, then
     /// confirms on fresh reads that the mount does not slew and its position stands still. Nothing on that path waits on
     /// a lock, a lease or the operation it stops, and no call on it takes the run's token.
     /// </summary>
     public sealed partial class PolarAlignService {
 
-        // A motor move is the only motion the routine commands: it never homes, slews or unparks (#2048, NINA's start).
-        private enum MountMotion { None = 0, AxisMove = 1 }
+        // The motions the routine commands: a timed motor move, and the mount's own Find Home after Done. It never slews
+        // or unparks.
+        private enum MountMotion { None = 0, AxisMove = 1, Home = 2 }
 
         // The motion this routine commanded and has not seen end. Written by the run task (a superseded one too: the
         // mount knows nothing of generations), read by the stop path. Cleared only when the motion ended normally or a
-        // stop was confirmed: a motor move whose run was cancelled may still turn until its stop lands.
+        // stop was confirmed: a motor move or a Find Home whose run was cancelled may still run until its stop lands.
         private int _motion;
 
         private MountMotion CurrentMotion => (MountMotion)Volatile.Read(ref _motion);
@@ -59,9 +61,9 @@ namespace OpenAstroAra.Server.Services {
 
         private void EndMotion() => Volatile.Write(ref _motion, (int)MountMotion.None);
 
-        /// <summary>#2066 — a motor move of a live run, or its stop not confirmed yet: the telescope endpoints refuse the
-        /// user's GoTo, pad move, Home and Park meanwhile (<c>polar-align-moving-mount</c>). A run that ended with its stop
-        /// unconfirmed no longer counts: the user must be able to move the mount away by hand.</summary>
+        /// <summary>#2066 — a motor move or the Find Home of a live run, or its stop not confirmed yet: the telescope
+        /// endpoints refuse the user's GoTo, pad move, Home and Park meanwhile (<c>polar-align-moving-mount</c>). A run that
+        /// ended with its stop unconfirmed no longer counts: the user must be able to move the mount away by hand.</summary>
         public bool IsMovingMount => CurrentMotion != MountMotion.None && IsActive;
 
         // ── the run-wide watch for a stop from outside (#2066, #2067) ─────────────────────────
@@ -101,29 +103,47 @@ namespace OpenAstroAra.Server.Services {
             }
         }
 
-        // The telescope's AbortEpoch and _ownAborts when the run's Start was called, and the run's end (its mount session),
-        // for the run of this generation. Guarded by _gate.
+        // The telescope's AbortEpoch and _ownAborts when the run's Start was called (re-read once the run has stopped the
+        // mount itself, RebaselineAbortWatch), and the run's end (its mount session), for the run of this generation.
+        // Guarded by _gate.
         private (int Gen, long Epoch, long OwnAborts, RunEnd End)? _abortWatch;
+
+        /// <summary>The reading of the mount's stop count a run moves under, from the reading taken at
+        /// (<paramref name="epoch"/>, <paramref name="ownAborts"/>): the count now when only Polar Align's own stops moved it
+        /// since, so the telescope service does not refuse the run's next motor command over them; the old reading when
+        /// another stop came, which then ends the run (<see cref="ThrowIfStoppedFromOutside"/>).</summary>
+        private (long Epoch, long OwnAborts) AbortBaselineSince(long epoch, long ownAborts) {
+            var epochNow = _motionControl.AbortEpoch;
+            var ownNow = Interlocked.Read(ref _ownAborts);
+            return epochNow - epoch <= ownNow - ownAborts ? (epochNow, ownNow) : (epoch, ownAborts);
+        }
+
+        /// <summary>The run stopped the mount itself (Done, before the verify measurement): its next turns start under a
+        /// reading taken after its own stops (<see cref="AbortBaselineSince"/>). A stop from outside ends the run here.</summary>
+        private void RebaselineAbortWatch(int gen) {
+            ThrowIfStoppedFromOutside(gen);
+            lock (_gate) {
+                if (_abortWatch is { } w && w.Gen == gen) {
+                    var (epoch, ownAborts) = AbortBaselineSince(w.Epoch, w.OwnAborts);
+                    _abortWatch = w with { Epoch = epoch, OwnAborts = ownAborts };
+                }
+            }
+        }
 
         // #2066 — the stop fence a run was launched under (RunEnd.Fence), by generation, for its turns' own clean-up stops.
         // Guarded by _gate.
         private (int Gen, long Fence)? _runFence;
 
-        /// <summary>#2066 — whether the stops of the run launched as generation <paramref name="gen"/> are fenced. A run
-        /// that a newer launch replaced keeps no record: its turns' stops go out as before.</summary>
-        private bool RunStopsFenced(int gen) {
-            long fence;
+        /// <summary>The stop fence the run launched as generation <paramref name="gen"/> sends its turns' stops under; the
+        /// fence as it stands now (not fenced) for a run with no record.</summary>
+        private long RunFence(int gen) {
             lock (_gate) {
-                if (_runFence is not { } f || f.Gen != gen) {
-                    return false;
-                }
-                fence = f.Fence;
+                return _runFence is { } f && f.Gen == gen ? f.Fence : StopFence;
             }
-            return StopsFenced(fence);
         }
 
-        /// <summary>The run's AbortEpoch reading (taken when its Start was called), for the leased motor commands; null for
-        /// a superseded run or a mount that keeps no count.</summary>
+        /// <summary>The run's AbortEpoch reading (<c>_abortWatch</c>), for the leased motor commands; null for a superseded
+        /// run or a mount that keeps no count.</summary>
         private long? RunAbortEpoch(int gen) {
             lock (_gate) {
                 return _abortWatch is { } w && w.Gen == gen ? w.Epoch : null;
@@ -134,9 +154,10 @@ namespace OpenAstroAra.Server.Services {
         /// The run-wide watch: any stop the run did not raise since its Start — Stop Mount, Emergency Stop, the meridian
         /// watchdog, a park, a Find Home — fails it with <see cref="SlewAbortedExternally"/>, so it starts no further turn
         /// and turns tracking on no more. Checked before every motor move, before every tracking switch-on, after every seed
-        /// frame and each live frame, between the stages, and on every poll of a move.
+        /// frame and each live frame, through every turn (before each renewal of the motor's lease) and through the run's
+        /// own Find Home.
         /// </summary>
-        private void ThrowIfAbortedFromOutside(int gen) {
+        private void ThrowIfStoppedFromOutside(int gen) {
             var service = _motionControl;
             (long Epoch, long OwnAborts, RunEnd End) watch;
             lock (_gate) {
@@ -145,9 +166,6 @@ namespace OpenAstroAra.Server.Services {
                 }
                 watch = (w.Epoch, w.OwnAborts, w.End);
             }
-            // #2066 — a mount that reconnected since the Start (a Wi-Fi drop, a power cycle) may have moved meanwhile: its
-            // position is flagged at once, so nothing moves it by the model until the user confirms Home.
-            NotePoseUnverifiedAfterRun(watch.End, mountStopped: null);
             var own = Interlocked.Read(ref _ownAborts) - watch.OwnAborts;
             if (service.AbortEpoch - watch.Epoch <= own) {
                 return;
@@ -159,9 +177,10 @@ namespace OpenAstroAra.Server.Services {
 
         /// <summary>
         /// #2066, #2065 (ARA-10) — the pose flag: a run whose stop was not confirmed (<paramref name="mountStopped"/> false),
-        /// or whose mount session changed since its launch (a reconnect or a power cycle while it ran), leaves the mount's
-        /// position unverified (<see cref="MountPoseTrust.StopUnconfirmed"/>). GoTo, Park, Home and the next polar alignment
-        /// are refused until the user confirms the mount is at Home. Once per run; never throws.
+        /// or whose mount session changed since its launch (a reconnect or a power cycle while it ran) and which did not bring the
+        /// mount Home after that (<see cref="GoHomeAsync"/>), leaves the mount's position unverified
+        /// (<see cref="MountPoseTrust.StopUnconfirmed"/>). GoTo, Park and the next polar alignment
+        /// are refused until a Home search ends at Home (#2173) or the user confirms the mount is at Home. Once per run; never throws.
         /// </summary>
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "The flag is set on the run's exit and its stop path, which must always finish: a fault is logged as Critical.")]
@@ -223,17 +242,26 @@ namespace OpenAstroAra.Server.Services {
         /// <inheritdoc />
         public async Task<OperationAcceptedDto> StopForTakeoverAsync(string by, CancellationToken ct) {
             LogTakenOver(by);
-            var ending = EndRoutineAsync("polar-align.stop", outcome: "aborted", null, ct, endRequest: TakenOver);
+            var began = Stopwatch.GetTimestamp();
+            var ending = EndRoutineAsync(outcome: "aborted", null, ct, endRequest: TakenOver);
+            OperationAcceptedDto accepted;
             try {
-                return await ending.WaitAsync(TakeoverStopBound, CancellationToken.None).ConfigureAwait(false);
+                accepted = await ending.WaitAsync(TakeoverStopBound, CancellationToken.None).ConfigureAwait(false);
             } catch (TimeoutException) {
                 FenceStops();
                 LogTakeoverFenced(by, TakeoverStopBound.TotalSeconds);
                 // The abandoned end still holds _opLock until the stuck call returns (it is fenced, so it sends nothing): a
                 // Start after the park waits on it, within its own bounds, as it would behind any end still running.
                 _ = ending.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-                return Accepted("polar-align.stop", null);
+                accepted = Accepted("polar-align.stop", null);
             }
+            // #2067 — a motor command of the run that got no answer in time may still reach the mount, and would stop the park
+            // (or restart the motor): waited for in what is left of the bound.
+            var left = TakeoverStopBound - Stopwatch.GetElapsedTime(began);
+            if (!await LateCommandsEndAsync(left > TimeSpan.Zero ? left : TimeSpan.Zero, TimeProvider.System, CancellationToken.None).ConfigureAwait(false)) {
+                LogLateCommandsAtTakeover(by, LateCommandNames());
+            }
+            return accepted;
         }
 
         // ── the stop fence (#2066) ───────────────────────────────────────────────────────────
@@ -256,37 +284,42 @@ namespace OpenAstroAra.Server.Services {
         }
 
         // Instance (not const) so tests shrink them. The defaults follow the abort contract of #2048: a stop is never
-        // confirmed within 2 s of the last command (AlpacaBridge iOptron caches status and position for 1 s), needs two
-        // fresh reads 1.5 s apart, is sent three times at most, 2 s apart, and is given up after 8 s.
-        /// <summary>The longest one stop command or read may take; a hung PUT must not hold back the next command.</summary>
+        // confirmed within 2 s of when the mount took it (AlpacaBridge iOptron caches status and position for 1 s), and needs
+        // two fresh reads 1.5 s apart (the rules: PolarAlignService.StopCheck.cs).
+        /// <summary>The longest one stop command may take; a hung PUT must not hold back the next command.</summary>
         internal TimeSpan StopCommandTimeout { get; set; } = TimeSpan.FromSeconds(3);
         internal TimeSpan StopVerifyPoll { get; set; } = TimeSpan.FromMilliseconds(250);
         internal TimeSpan StopVerifyStillFor { get; set; } = TimeSpan.FromSeconds(1.5);
         internal TimeSpan StopVerifyNotBefore { get; set; } = TimeSpan.FromSeconds(2);
         internal TimeSpan StopResendAfter { get; set; } = TimeSpan.FromSeconds(2);
-        internal TimeSpan StopVerifyWindow { get; set; } = TimeSpan.FromSeconds(8);
+        /// <summary>How long the end of a turn, and the run's exit, wait for a mount that is not connected, to send it the first
+        /// round of stops. Longer than the stalls seen (4 s): a turn whose stop was taken later than this ends the run
+        /// (<see cref="StopTurnAsync"/>).</summary>
+        internal TimeSpan StopReachWindow { get; set; } = TimeSpan.FromSeconds(8);
+        /// <summary>How long the run's exit then tries to confirm its stop, from the end of that round, whatever the
+        /// readings say meanwhile. Only a mount seen moving on after
+        /// <see cref="StopSends"/> rounds is reported sooner.</summary>
+        internal TimeSpan StopVerifyWindow { get; set; } = TimeSpan.FromSeconds(20);
         /// <summary>Daemon shutdown waits this long for a running routine to stop the mount and unwind.</summary>
         internal TimeSpan ShutdownGrace { get; set; } = TimeSpan.FromSeconds(15);
+        /// <summary>A mount that new samples show moving on after this many stops is given up on.</summary>
         internal const int StopSends = 3;
 
         /// <summary>
-        /// The longest Stop or Done takes on the daemon before it answers, from the bounds above: the stuck run. The first
-        /// round of stop commands (AbortSlew and MoveAxis 0 on both axes, each up to <see cref="StopCommandTimeout"/>), then
-        /// the <see cref="RunUnwindGrace"/> for a run that never unwinds, then the stop the end confirms itself: its whole
-        /// <see cref="StopVerifyWindow"/>, plus the poll, the two reads and the resent round that its last pass may start.
+        /// The longest Stop takes on the daemon before it answers, from the bounds above: the first round of stop commands
+        /// (AbortSlew and MoveAxis 0 on both axes, each up to <see cref="StopCommandTimeout"/>), the
+        /// <see cref="RunUnwindGrace"/> for what the run does apart from the check of its stop, and that check, which there
+        /// is once, the run's or the end's own (<see cref="RunEnd.ConfirmStopAsync"/>): a mount that connects at the last
+        /// moment, one round, the whole window, and the round its last pass may start (a reading on its way ends by then).
         /// The client's end timeout (<c>PolarAlignApi.endTimeout</c> in polar_align_api.dart) must outlast it with margin
         /// for tracking off, the session row and the camera release; PolarAlignServiceTest checks that it does.
         /// </summary>
         internal TimeSpan EndWorstCase {
             get {
                 var round = StopCommandTimeout * 3;
-                var confirmedStop = StopVerifyWindow + StopVerifyPoll + (StopCommandTimeout * 2) + round;
-                return round + RunUnwindGrace + confirmedStop;
+                return round + RunUnwindGrace + StopReachWindow + round + StopVerifyWindow + round;
             }
         }
-
-        /// <summary>Two reads closer than this in RA and in Dec (degrees) count as standing still.</summary>
-        internal const double StopStillDeg = 0.05;
 
         /// <summary>The reason PA's AbortSlew carries in the telescope service's log and <c>slew_aborted</c> event.</summary>
         internal const string AbortReason = MountStopReasons.PolarAlign;
@@ -310,8 +343,9 @@ namespace OpenAstroAra.Server.Services {
             private int _reported;
             private int _poseFlagged;
 
-            /// <summary>#2066 — the mount's session (<see cref="ITelescopeService.SessionEpoch"/>) when the run was launched: a
-            /// change while it runs leaves the pose unverified (<see cref="NotePoseUnverifiedAfterRun"/>).</summary>
+            /// <summary>#2066 — the mount's session (<see cref="ITelescopeService.SessionEpoch"/>) when the run was launched, or
+            /// that of the run's own Find Home that brought the mount Home after a reconnect: a change since then leaves the pose
+            /// unverified (<see cref="NotePoseUnverifiedAfterRun"/>).</summary>
             public long MountSession { get; set; }
 
             /// <summary>True the first time only: the run's pose flag is sent once.</summary>
@@ -325,11 +359,50 @@ namespace OpenAstroAra.Server.Services {
             /// is told once. Guarded by _gate.</summary>
             public bool NotStoppedTold { get; set; }
 
-            /// <summary><c>aborted</c>, <c>complete</c>, <c>ended_by_sequence</c> or <c>shutdown</c>; null until one asks.</summary>
+            /// <summary>How the run was asked to end: <c>aborted</c>, <c>ended_by_sequence</c>, <c>shutdown</c>,
+            /// <see cref="TakenOver"/> or <see cref="HandedToGuiding"/>; null until one asks.</summary>
             public string? Requested => Volatile.Read(ref _requested);
 
-            /// <summary>The first request wins: a Stop that lands after a Done does not turn the Done into a Stop.</summary>
+            /// <summary>The first request wins: a Stop that lands after a takeover does not turn it into a Stop.</summary>
             public void Request(string outcome) => Interlocked.CompareExchange(ref _requested, outcome, null);
+
+            private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            /// <summary>Completes when the user taps Done in the adjust loop: the run ends the loop and goes on by itself
+            /// (PolarAlignService.Chain.cs). Not an end request.</summary>
+            public Task Done => _done.Task;
+
+            public void RequestDone() => _done.TrySetResult();
+
+            private TaskCompletionSource<RunPlan> _measureAgain = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            /// <summary>What the run turns by now (PolarAlignService.MeasureAgain.cs); null before its first measurement and in
+            /// a repeat test. Guarded by _gate.</summary>
+            public RunPlan? Plan { get; set; }
+
+            /// <summary>The align measurement's slowest later point (seconds, its retakes included) and the least distance
+            /// between two of its points: what a fourth point of the check costs and gives (PolarAlignService.FourthPoint.cs).
+            /// The run task's own.</summary>
+            public double PointSeconds { get; set; }
+
+            public double PointsApartArcsec { get; set; }
+
+            /// <summary>Completes when the user taps Measure again in the adjust loop: the run ends the loop and measures
+            /// afresh. Not an end request.</summary>
+            public Task MeasureAgain => Volatile.Read(ref _measureAgain).Task;
+
+            public void RequestMeasureAgain(RunPlan next) => Volatile.Read(ref _measureAgain).TrySetResult(next);
+
+            /// <summary>The run task, once its adjust loop ended: the plan of the measurement the user asked for, and the
+            /// next tap is waited for again; null when it was Done (which wins when both came).</summary>
+            public RunPlan? TakeMeasureAgain() {
+                var asked = Volatile.Read(ref _measureAgain).Task;
+                if (Done.IsCompleted || !asked.IsCompletedSuccessfully) {
+                    return null;
+                }
+                Volatile.Write(ref _measureAgain, new(TaskCreationOptions.RunContinuationsAsynchronously));
+                return asked.Result;
+            }
 
             public bool? MountStopped {
                 get => Volatile.Read(ref _mountStopped) switch { 1 => true, 0 => false, _ => null };
@@ -341,14 +414,37 @@ namespace OpenAstroAra.Server.Services {
 
             public void MarkReported() => Volatile.Write(ref _reported, 1);
 
+            private readonly object _checkGate = new();
+            private readonly TaskCompletionSource _checkBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private Task<bool?>? _check;
+
+            /// <summary>#2067 — the check that ends the run, once: the run's exit or the stop path starts it
+            /// (<paramref name="confirm"/>), whichever comes first, and the other waits for the same answer. Two side by side
+            /// hold each other up: each sees the other's stops on their way.</summary>
+            public Task<bool?> ConfirmStopAsync(Func<Task<bool?>> confirm) {
+                lock (_checkGate) {
+                    if (_check is null) {
+                        _check = Task.Run(confirm);
+                        _checkBegan.TrySetResult();
+                    }
+                    return _check;
+                }
+            }
+
+            /// <summary>Completes once the check that ends the run is under way.</summary>
+            public Task StopCheckBegan => _checkBegan.Task;
+
             private IDisposable? _hold;
 
             /// <summary>#2066 (ARA-2) — the run's hold of the mount's motion owner, taken before it launched.</summary>
             public void Hold(IDisposable hold) => Volatile.Write(ref _hold, hold);
 
-            /// <summary>Give the run's motion owner back, once: when its exit has stopped the mount, when an end gives up
-            /// waiting for a stuck run, or when the next Start drains it.</summary>
+            /// <summary>Give the run's motion owner back, once per hold: when its exit has stopped the mount, when an end
+            /// gives up waiting for a stuck run, and when the next Start drains it.</summary>
             public void ReleaseHold() => Interlocked.Exchange(ref _hold, null)?.Dispose();
+
+            /// <summary>The live hold, null once given back: the run's own Find Home acts for it (<see cref="GoHomeAsync"/>).</summary>
+            public IDisposable? CurrentHold => Volatile.Read(ref _hold);
 
             /// <summary>#2066 — the stop fence when the run was launched (set before the run is published): once the fence
             /// moves, no stop of this run goes out (<see cref="StopsFenced"/>).</summary>
@@ -366,14 +462,14 @@ namespace OpenAstroAra.Server.Services {
         // The current run's cancellation and end request, for the stop path, which must not wait on _opLock. Guarded by _gate.
         private (CancellationTokenSource Cts, RunEnd End)? _liveRun;
 
-        // Every end request (Stop, Done, a sequence start, a lost camera, shutdown) counts here before it does anything
+        // Every end request (Stop, a sequence start, a lost camera, shutdown) counts here before it does anything
         // else. A Start notes the count when it is called and launches no run if it changed: a Stop that lands while a
         // Start still holds _opLock (taking the camera, stopping the guider's loop) finds no run to stop yet, and must not
         // let that Start move the mount after it. Guarded by _gate.
         private long _endRequests;
 
         /// <summary>
-        /// The first step of Stop, Done, a sequence start and daemon shutdown, before any lock or wait: fence the run (its
+        /// The first step of Stop, a sequence start and daemon shutdown, before any lock or wait: fence the run (its
         /// late writes become no-ops, and it starts no new motion), send the mount its stop, and cancel the run. The run's
         /// own exit then sends the stop again and confirms it. A no-op when no run is live.
         /// </summary>
@@ -407,104 +503,79 @@ namespace OpenAstroAra.Server.Services {
         }
 
         /// <summary>
-        /// Stop the mount and confirm it stopped: AbortSlew when a motor move of this routine may be
-        /// running (or the mount reads as slewing), MoveAxis 0 on the primary and the secondary axis, then fresh reads
-        /// until two of them, at least <see cref="StopVerifyStillFor"/> apart and <see cref="StopVerifyNotBefore"/> after the
-        /// last command, both say not slewing and differ by under <see cref="StopStillDeg"/> in RA and in Dec. The stop is
-        /// sent again every <see cref="StopResendAfter"/>, <see cref="StopSends"/> times in all. A failed, missing or
-        /// slewing read never counts as stopped. #2066 — a mount that is not connected gets its stop once the client
-        /// reconnects: a round that cannot reach it is not a send, and it is tried again on every poll inside the window.
-        /// False, logged as Critical, when the stop is not confirmed within <see cref="StopVerifyWindow"/>. Null when the
-        /// run's stops were fenced (<paramref name="fence"/>): the mount is a takeover's, or the user's after an end
-        /// abandoned the run, and nothing more is sent.
+        /// Stop the mount and confirm it stopped (<see cref="WatchUntilStillAsync"/>): AbortSlew when a motor move or the Find
+        /// Home of this routine may be running (or the mount reads as slewing), MoveAxis 0 on the primary and the secondary
+        /// axis, then fresh reads until two of them show it standing still, inside <see cref="StopVerifyWindow"/>. #2066 — a
+        /// mount that is not connected gets its stop once the client reconnects: a round that cannot reach it is not a send,
+        /// and is tried again on every poll for <see cref="StopReachWindow"/>.
+        /// False, logged as Critical, when the stop is not confirmed. Null when the run's stops were fenced
+        /// (<paramref name="fence"/>): the mount is a takeover's, or the user's after an end
+        /// abandoned the run, and nothing more is sent. Null too once <paramref name="handedOn"/> says that another check
+        /// follows this one.
         /// </summary>
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "The exit must always finish: a fault here is 'not confirmed', logged as Critical, never an escape from the run's exit.")]
-        private async Task<bool?> StopMountMotionAsync(string why, long fence) {
+        private async Task<bool?> StopMountMotionAsync(string why, long fence, Func<bool>? handedOn = null) {
             try {
-                return await StopMountMotionCoreAsync(why, fence).ConfigureAwait(false);
+                return await StopMountMotionCoreAsync(why, fence, handedOn).ConfigureAwait(false);
             } catch (Exception ex) {
                 LogMountStopFailed(why, ex);
                 return false;
             }
         }
 
-        private async Task<bool?> StopMountMotionCoreAsync(string why, long fence) {
+        private async Task<bool?> StopMountMotionCoreAsync(string why, long fence, Func<bool>? handedOn) {
             var began = Stopwatch.GetTimestamp();
-            var lastSent = began;
-            var sends = 0;
             var waitingLogged = false;
-            (double RaDeg, double DecDeg, long At)? anchor = null;
-            while (Stopwatch.GetElapsedTime(began) < StopVerifyWindow) {
-                if (StopsFenced(fence)) {
-                    LogMountStopFenced(why);
+            var (seen, sends, _) = await WatchUntilStillAsync(atExit: true, TimeProvider.System, StopReachWindow, StopVerifyWindow, SendAsync,
+                resent: (count, _) => LogMountStopResent(why, count),
+                givenUp: () => StopsFenced(fence) || handedOn?.Invoke() == true, CancellationToken.None).ConfigureAwait(false);
+            var seconds = Stopwatch.GetElapsedTime(began).TotalSeconds;
+            switch (seen) {
+                case StopSeen.GivenUp:
+                    if (StopsFenced(fence)) {
+                        LogMountStopFenced(why);
+                    }
                     return null;
-                }
-                if (sends == 0) {
-                    if (!await SendMountStopAsync(why, forceAbort: false, fence).ConfigureAwait(false)) {
-                        if (!waitingLogged && !StopsFenced(fence)) {
-                            waitingLogged = true;
-                            LogMountStopWaitsForReconnect(why, StopVerifyWindow.TotalSeconds);
-                        }
-                        await Task.Delay(StopVerifyPoll, CancellationToken.None).ConfigureAwait(false);
-                        continue;
-                    }
-                    sends = 1;
-                    lastSent = Stopwatch.GetTimestamp();
-                    continue; // the window is checked again before the first read: a late reconnect adds no pass of its own
-                }
-                await Task.Delay(StopVerifyPoll, CancellationToken.None).ConfigureAwait(false);
-                var reading = await ReadStillnessAsync().ConfigureAwait(false);
-                var at = Stopwatch.GetTimestamp();
-                if (reading is { Slewing: false } r) {
-                    if (anchor is { } a && Math.Abs(Wrap180(r.RaDeg - a.RaDeg)) < StopStillDeg && Math.Abs(r.DecDeg - a.DecDeg) < StopStillDeg) {
-                        if (Stopwatch.GetElapsedTime(a.At, at) >= StopVerifyStillFor && Stopwatch.GetElapsedTime(lastSent, at) >= StopVerifyNotBefore) {
-                            EndMotion();
-                            var seconds = Stopwatch.GetElapsedTime(began).TotalSeconds;
-                            LogMountStopConfirmed(why, sends, seconds);
-                            return true;
-                        }
-                    } else {
-                        anchor = (r.RaDeg, r.DecDeg, at); // moved (or the first reading): the still time starts again here
-                    }
-                } else {
-                    anchor = null;
-                }
-                if (sends < StopSends && Stopwatch.GetElapsedTime(lastSent) >= StopResendAfter) {
-                    // A mount that still reads as slewing, or gives no reading, gets the AbortSlew too. A round that could
-                    // not reach the mount (it dropped off since) is not counted and goes out again on the next poll.
-                    if (await SendMountStopAsync(why, forceAbort: reading is not { Slewing: false }, fence).ConfigureAwait(false)) {
-                        sends++;
-                        LogMountStopResent(why, sends);
-                        lastSent = Stopwatch.GetTimestamp();
-                    }
-                }
+                case StopSeen.Still:
+                    EndMotion();
+                    LogMountStopConfirmed(why, sends, seconds);
+                    return true;
+                case StopSeen.StillWithCommandsLate:
+                    EndMotion();
+                    LogLateCommandsAtExit(why, LateCommandNames());
+                    return true;
+                case StopSeen.NotReached:
+                    LogMountStopNotConnected(why, seconds);
+                    return false;
+                default:
+                    LogMountStopNotConfirmed(why, sends, seconds);
+                    return false;
             }
-            if (StopsFenced(fence)) {
-                LogMountStopFenced(why);
-                return null;
+
+            async Task<StopSent> SendAsync(StopsTaken taken, bool forceAbort) {
+                var sent = await SendMountStopAsync(why, forceAbort, fence, taken).ConfigureAwait(false);
+                if (sent == StopSent.NotSent && !waitingLogged && !StopsFenced(fence)) {
+                    waitingLogged = true;
+                    LogMountStopWaitsForReconnect(why, StopReachWindow.TotalSeconds);
+                }
+                return sent;
             }
-            if (sends == 0) {
-                LogMountStopNotConnected(why, StopVerifyWindow.TotalSeconds);
-            } else {
-                LogMountStopNotConfirmed(why, sends, StopVerifyWindow.TotalSeconds);
-            }
-            return false;
         }
 
         /// <summary>One round of stop commands, each bounded by <see cref="StopCommandTimeout"/> and none taking a token
-        /// that could already be cancelled. True when the round reached a connected mount (a command that failed there
-        /// still counts: the confirmation decides); false when the mount is not connected, or dropped off during the round
-        /// (#2066: the caller tries again while the client reconnects), or the run's stops are fenced (nothing more goes
-        /// out, not even the rest of this round).</summary>
-        private async Task<bool> SendMountStopAsync(string why, bool forceAbort, long fence) {
+        /// that could already be cancelled. <see cref="StopSent.NotSent"/> when the mount is not connected, or dropped off
+        /// during the round (#2066: the caller tries again while the client reconnects), or the run's stops are fenced
+        /// (nothing more goes out, not even the rest of this round). A command that failed on a connected mount still counts:
+        /// the confirmation decides. <paramref name="taken"/> notes what the mount takes, however late.</summary>
+        private async Task<StopSent> SendMountStopAsync(string why, bool forceAbort, long fence, StopsTaken? taken = null) {
             if (StopsFenced(fence) || !MountConnected()) {
-                return false;
+                return StopSent.NotSent;
             }
             var motion = CurrentMotion;
             var abort = forceAbort || motion != MountMotion.None || SlewingByTheCache();
             LogMountStopSent(why, abort, motion);
-            var reached = true;
+            var round = StopSent.Answered;
             if (abort) {
                 // Polar Align's own stops are counted from the reason the telescope service tagged each count with, so the
                 // run-wide watch never reads them as a stop from outside, and never reads a stop from outside that landed
@@ -512,33 +583,155 @@ namespace OpenAstroAra.Server.Services {
                 // one stop more than Polar Align's own; only a run that is already stopping (its generation moved) or a
                 // Start's baseline (re-read at the launch, RunAbortBaseline) can read then.
                 var countBefore = _motionControl.AbortEpoch;
-                reached &= await StopCommandAsync("AbortSlew",
-                    () => _motionControl.AbortSlewAsync(AbortReason, CancellationToken.None), fence).ConfigureAwait(false);
+                Note(await StopCommandAsync("AbortSlew",
+                    () => _motionControl.AbortSlewAsync(AbortReason, CancellationToken.None), fence, taken).ConfigureAwait(false));
                 CountOwnAborts(_motionControl, countBefore);
             }
-            reached &= await StopCommandAsync("MoveAxis primary 0", () => RunAxisAsync(TelescopeAxes.Primary, 0), fence).ConfigureAwait(false);
-            reached &= await StopCommandAsync("MoveAxis secondary 0", () => RunAxisAsync(TelescopeAxes.Secondary, 0), fence).ConfigureAwait(false);
-            return reached;
+            Note(await StopCommandAsync("MoveAxis primary 0", () => RunAxisAsync(TelescopeAxes.Primary, 0), fence, taken).ConfigureAwait(false));
+            Note(await StopCommandAsync("MoveAxis secondary 0", () => RunAxisAsync(TelescopeAxes.Secondary, 0), fence, taken).ConfigureAwait(false));
+            return round;
+
+            // The worst of the three counts: not sent, then no answer.
+            void Note(StopSent sent) => round = sent == StopSent.NotSent || round == StopSent.NotSent ? StopSent.NotSent
+                : sent == StopSent.NoAnswer ? sent : round;
         }
 
-        /// <summary>One stop command. False when it was not sent because the run's stops are fenced, or it failed on a mount
-        /// that is not connected (now); true otherwise.</summary>
+        /// <summary>What became of one stop command: it did not go out (the run's stops are fenced, or it failed on a mount
+        /// that is not connected now); the mount took it, or refused it; or no answer came in time, and it may still reach
+        /// the mount.</summary>
+        private enum StopSent { NotSent, Answered, NoAnswer }
+
+        /// <summary>One stop command, given <see cref="StopCommandTimeout"/> (in real time), with the time it took in the log. One
+        /// that gets no answer by then is left on its way (<see cref="TrackCommand"/>); the caller sends the next one.
+        /// <paramref name="taken"/> notes it once the mount took it, however late.</summary>
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "Each stop command is best-effort: its fault is logged and the next command still goes out; the confirmation decides.")]
-        private async Task<bool> StopCommandAsync(string command, Func<Task> send, long fence) {
+        private async Task<StopSent> StopCommandAsync(string command, Func<Task> send, long fence, StopsTaken? taken = null) {
             if (StopsFenced(fence)) {
                 LogMountStopCommandFenced(command);
-                return false;
+                return StopSent.NotSent;
+            }
+            var began = Stopwatch.GetTimestamp();
+            taken?.Sent(command);
+            var sent = TrackCommand(command, SendAsync, isStop: true, StopCommandTimeout);
+            try {
+                await sent.WaitAsync(StopCommandTimeout).ConfigureAwait(false);
+                var seconds = Stopwatch.GetElapsedTime(began).TotalSeconds;
+                LogMountCommandTook(command, seconds);
+            } catch (TimeoutException) when (!sent.IsCompleted) {
+                LogMountStopCommandTimedOut(command, StopCommandTimeout.TotalSeconds);
+                return StopSent.NoAnswer;
+            } catch (Exception ex) {
+                var seconds = Stopwatch.GetElapsedTime(began).TotalSeconds;
+                LogMountStopCommandFailed(command, seconds, ex);
+                return MountConnected() ? StopSent.Answered : StopSent.NotSent;
+            }
+            return StopSent.Answered;
+
+            async Task SendAsync() {
+                await send().ConfigureAwait(false);
+                taken?.Taken(command);
+            }
+        }
+
+        // Every motor and stop command of the routine, numbered as it goes out. One on its way may yet reach the mount, and
+        // would stop (or start) what it moves then; so may one that ended with no answer (the client's own time limit, a lost
+        // connection), until the mount has answered a stop sent after it. Guarded by _gate.
+        private readonly List<(string Command, Task Ended)> _onTheWay = [];
+        private long _lastCommand;
+        private long _lastUnanswered; // the newest one that ended with no answer
+        private long _lastTakenStop; // the newest stop the mount took
+
+        /// <summary>Sends a motor or stop command and keeps what becomes of it, however late. Past <paramref name="limit"/> its
+        /// end goes to the log.</summary>
+        private Task TrackCommand(string command, Func<Task> send, bool isStop, TimeSpan limit) {
+            long number;
+            lock (_gate) {
+                number = ++_lastCommand;
+            }
+            var began = Stopwatch.GetTimestamp();
+            var sent = SendAsync();
+            var ended = sent.ContinueWith(t => {
+                var fault = t.Exception?.InnerException;
+                lock (_gate) {
+                    if (AlpacaTelescopeDevice.IsNoAnswer(fault)) {
+                        _lastUnanswered = Math.Max(_lastUnanswered, number);
+                    } else if (isStop && t.IsCompletedSuccessfully) {
+                        _lastTakenStop = Math.Max(_lastTakenStop, number);
+                    }
+                }
+                var took = Stopwatch.GetElapsedTime(began);
+                if (took > limit) {
+                    LogLateCommandEnded(fault, command, fault is null ? "was answered" : "failed", took.TotalSeconds);
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            lock (_gate) {
+                _onTheWay.RemoveAll(static c => c.Ended.IsCompleted);
+                if (!ended.IsCompleted) {
+                    _onTheWay.Add((command, ended));
+                }
+            }
+            return sent;
+
+            async Task SendAsync() => await send().ConfigureAwait(false);
+        }
+
+        /// <summary>The commands still on their way, for the log; empty when there are none.</summary>
+        private string LateCommandNames() {
+            lock (_gate) {
+                return string.Join(", ", _onTheWay.Where(static c => !c.Ended.IsCompleted).Select(static c => c.Command).Distinct());
+            }
+        }
+
+        /// <summary>Waits until no command is on its way any more. False when one still is after
+        /// <paramref name="within"/>.</summary>
+        private async Task<bool> LateCommandsEndAsync(TimeSpan within, TimeProvider clock, CancellationToken ct) {
+            Task late;
+            lock (_gate) {
+                late = Task.WhenAll(_onTheWay.Select(static c => c.Ended));
             }
             try {
-                await send().WaitAsync(StopCommandTimeout).ConfigureAwait(false);
+                await late.WaitAsync(within, clock, ct).ConfigureAwait(false);
+                return true;
             } catch (TimeoutException) {
-                LogMountStopCommandTimedOut(command, StopCommandTimeout.TotalSeconds);
-            } catch (Exception ex) {
-                LogMountStopCommandFailed(command, ex);
-                return MountConnected();
+                return false;
             }
-            return true;
+        }
+
+        /// <summary>Before the run moves the mount: an old stop must not land on the new move. Waits until no command is on its
+        /// way any more; then, when one ended with no answer, sends a stop (again, until one is answered), because only a newer
+        /// stop the mount took says that the link carried out, or dropped, what came before it. False when that takes longer
+        /// than <see cref="TurnStopWindow"/>: the mount does not answer, and the run must not move it.</summary>
+        private async Task<bool> MayMoveAfterLateCommandsAsync(int gen, CancellationToken ct) {
+            var began = Clock.GetTimestamp();
+            var logged = false;
+            while (true) {
+                var late = LateCommandNames();
+                if (late.Length == 0 && !StopIsUnanswered()) {
+                    return true;
+                }
+                if (!logged) {
+                    logged = true;
+                    LogMoveWaitsForLateCommand(late.Length > 0 ? late : "a command that got no answer");
+                }
+                var left = TurnStopWindow - Clock.GetElapsedTime(began);
+                if (left <= TimeSpan.Zero || !await LateCommandsEndAsync(left, Clock, ct).ConfigureAwait(false)) {
+                    LogLateCommandNeverAnswered(TurnStopWindow.TotalSeconds);
+                    return false;
+                }
+                ThrowIfRunEnded(gen);
+                if (StopIsUnanswered()) {
+                    await SendTurnStopAsync(gen).ConfigureAwait(false);
+                    await Task.Delay(WholeMilliseconds(StopVerifyPoll), Clock, ct).ConfigureAwait(false);
+                    ThrowIfRunEnded(gen);
+                }
+            }
+
+            bool StopIsUnanswered() {
+                lock (_gate) {
+                    return _lastUnanswered > _lastTakenStop;
+                }
+            }
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
@@ -561,55 +754,19 @@ namespace OpenAstroAra.Server.Services {
             }
         }
 
-        /// <summary>A fresh reading for the stop's confirmation: the driver's position now (never the cached one) and its
-        /// Slewing now (the cache when the driver gives no answer). Null when there is no reading, or one that cannot be
-        /// trusted (#2066, <see cref="UntrustedForStillness"/>: "not confirmed").</summary>
-        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-            Justification = "A failed read is 'not confirmed' by contract: the confirmation loop reads again or gives up.")]
-        private async Task<(double RaDeg, double DecDeg, bool Slewing)?> ReadStillnessAsync() {
-            try {
-                var r = await _motionControl.ReadNowAsync(CancellationToken.None).WaitAsync(StopCommandTimeout).ConfigureAwait(false);
-                if (UntrustedForStillness(r)) {
-                    return null;
-                }
-                return (r.RaHours * 15.0, r.DecDegrees, r.Slewing ?? SlewingByTheCache());
-            } catch (Exception) {
-                return null;
-            }
-        }
-
-        /// <summary>Tracking at the end of a run (NINA's StopTrackingWhenDone, profile <c>stop_tracking_when_done</c>, on by
-        /// default). On: tracking off. Off: a run that finished (Done, or the check's verdict) gives back the tracking it
-        /// found, unless another caller set tracking after the run's last write. A Stop, a sequence start, a failure or a
-        /// shutdown never turns tracking back on, whatever the setting: tracking off. The one other hand-back is Guiding
-        /// taking the camera from an open run (<see cref="HandedToGuiding"/>): guiding needs the tracking the run found.
-        /// A mount whose stop was not confirmed (<paramref name="mountStopped"/> not true) never gets tracking back: off.</summary>
-        private void ApplyExitTracking(bool? priorTracking, bool finished, bool handedToGuiding, bool? mountStopped, string why) {
-            if (mountStopped == true && HandBackWanted(finished, handedToGuiding) && priorTracking is bool prior) {
+        /// <summary>Tracking at the end of a run: off, whatever ended it (the flow ends with the mount at Home, tracking
+        /// off; a Stop, a sequence start, a failure or a shutdown never turns tracking back on). The one hand-back is
+        /// Guiding taking the camera from an open run (<see cref="HandedToGuiding"/>): guiding needs the tracking the run
+        /// found, unless another caller set tracking after the run's last write. A mount whose stop was not confirmed
+        /// (<paramref name="mountStopped"/> not true) never gets tracking back: off.</summary>
+        private void ApplyExitTracking(bool? priorTracking, bool handedToGuiding, bool? mountStopped, string why) {
+            if (handedToGuiding && mountStopped == true && priorTracking is bool prior) {
                 if (_trackingTouched) {
                     RestoreTrackingBestEffort(prior);
                 }
                 return;
             }
             TrackingOffBestEffort(why);
-        }
-
-        /// <summary>Whether this end gives the run's tracking back rather than turning it off (before the stop's own
-        /// confirmation is considered): Guiding taking the camera, or a finished run with <c>stop_tracking_when_done</c> off.</summary>
-        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-            Justification = "A profile read fault falls back to the safe default (tracking off).")]
-        private bool HandBackWanted(bool finished, bool handedToGuiding) {
-            if (handedToGuiding) {
-                return true;
-            }
-            if (!finished) {
-                return false;
-            }
-            try {
-                return !PolarAlignSettingsClamp.Apply(_profileStore.GetPolarAlignSettings()).StopTrackingWhenDone;
-            } catch (Exception) {
-                return false;
-            }
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
@@ -630,12 +787,12 @@ namespace OpenAstroAra.Server.Services {
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "Dispose must not throw; the failure is logged loudly.")]
         private void StopRunForShutdown() {
-            bool live;
+            RunEnd? live;
             lock (_gate) {
                 _endRequests++; // a Start still taking the camera launches no run into the shutdown
-                live = _liveRun is not null;
+                live = _liveRun?.End;
             }
-            if (!live) {
+            if (live is null) {
                 return;
             }
             var run = _runTask;
@@ -643,7 +800,7 @@ namespace OpenAstroAra.Server.Services {
                 var shutdown = Task.Run(async () => {
                     await StopRunFirstAsync("shutdown").ConfigureAwait(false);
                     if (run is not null) {
-                        await AwaitRunUnwindAsync(run).ConfigureAwait(false);
+                        await AwaitRunUnwindAsync(run, live).ConfigureAwait(false);
                     }
                 }, CancellationToken.None);
                 if (!shutdown.Wait(ShutdownGrace)) {
@@ -660,7 +817,7 @@ namespace OpenAstroAra.Server.Services {
         [LoggerMessage(EventId = 4556, Level = LogLevel.Information, Message = "§45 polar-align ({Why}): the mount stopped (confirmed on fresh reads after {Sends} stop sends, {Seconds:F1} s)")]
         private partial void LogMountStopConfirmed(string why, int sends, double seconds);
 
-        [LoggerMessage(EventId = 4557, Level = LogLevel.Warning, Message = "§45 polar-align ({Why}): the mount is not confirmed stopped yet — stop sent again ({Sends} of 3)")]
+        [LoggerMessage(EventId = 4557, Level = LogLevel.Warning, Message = "§45 polar-align ({Why}): the mount is not confirmed stopped yet — stop sent again ({Sends} rounds so far)")]
         private partial void LogMountStopResent(string why, int sends);
 
         [LoggerMessage(EventId = 4558, Level = LogLevel.Critical, Message = "§45 polar-align ({Why}): COULD NOT CONFIRM THE MOUNT STOPPED after {Sends} stop sends in {Seconds:F0} s — cut the mount's power and check it")]
@@ -684,11 +841,29 @@ namespace OpenAstroAra.Server.Services {
         [LoggerMessage(Level = LogLevel.Warning, Message = "§45 polar-align: the stuck run was abandoned — its stops are fenced so a late one cannot land on what the mount does next")]
         private partial void LogAbandonedRunFenced();
 
-        [LoggerMessage(EventId = 4560, Level = LogLevel.Warning, Message = "§45 polar-align: the stop command {Command} failed")]
-        private partial void LogMountStopCommandFailed(string command, Exception exception);
+        [LoggerMessage(EventId = 4560, Level = LogLevel.Warning, Message = "§45 polar-align: the stop command {Command} failed after {Seconds:F2} s")]
+        private partial void LogMountStopCommandFailed(string command, double seconds, Exception exception);
 
         [LoggerMessage(EventId = 4561, Level = LogLevel.Warning, Message = "§45 polar-align: the stop command {Command} did not answer within {Seconds:F0} s (the next command goes out)")]
         private partial void LogMountStopCommandTimedOut(string command, double seconds);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "§45 polar-align: {Command} took {Seconds:F2} s")]
+        private partial void LogMountCommandTook(string command, double seconds);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "§45 polar-align: {Command}, which got no answer in time, {Ended} after {Seconds:F2} s")]
+        private partial void LogLateCommandEnded(Exception? exception, string command, string ended, double seconds);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "§45 polar-align: {Commands} may still reach the mount — the next move waits until the mount has answered a newer stop")]
+        private partial void LogMoveWaitsForLateCommand(string commands);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "§45 polar-align: the mount did not answer a stop within {Seconds:F0} s — it is not moved")]
+        private partial void LogLateCommandNeverAnswered(double seconds);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "§45 polar-align: {Commands} is still on its way to the mount as {By} takes it over — it may land on what {By} does next")]
+        private partial void LogLateCommandsAtTakeover(string by, string commands);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "§45 polar-align ({Why}): the mount stopped (confirmed on fresh reads), but {Commands} is still on its way to it — it may land on the next move")]
+        private partial void LogLateCommandsAtExit(string why, string commands);
 
         [LoggerMessage(EventId = 4562, Level = LogLevel.Information, Message = "§45 polar-align ({Why}): tracking off at the end of the run")]
         private partial void LogTrackingOffAtExit(string why);
@@ -717,7 +892,7 @@ namespace OpenAstroAra.Server.Services {
         [LoggerMessage(Level = LogLevel.Information, Message = "§45 polar-align ({Why}): the mount was taken over — no stop of the routine's own, no tracking write")]
         private partial void LogExitLeftToTakeover(string why);
 
-        [LoggerMessage(Level = LogLevel.Critical, Message = "§45 polar-align: the mount's position is now unverified ({Why}) — GoTo, Park, Home and polar alignment are refused until Home is confirmed (#2066)")]
+        [LoggerMessage(Level = LogLevel.Critical, Message = "§45 polar-align: the mount's position is now unverified ({Why}) — GoTo, Park and polar alignment are refused until a Home search ends at Home or Home is confirmed (#2066)")]
         private partial void LogPoseLeftUnverified(string why);
 
         [LoggerMessage(Level = LogLevel.Critical, Message = "§45 polar-align: could not mark the mount's position unverified")]

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../l10n/l10n.dart';
 import '../../models/ws_event_types.dart';
 import '../../services/ws_event_stream.dart';
 import '../ws/ws_providers.dart';
@@ -25,6 +26,9 @@ class ExposureActivity {
   /// (an autofocus probe) or `plate-solve` for the unpersisted captures.
   final String kind;
   final String? filterName;
+  /// The rig told of this start again after a lost link: it lies somewhere in
+  /// the time the link was down, and [startedAt] is only when the word came.
+  final bool replayed;
 
   const ExposureActivity({
     required this.frameId,
@@ -32,6 +36,7 @@ class ExposureActivity {
     required this.startedAt,
     required this.kind,
     this.filterName,
+    this.replayed = false,
   });
 
   Duration elapsed(DateTime now) {
@@ -58,13 +63,13 @@ class ExposureActivity {
 
   /// Human label for the kind, matching the client's existing frame-type
   /// vocabulary.
-  String get kindLabel => switch (kind) {
-        'light' || 'snapshot' => 'Light',
-        'flat' => 'Flat',
-        'dark' || 'darkflat' => 'Dark',
-        'bias' => 'Bias',
-        'analysis' => 'Focus probe',
-        'plate-solve' => 'Plate solve',
+  String kindLabel(AppLocalizations l10n) => switch (kind) {
+        'light' || 'snapshot' => l10n.wizardReviewFrameLight,
+        'flat' => l10n.wizardReviewFrameFlat,
+        'dark' || 'darkflat' => l10n.wizardReviewFrameDark,
+        'bias' => l10n.wizardReviewFrameBias,
+        'analysis' => l10n.exposureFocusProbe,
+        'plate-solve' => l10n.exposurePlateSolve,
         _ => kind,
       };
 
@@ -75,11 +80,12 @@ class ExposureActivity {
       other.exposure == exposure &&
       other.startedAt == startedAt &&
       other.kind == kind &&
-      other.filterName == filterName;
+      other.filterName == filterName &&
+      other.replayed == replayed;
 
   @override
   int get hashCode =>
-      Object.hash(frameId, exposure, startedAt, kind, filterName);
+      Object.hash(frameId, exposure, startedAt, kind, filterName, replayed);
 }
 
 /// How long past the announced exposure the activity may linger with no
@@ -97,7 +103,7 @@ class ExposureActivityNotifier extends Notifier<ExposureActivity?> {
   /// exposure's id, for all three: a stale frame registering late (the §28.8
   /// orphan scan) or a late failed for an earlier exposure must not kill a
   /// live timer.
-  void _endIfCurrent(Object? id) {
+  void _endIfCurrent(String? id) {
     final current = state;
     if (current != null && id == current.frameId) _end();
   }
@@ -126,6 +132,7 @@ class ExposureActivityNotifier extends Notifier<ExposureActivity?> {
             startedAt: clock.now(),
             kind: p.kind.isNotEmpty ? p.kind : 'light',
             filterName: filter != null && filter.isNotEmpty ? filter : null,
+            replayed: event.replayed,
           ));
         case WsEventTypes.cameraExposureComplete:
           final String id;
@@ -144,7 +151,7 @@ class ExposureActivityNotifier extends Notifier<ExposureActivity?> {
           }
           _endIfCurrent(id);
         case WsEventTypes.frameComplete:
-          _endIfCurrent(event.payload['frame_id']);
+          _endIfCurrent(event.payloadAs(FrameCompletePayload.fromJson)?.frameId);
       }
     });
     // A dropped link means we may never hear the complete event; a frozen

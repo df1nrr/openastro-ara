@@ -1,12 +1,16 @@
+import 'dart:ui' show Locale;
 import 'dart:async';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
 import 'package:openastroara/models/ws_event.dart';
 import 'package:openastroara/services/ws_event_stream.dart';
 import 'package:openastroara/state/imaging/exposure_activity_state.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
+
+import '../../support/frame_events.dart';
 
 WsEvent _ev(String type, Map<String, dynamic> payload, [int seq = 1]) => WsEvent(
     type: type, ts: DateTime.utc(2026, 10, 4), seq: seq, payload: payload);
@@ -50,6 +54,8 @@ class _Rig {
   }
 }
 
+final _en = lookupAppLocalizations(const Locale('en'));
+
 void main() {
   test('exposure_started opens an activity stamped on the client clock, '
       'exposure_complete for it closes it', () async {
@@ -62,7 +68,7 @@ void main() {
     expect(a.frameId, 'f1');
     expect(a.exposure, const Duration(seconds: 120));
     expect(a.kind, 'light');
-    expect(a.kindLabel, 'Light');
+    expect(a.kindLabel(_en), 'Light');
     expect(a.filterName, 'Ha');
     expect(a.startedAt.isBefore(before), isFalse);
 
@@ -77,17 +83,20 @@ void main() {
     addTearDown(rig.dispose);
     rig.ws.add(_ev('camera.exposure_started', _started('f2', 5, kind: 'analysis')));
     await Future<void>.delayed(Duration.zero);
-    expect(rig.state!.kindLabel, 'Focus probe');
-    rig.ws.add(_ev('frame.complete', {'frame_id': 'other'}, 2));
+    expect(rig.state!.kindLabel(_en), 'Focus probe');
+    rig.ws.add(_ev('frame.complete', frameComplete('other'), 2));
     await Future<void>.delayed(Duration.zero);
     expect(rig.state, isNotNull, reason: 'a late orphan registering is not ours');
-    rig.ws.add(_ev('frame.complete', _complete('f2'), 3));
+    rig.ws.add(_ev('frame.complete', {'frame_id': 'f2'}, 3));
+    await Future<void>.delayed(Duration.zero);
+    expect(rig.state, isNotNull, reason: 'a malformed one is ignored');
+    rig.ws.add(_ev('frame.complete', frameComplete('f2'), 3));
     await Future<void>.delayed(Duration.zero);
     expect(rig.state, isNull);
 
     rig.ws.add(_ev('camera.exposure_started', _started('f3', 5, kind: 'flat'), 4));
     await Future<void>.delayed(Duration.zero);
-    expect(rig.state!.kindLabel, 'Flat');
+    expect(rig.state!.kindLabel(_en), 'Flat');
     rig.ws.add(_ev('camera.exposure_failed', {'frame_id': 'f3', 'kind': 'light', 'reason': 'cancelled'}, 5));
     await Future<void>.delayed(Duration.zero);
     expect(rig.state, isNull);
@@ -177,6 +186,6 @@ void main() {
     expect(a.isDownloading(start.add(const Duration(seconds: 10))), isTrue);
     final zero = ExposureActivity(
         frameId: 'z', exposure: Duration.zero, startedAt: start, kind: 'bias');
-    expect(zero.kindLabel, 'Bias');
+    expect(zero.kindLabel(_en), 'Bias');
   });
 }

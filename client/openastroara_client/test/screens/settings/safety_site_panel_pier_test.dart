@@ -1,8 +1,9 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/state/time_sync_state.dart';
 import 'package:openastroara/screens/settings/panels/safety_site_panel.dart';
@@ -16,6 +17,7 @@ import 'package:openastroara/widgets/help_icon.dart';
 
 import '../../support/fake_section_rig.dart';
 import '../../support/site_section.dart';
+import '../../support/settings_values.dart';
 
 class _NoServers implements SavedServerService {
   @override
@@ -35,7 +37,7 @@ class _File extends SimpleModePrefsService {
 
 /// The rig's site (ADR 0015: served with its tag, no HTTP).
 FakeSiteSection _rig({bool pier = false}) => FakeSiteSection(
-  initial: SiteSettings(
+  initial: TestSiteSettings(
     latitudeDeg: -33.856784,
     longitudeDeg: 151.215297,
     permanentPier: pier,
@@ -67,7 +69,7 @@ Future<ProviderContainer> _pumpPanel(
         builder: (context, ref, _) {
           container = ProviderScope.containerOf(context);
           return MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            localizationsDelegates: appLocalizationsDelegates,
             supportedLocales: AppLocalizations.supportedLocales,
             builder: (context, child) => MediaQuery(
               data: MediaQuery.of(context)

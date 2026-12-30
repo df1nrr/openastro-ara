@@ -161,6 +161,11 @@ class SequenceDetail {
   final Map<String, dynamic> body;
   final String? templateOrigin;
 
+  /// The stored record's `modified_utc`, verbatim (#2168): a live setting edit
+  /// sends it back so the daemon can tell when its positions came from an
+  /// older copy. Kept as the daemon's string, so no precision is lost.
+  final String? modifiedUtc;
+
   // [body] is wrapped DEEPLY unmodifiable so it can't be mutated at any depth —
   // it's a true immutable value (edits produce a NEW body via copyWith). Not
   // const because the wrap isn't a const expression.
@@ -170,6 +175,7 @@ class SequenceDetail {
     this.description,
     Map<String, dynamic> body = const <String, dynamic>{},
     this.templateOrigin,
+    this.modifiedUtc,
   }) : body = _deepUnmodifiableBody(body);
 
   // Internal fast path. PRECONDITION: [body] MUST already be deeply-unmodifiable
@@ -182,6 +188,7 @@ class SequenceDetail {
     required this.description,
     required this.body,
     required this.templateOrigin,
+    required this.modifiedUtc,
   });
 
   factory SequenceDetail.fromJson(Map<String, dynamic> json) => SequenceDetail(
@@ -192,6 +199,7 @@ class SequenceDetail {
             ? json['body'] as Map<String, dynamic>
             : const <String, dynamic>{},
         templateOrigin: _str(json['template_origin']),
+        modifiedUtc: _str(json['modified_utc']),
       );
 
   // NOTE: like the PATCH payload, a null arg means "keep current" — there's no
@@ -207,6 +215,7 @@ class SequenceDetail {
               description: description ?? this.description,
               body: this.body,
               templateOrigin: templateOrigin,
+              modifiedUtc: modifiedUtc,
             )
           : SequenceDetail(
               id: id,
@@ -214,6 +223,7 @@ class SequenceDetail {
               description: description ?? this.description,
               body: body,
               templateOrigin: templateOrigin,
+              modifiedUtc: modifiedUtc,
             );
 
   // DeepCollectionEquality (not mapEquals): the NINA body is deeply nested JSON,
@@ -302,6 +312,83 @@ class MeridianFlipInfo {
       target: _str(json['target']),
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      other is MeridianFlipInfo &&
+      other.expectedUtc == expectedUtc &&
+      other.state == state &&
+      other.target == target;
+
+  @override
+  int get hashCode => Object.hash(expectedUtc, state, target);
+}
+
+/// #2344 — the run waits for the camera to be turned by hand (the daemon's
+/// `SequenceCameraTurnDto`).
+class CameraTurnInfo {
+  const CameraTurnInfo({
+    this.targetName,
+    required this.positionAngleDeg,
+    required this.cameraAngleDeg,
+    required this.turnDeg,
+    this.toleranceDeg = 1,
+    this.rotatorNotConnected = false,
+  });
+
+  final String? targetName;
+
+  /// The angle in the plan and the one the camera has, in degrees east of
+  /// north.
+  final double positionAngleDeg;
+  final double cameraAngleDeg;
+
+  /// The shortest way from the camera's angle to the plan's: + toward the
+  /// larger angle, as the Rotate camera readout has it.
+  final double turnDeg;
+  final double toleranceDeg;
+
+  /// The rig has a rotator, which is not connected.
+  final bool rotatorNotConnected;
+
+  /// Null where the daemon sent none, or one without its angles.
+  static CameraTurnInfo? tryParse(Object? json) {
+    if (json is! Map) return null;
+    double? deg(String key) => (json[key] as num?)?.toDouble();
+    final wanted = deg('position_angle_deg');
+    final camera = deg('camera_angle_deg');
+    final turn = deg('turn_deg');
+    if (wanted == null || camera == null || turn == null) return null;
+    final name = _str(json['target_name'])?.trim();
+    return CameraTurnInfo(
+      targetName: name == '' ? null : name,
+      positionAngleDeg: wanted,
+      cameraAngleDeg: camera,
+      turnDeg: turn,
+      toleranceDeg: deg('tolerance_deg') ?? 1,
+      rotatorNotConnected: json['rotator_not_connected'] == true,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is CameraTurnInfo &&
+      other.targetName == targetName &&
+      other.positionAngleDeg == positionAngleDeg &&
+      other.cameraAngleDeg == cameraAngleDeg &&
+      other.turnDeg == turnDeg &&
+      other.toleranceDeg == toleranceDeg &&
+      other.rotatorNotConnected == rotatorNotConnected;
+
+  @override
+  int get hashCode => Object.hash(
+    targetName,
+    positionAngleDeg,
+    cameraAngleDeg,
+    turnDeg,
+    toleranceDeg,
+    rotatorNotConnected,
+  );
 }
 
 /// Live run state of an active sequence — daemon's `SequenceRunStateDto`
@@ -350,8 +437,38 @@ class SequenceRunStateInfo {
   /// #1597 — the next flip; null when no run is active.
   final MeridianFlipInfo? meridianFlip;
 
+  /// #1589 — a flip on a profile with no confirmed flip was announced and the
+  /// mount has not moved yet; false from an older daemon.
+  final bool meridianFlipUnconfirmed;
+
   /// #1557 — the run ends once the exposure in progress is filed.
   final bool stopAfterFrame;
+
+  /// #1875 — the plan entry that runs now (a target, or the Flats or
+  /// Calibration block); null between two, in the run's own start and end
+  /// steps, or from an older daemon.
+  final String? currentBlockName;
+
+  /// #1875 — the frames done over all the plan's rows: when it or
+  /// [currentBlockName] changes, the plan is worth reading again.
+  final int planFramesDone;
+
+  /// #1185 — flats that Ara started by itself after a night: a plan that a
+  /// person starts ends them, so they do not stand in its way. False from an
+  /// older daemon.
+  final bool givesWay;
+
+  /// #2344 — the camera must be turned by hand before this target goes on;
+  /// null otherwise or from an older daemon.
+  final CameraTurnInfo? cameraTurn;
+
+  /// #1589 — paused with nothing under way: only Resume moves it on. A flip
+  /// that has begun runs through a pause, so such a run is not waiting yet.
+  bool get waitsForResume =>
+      (state?.isAnyPaused ?? false) &&
+      meridianWaitLeft == null &&
+      !meridianFlipUnconfirmed &&
+      !(state == SequenceRunState.paused && meridianFlip?.state == 'flipping');
 
   const SequenceRunStateInfo({
     this.sequenceId = '',
@@ -372,7 +489,12 @@ class SequenceRunStateInfo {
     this.reasonText,
     this.meridianWaitSecondsLeft,
     this.meridianFlip,
+    this.meridianFlipUnconfirmed = false,
     this.stopAfterFrame = false,
+    this.currentBlockName,
+    this.planFramesDone = 0,
+    this.givesWay = false,
+    this.cameraTurn,
   });
 
   factory SequenceRunStateInfo.fromJson(Map<String, dynamic> json) {
@@ -397,7 +519,12 @@ class SequenceRunStateInfo {
       reasonText: _str(json['reason_text']),
       meridianWaitSecondsLeft: _intOrNull(json['meridian_wait_seconds_left']),
       meridianFlip: MeridianFlipInfo.tryParse(json['meridian_flip']),
+      meridianFlipUnconfirmed: json['meridian_flip_unconfirmed'] == true,
       stopAfterFrame: json['stop_after_frame'] == true,
+      currentBlockName: _str(json['current_block_name']),
+      planFramesDone: _int(json['plan_frames_done']),
+      givesWay: json['gives_way'] == true,
+      cameraTurn: CameraTurnInfo.tryParse(json['camera_turn']),
     );
   }
 
@@ -459,9 +586,22 @@ class SequenceRunStateInfo {
       meridianFlip: payload.containsKey('meridian_flip')
           ? MeridianFlipInfo.tryParse(payload['meridian_flip'])
           : meridianFlip,
+      meridianFlipUnconfirmed: payload.containsKey('meridian_flip_unconfirmed')
+          ? payload['meridian_flip_unconfirmed'] == true
+          : meridianFlipUnconfirmed,
       stopAfterFrame: payload.containsKey('stop_after_frame')
           ? payload['stop_after_frame'] == true
           : stopAfterFrame,
+      // Null between two entries; an older daemon omits the key.
+      currentBlockName: payload.containsKey('current_block_name')
+          ? _str(payload['current_block_name'])
+          : currentBlockName,
+      planFramesDone: _intOrNull(payload['plan_frames_done']) ?? planFramesDone,
+      givesWay: givesWay,
+      // A null clears it (the camera is right, or the run ended).
+      cameraTurn: payload.containsKey('camera_turn')
+          ? CameraTurnInfo.tryParse(payload['camera_turn'])
+          : cameraTurn,
     );
   }
 
@@ -486,10 +626,17 @@ class SequenceRunStateInfo {
       other.currentInstructionProgress == currentInstructionProgress &&
       other.reasonCode == reasonCode &&
       other.reasonText == reasonText &&
-      other.meridianWaitSecondsLeft == meridianWaitSecondsLeft;
+      other.meridianWaitSecondsLeft == meridianWaitSecondsLeft &&
+      other.currentBlockName == currentBlockName &&
+      other.planFramesDone == planFramesDone &&
+      other.givesWay == givesWay &&
+      other.cameraTurn == cameraTurn &&
+      other.meridianFlip == meridianFlip &&
+      other.meridianFlipUnconfirmed == meridianFlipUnconfirmed &&
+      other.stopAfterFrame == stopAfterFrame;
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
       sequenceId,
       runId,
       state,
@@ -506,7 +653,15 @@ class SequenceRunStateInfo {
       currentInstructionProgress,
       reasonCode,
       reasonText,
-      meridianWaitSecondsLeft);
+      meridianWaitSecondsLeft,
+      currentBlockName,
+      planFramesDone,
+      givesWay,
+      cameraTurn,
+      meridianFlip,
+      meridianFlipUnconfirmed,
+      stopAfterFrame,
+    ]);
 }
 
 /// One row in the sequence list — daemon's `SequenceListItemDto`.

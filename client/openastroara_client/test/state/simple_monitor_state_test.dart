@@ -19,6 +19,8 @@ import 'package:openastroara/models/ws_event.dart';
 import 'package:openastroara/screens/simple/simple_monitor_screen.dart' show monitorVerdictText;
 import 'package:openastroara/services/storage_space_api.dart';
 import 'package:openastroara/services/tonight_sky_api.dart';
+import 'package:openastroara/services/ws_event_stream.dart' show WsConnectionState;
+import 'package:openastroara/state/alarm/local_emergency_stop_state.dart';
 import 'package:openastroara/state/equipment/camera_state.dart';
 import 'package:openastroara/state/focus/autofocus_live_state.dart';
 import 'package:openastroara/state/equipment/focuser_state.dart';
@@ -28,14 +30,19 @@ import 'package:openastroara/state/equipment/weather_state.dart';
 import 'package:openastroara/state/guider/guider_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
 import 'package:openastroara/state/settings/safety_policies_state.dart';
+import 'package:openastroara/state/settings/site_settings_state.dart';
 import 'package:openastroara/state/settings/loaded_section.dart';
 import 'package:openastroara/state/simple_messages_state.dart';
 import 'package:openastroara/state/simple_monitor_state.dart';
+import 'package:openastroara/state/simple_plan_frame_state.dart';
 import 'package:openastroara/state/simple_run_state.dart';
 import 'package:openastroara/state/sky_atlas/tonight_sky_state.dart';
+import 'package:openastroara/state/software_state.dart' show RigAway, rigAwayProvider;
 import 'package:openastroara/state/stats/guiding_rms_state.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
 import 'package:openastroara/widgets/imaging/histogram_strip.dart';
+import '../support/frame_events.dart';
+import '../support/settings_values.dart';
 
 // The Monitor state module (#1724): rig, run and frame set through fakes, and
 // the snapshot read as the screen would.
@@ -124,10 +131,19 @@ class _Clock extends MonitorClock {
   DateTime build() => ref.watch(clockProvider)();
 }
 
+class _Site extends SiteSettingsNotifier {
+  _Site(this.site);
+  final SiteSettings site;
+
+  @override
+  LoadedSection<SiteSettings> build() =>
+      LoadedSection(value: site, source: SectionSource.rig);
+}
+
 class _Policies extends SafetyPoliciesNotifier {
   @override
   LoadedSection<SafetyPolicies> build() => const LoadedSection(
-    value: SafetyPolicies(weatherTriggersEnabled: true),
+    value: TestSafetyPolicies(weatherTriggersEnabled: true),
     source: SectionSource.rig,
   );
 }
@@ -139,6 +155,15 @@ class _Link extends Notifier<bool> {
 }
 
 final _link = NotifierProvider<_Link, bool>(_Link.new);
+
+/// Why the rig does not answer, when that is no fault.
+class _Away extends Notifier<RigAway?> {
+  @override
+  RigAway? build() => null;
+  void set(RigAway? v) => state = v;
+}
+
+final _away = NotifierProvider<_Away, RigAway?>(_Away.new);
 
 final _t0 = DateTime(2026, 11, 11, 23, 52);
 
@@ -162,6 +187,7 @@ SequenceRunStateInfo _running({
   String? reasonCode,
   int? waitLeft,
   DateTime? started,
+  String? step = 'Exposure 180 s LIGHT — 2/2',
 }) =>
     SequenceRunStateInfo(
       sequenceId: 'seq-1',
@@ -171,7 +197,7 @@ SequenceRunStateInfo _running({
       framesCaptured: frames,
       meridianFlip: flip,
       estimatedRemainingSeconds: remaining,
-      currentInstructionDescription: 'Taking frames',
+      currentInstructionDescription: step,
       reasonCode: reasonCode,
       meridianWaitSecondsLeft: waitLeft,
     );
@@ -185,10 +211,11 @@ CameraStatus _cam({String runtime = 'idle', double? pct, bool cooler = false, do
       'cooler_setpoint_c': ?target,
     }));
 
-GuiderStatus _guider({String state = 'connected', String runtime = 'guiding'}) => GuiderStatus.fromJson({
+GuiderStatus _guider({String state = 'connected', String runtime = 'guiding', bool waiting = false, String? cameraLost}) => GuiderStatus.fromJson({
+      'waiting_for_device': waiting,
       'name': 'Guider',
       'state': state,
-      'runtime': {'state': runtime, 'rms_total_arcsec': 0.62, 'rms_ra_arcsec': 0.41, 'rms_dec_arcsec': 0.46},
+      'runtime': {'state': runtime, 'rms_total_arcsec': 0.62, 'rms_ra_arcsec': 0.41, 'rms_dec_arcsec': 0.46, 'guide_camera_lost': cameraLost},
     });
 
 class _Rig {
@@ -209,6 +236,7 @@ class _Rig {
 Future<_Rig> _rig({
   SequenceRunStateInfo? run,
   SimpleRun plan = _plan,
+  SiteSettings? site,
   CameraStatus? cam,
   bool camera = true,
   MountStatus? mount,
@@ -234,8 +262,10 @@ Future<_Rig> _rig({
       clockProvider.overrideWithValue(() => rig.now),
       monitorClockProvider.overrideWith(_Clock.new),
       serverLinkUpProvider.overrideWith((ref) => ref.watch(_link)),
+      rigAwayProvider.overrideWith((ref) => ref.watch(_away)),
       skyClockProvider.overrideWith((ref) => const Stream<int>.empty()),
       wsEventsProvider.overrideWith((ref) => events),
+      wsConnectionStateProvider.overrideWith((ref) => Stream.value(WsConnectionState.connected)),
       frameHistogramProvider.overrideWith((ref, id) async => _histogram),
       sequenceRunStateProvider.overrideWith(() => runN),
       simpleRunProvider.overrideWith(() => _Plan(plan)),
@@ -277,6 +307,7 @@ Future<_Rig> _rig({
       ),
       tonightSkyProvider.overrideWith((ref) async => sky),
       safetyPoliciesProvider.overrideWith(_Policies.new),
+      if (site != null) siteSettingsProvider.overrideWith(() => _Site(site)),
       guidingRmsProvider.overrideWith(() => _Rms(rms)),
       if (autofocus != null)
         autofocusLiveProvider.overrideWith(() => _AfLive(autofocus)),
@@ -303,7 +334,203 @@ Future<_Rig> _rig({
   return rig;
 }
 
+/// The rig tells that a shot of [kind] began.
+Future<void> _hear(StreamController<WsEvent> ws, String kind, {required num seconds}) async {
+  ws.add(WsEvent(
+    type: 'camera.exposure_started',
+    ts: DateTime.utc(2026, 11, 11),
+    seq: 1,
+    payload: {
+      'frame_id': 'x',
+      'exposure_sec': seconds,
+      'started_utc': '2026-11-11T00:00:00Z',
+      'kind': kind,
+      'filter_name': null,
+    },
+  ));
+  await Future<void>.delayed(Duration.zero);
+  await Future<void>.delayed(Duration.zero);
+}
+
 void main() {
+  test('a frame that the rig shortened counts down its own length on Monitor too (#1911)', () async {
+    final rig = await _rig(
+      run: const SequenceRunStateInfo(
+        sequenceId: 'seq-1',
+        runId: 'r1',
+        state: SequenceRunState.running,
+        framesCaptured: 1,
+        currentInstructionDescription: 'Exposure 60 s LIGHT — 2/3',
+      ),
+      plan: const SimpleRun(sequenceId: 'seq-1', started: true, targets: [_ic434]),
+      cam: _cam(runtime: 'exposing', pct: 50),
+    );
+    final now = rig.read().now;
+    expect((now.frame, now.frameSeconds), (2, 60));
+    expect(now.frameEndsAt!.difference(rig.now), const Duration(seconds: 30));
+  });
+
+  test("Monitor's countdown goes on between two reads of the camera (#1911)", () async {
+    final rig = await _rig(
+      run: _running(step: 'Exposure 300 s LIGHT — 2/3'),
+      plan: const SimpleRun(sequenceId: 'seq-1', started: true, targets: [_ic434]),
+      cam: _cam(runtime: 'exposing', pct: 50),
+    );
+    final end = rig.now.add(const Duration(seconds: 150));
+    expect(rig.read().now.frameEndsAt, end);
+    rig.advance(const Duration(seconds: 100));
+    expect(rig.read().now.frameEndsAt, end, reason: '50 s are left, not 150');
+    // Over, and nothing new from the camera: no time below zero.
+    rig.advance(const Duration(seconds: 51));
+    expect(rig.read().now.frameEndsAt, isNull);
+    expect(rig.read().now.word, MonitorNowWord.exposing);
+  });
+
+  // A picture to centre on, an autofocus probe: the camera is busy, the plan's
+  // frame has not begun.
+  for (final (step, kind) in const [
+    ('Centring on M 42', 'plate-solve'),
+    ('Focusing', 'analysis'),
+    ('Exposure 180 s LIGHT — 2/2', 'plate-solve'),
+  ]) {
+    test("Monitor does not count a $kind shot as the plan's frame while the rig says $step", () async {
+      final ws = StreamController<WsEvent>();
+      addTearDown(ws.close);
+      final rig = await _rig(
+        run: _running(step: step),
+        cam: _cam(runtime: 'exposing', pct: 50),
+        events: ws.stream,
+      );
+      await _hear(ws, kind, seconds: 5);
+      final now = rig.read().now;
+      expect(now.word, MonitorNowWord.working);
+      expect((now.frameEndsAt, now.frameSeconds), (null, null));
+    });
+  }
+
+  // The last three: Resume first brings the mount back or waits for the guider
+  // (SequencerService.FlipResume.cs, SequencerService.PanelGuiding.cs).
+  for (final step in [
+    'Centring on M 42',
+    'Resumed — going back to the target',
+    'Resumed — unparking the mount and going back to the target',
+    'Resumed — waiting for the guider to finish starting',
+  ]) {
+    test('Monitor opened while the rig says $step shows no time left of a frame', () async {
+      final rig = await _rig(
+        run: _running(step: step),
+        cam: _cam(runtime: 'exposing', pct: 50),
+      );
+      expect(rig.read().now.word, MonitorNowWord.working);
+      expect(rig.read().now.frameEndsAt, isNull);
+    });
+  }
+
+  // After Pause and Resume the rig takes the same light again, and its step keeps
+  // these words until the next one (SequencerService.ResumedDescription).
+  for (final heard in [true, false]) {
+    test('the light taken again after a Resume counts down (start heard: $heard)', () async {
+      final ws = StreamController<WsEvent>();
+      addTearDown(ws.close);
+      final rig = await _rig(
+        run: _running(step: 'Resumed — trying the step again'),
+        cam: _cam(runtime: 'exposing', pct: 50),
+        events: ws.stream,
+      );
+      if (heard) await _hear(ws, 'light', seconds: 180);
+      final now = rig.read().now;
+      expect((now.word, now.frameSeconds), (MonitorNowWord.exposing, 180));
+      expect(now.frameEndsAt, isNotNull);
+    });
+  }
+
+  // What the app heard start counts, whatever the step says: the panel's words
+  // stay until the first flat of a set is in, and "Centring" is only a text that
+  // is behind.
+  for (final (step, kind, countsDown) in const [
+    ('Flats (Ha): measuring the panel, probe 2', 'flat', false),
+    ('Exposure 3 s DARK — 4/30', 'dark', false),
+    ('Centring on M 42', 'light', true),
+  ]) {
+    test('a $kind the app heard start is an exposure while the rig says $step', () async {
+      final ws = StreamController<WsEvent>();
+      addTearDown(ws.close);
+      final rig = await _rig(
+        run: _running(step: step),
+        cam: _cam(runtime: 'exposing', pct: 50),
+        events: ws.stream,
+      );
+      await _hear(ws, kind, seconds: 180);
+      final now = rig.read().now;
+      expect(now.word, MonitorNowWord.exposing);
+      expect(now.frameEndsAt, countsDown ? isNotNull : isNull);
+      expect(simpleTakesFrame(step, kind, light: true), countsDown);
+    });
+  }
+
+  // An app opened in the middle of a flat goes by the step: an exposure step set
+  // to flats, or the app's own flat steps (FlatCaptureService.cs). Their names
+  // give way to the measuring of a panel, then to the count of the flats.
+  for (final step in [
+    'Exposure 3 s FLAT — 4/30',
+    'Flat panel flats',
+    'Flat 4/30 at 3s',
+    'Sky flats',
+    'Sky flat 4/30 at 3s',
+  ]) {
+    test("a flat of the run ($step) is an exposure, but has not the length of the plan's frame", () async {
+      final rig = await _rig(
+        run: _running(step: step),
+        cam: _cam(runtime: 'exposing', pct: 50),
+      );
+      expect(rig.read().now.word, MonitorNowWord.exposing);
+      expect(rig.read().now.frameEndsAt, isNull);
+    });
+  }
+
+  test('a stop on its way leads the top line, with the link up or lost (#1911)', () async {
+    final rig = await _rig(run: _running(), safe: false);
+    expect(rig.read().verdict.kind, MonitorVerdictKind.unsafe);
+    rig.c.read(emergencyStopInFlightProvider.notifier).begin();
+    final verdict = rig.read().verdict;
+    expect((verdict.kind, verdict.status), (MonitorVerdictKind.stopping, MonitorStatus.changing));
+    rig.c.read(_link.notifier).set(false);
+    rig.advance(const Duration(seconds: 30));
+    expect(rig.read().frozenSince, isNotNull);
+    expect(rig.read().verdict.kind, MonitorVerdictKind.stopping);
+    rig.c.read(emergencyStopInFlightProvider.notifier).end();
+    expect(rig.read().verdict.kind, MonitorVerdictKind.linkLost);
+  });
+
+  test('the last frame is in and the run not over: no frame past the plan (#1911)', () async {
+    final rig = await _rig(
+      run: _running(frames: 3),
+      plan: const SimpleRun(sequenceId: 'seq-1', started: true, targets: [_ic434]),
+    );
+    final now = rig.read().now;
+    expect((now.frame, now.frames), (3, 3));
+  });
+
+  test('Monitor shows the current twilight span and a target curve from dusk to dawn', () async {
+    final rig = await _rig(
+      run: _running(),
+      site: const TestSiteSettings(
+        latitudeDeg: -33.856784,
+        longitudeDeg: 151.215297,
+      ),
+    );
+    final at = DateTime.utc(2026, 1, 15, 11);
+    rig.advance(at.difference(rig.now));
+    final snap = rig.read();
+    final dusk = DateTime.utc(2026, 1, 15, 10, 49);
+    final dawn = DateTime.utc(2026, 1, 15, 17, 21);
+    expect(snap.night.darkStart?.toUtc(), dusk);
+    expect(snap.night.darkEnd?.toUtc(), dawn);
+    final target = snap.target!;
+    expect(target.curve, hasLength(49));
+    expect(target.curve, contains(target.maxAltitudeDeg));
+  });
+
   group('the top line', () {
     test('all good, imaging the Target in hand', () async {
       final r = await _rig(run: _running());
@@ -312,15 +539,70 @@ void main() {
       expect(r.read().verdict.status, MonitorStatus.normal);
     });
 
+    test("a queue that waits is not the Target of another run", () async {
+      final r = await _rig(
+        run: const SequenceRunStateInfo(
+          sequenceId: 'built-by-hand',
+          runId: 'r9',
+          state: SequenceRunState.running,
+          currentTargetName: 'Rosette',
+        ),
+        plan: const SimpleRun(sequenceId: 'seq-1', targets: [_m42]),
+      );
+      expect(r.read().verdict.target, 'Rosette');
+      expect(r.read().now.target, 'Rosette');
+      expect(r.read().now.filters, isEmpty);
+    });
+
     test('no plan', () async {
       final r = await _rig(plan: const SimpleRun());
       expect(r.read().verdict.kind, MonitorVerdictKind.noPlan);
+    });
+
+    test('a run that ended with a failed step leads the top line with its reason, with no pill', () async {
+      // The end-of-run pill fades after 20 s, and an app opened later never
+      // had one: the top line reads the run's own end state.
+      const why = 'A step failed in M 42: Mount position unverified. Press Home.';
+      final r = await _rig(
+          run: const SequenceRunStateInfo(
+              sequenceId: 'seq-1',
+              runId: 'r1',
+              state: SequenceRunState.completed,
+              reasonCode: 'instruction_failed',
+              reasonText: why));
+      expect(r.c.read(simpleMessagesProvider), isEmpty);
+      final v = r.read().verdict;
+      expect((v.kind, v.status, v.text), (MonitorVerdictKind.runHadErrors, MonitorStatus.fault, why));
+      final en = lookupAppLocalizations(const Locale('en'));
+      expect(monitorVerdictText(en, r.read(), r.now), (en.planSomeStepsFailed, why));
+    });
+
+    test('a plan that never began says so on the top line, and not that something failed', () async {
+      const why = 'The plan did not start: the flats did not stop in time.';
+      final r = await _rig(
+          run: const SequenceRunStateInfo(
+              sequenceId: 'seq-1', runId: 'r1', state: SequenceRunState.failed, reasonCode: 'rig_not_free', reasonText: why));
+      final en = lookupAppLocalizations(const Locale('en'));
+      expect(monitorVerdictText(en, r.read(), r.now), ('The rig was not free in time, so the plan did not start.', why));
+      expect(r.read().verdict.status, MonitorStatus.fault);
     });
 
     test('a profile device that dropped names it, in red, above everything else', () async {
       final r = await _rig(run: _running(), guiderStatus: _guider(state: 'error'), safe: false);
       final v = r.read().verdict;
       expect((v.kind, v.device, v.status), (MonitorVerdictKind.deviceDropped, MonitorDevice.guider, MonitorStatus.fault));
+    });
+
+    test('a guider whose camera is gone is a fault with its reason, never idle, guiding or a lost star', () async {
+      for (final runtime in ['guiding', 'star_lost', 'stopped']) {
+        final r = await _rig(run: _running(), guiderStatus: _guider(runtime: runtime, cameraLost: 'no_pictures'));
+        final v = r.read().verdict;
+        expect((v.kind, v.status, v.text), (MonitorVerdictKind.guideCameraGone, MonitorStatus.fault, 'no_pictures'), reason: runtime);
+        final g = r.read().guider!;
+        expect((g.word, g.status, g.rms, g.ra, g.dec), (MonitorGuiderWord.cameraGone, MonitorStatus.fault, null, null, null), reason: runtime);
+        final pt = lookupAppLocalizations(const Locale('pt', 'BR'));
+        expect(monitorVerdictText(pt, r.read(), r.now), (pt.guiderStateCameraGone, pt.guideCameraLostNoPictures));
+      }
     });
 
     test('a device not connected yet tonight has not dropped; one that was connected and is lost has', () async {
@@ -335,6 +617,36 @@ void main() {
       expect(r.read().verdict.device, MonitorDevice.guider);
       final err = await _rig(run: _running(), guiderStatus: _guider(state: 'error'));
       expect(err.read().verdict.device, MonitorDevice.guider, reason: 'an error is a fault however it began');
+    });
+
+    test('a device the rig waits for after its boot is named, and is no fault', () async {
+      final r = await _rig(guiderStatus: _guider(state: 'error', waiting: true));
+      final v = r.read().verdict;
+      expect((v.kind, v.device, v.status), (MonitorVerdictKind.waitingForDevice, MonitorDevice.guider, MonitorStatus.changing));
+      final en = lookupAppLocalizations(const Locale('en'));
+      expect(monitorVerdictText(en, r.read(), r.now).$1, 'Waiting for the guider');
+    });
+
+    test('a device the rig waits for all night hides neither a failed run, a notice of the rig nor a running plan', () async {
+      final waiting = _guider(state: 'error', waiting: true);
+      final failed = await _rig(
+          guiderStatus: waiting,
+          run: const SequenceRunStateInfo(
+              sequenceId: 'seq-1', runId: 'r1', state: SequenceRunState.completed, reasonCode: 'instruction_failed', reasonText: 'why'));
+      expect(failed.read().verdict.kind, MonitorVerdictKind.runHadErrors);
+
+      final running = await _rig(guiderStatus: waiting, run: _running());
+      expect(running.read().verdict.kind, MonitorVerdictKind.allGood, reason: 'as with a device that was not connected tonight: its own tile says that it is off');
+
+      final notice = await _rig(guiderStatus: waiting);
+      notice.c.read(simpleMessagesProvider.notifier).show(SimpleMessageKind.error, 'Space ran out', fromRig: true);
+      expect(notice.read().verdict.message?.title, 'Space ran out');
+
+      // The plan that is about to start misses a device: that is what matters now.
+      final soon = await _rig(
+          guiderStatus: waiting,
+          plan: SimpleRun(sequenceId: 'seq-1', started: true, targets: _plan.targets, startAt: notice.now.add(const Duration(hours: 1))));
+      expect(soon.read().verdict.kind, MonitorVerdictKind.waitingForDevice);
     });
 
     test('a Target with no rows reads without failing', () async {
@@ -408,6 +720,38 @@ void main() {
       expect(r.read().verdict.message?.title, 'Emergency Stop did NOT happen');
     });
 
+    test("the rig's notice, however bad, waits behind what is wrong now and a question", () async {
+      final r = await _rig(run: _running(), safe: false);
+      final m = r.c.read(simpleMessagesProvider.notifier);
+      m.show(SimpleMessageKind.error, 'Mount NOT parked', sticky: true, fromRig: true);
+      expect(r.read().verdict.kind, MonitorVerdictKind.unsafe);
+
+      final calm = await _rig(run: _running());
+      final messages = calm.c.read(simpleMessagesProvider.notifier);
+      messages.show(SimpleMessageKind.error, 'Mount NOT parked', sticky: true, fromRig: true);
+      expect(calm.read().verdict.message?.title, 'Mount NOT parked');
+      messages.show(SimpleMessageKind.question, 'Swap in Ha', actions: [SimpleMessageAction('Confirm', () {})]);
+      expect(calm.read().verdict.kind, MonitorVerdictKind.question);
+    });
+
+    test('a rig whose SBC is being updated is no fault, nor one that is not asked yet', () async {
+      final r = await _rig(run: _running());
+      expect(r.read().verdict.kind, MonitorVerdictKind.allGood);
+      r.c.read(_away.notifier).set(RigAway.asks);
+      r.c.read(_link.notifier).set(false);
+      await pumpEventQueue();
+      expect(r.read().verdict.kind, MonitorVerdictKind.allGood, reason: 'too early to say');
+      r.c.read(_away.notifier).set(RigAway.updates);
+      await pumpEventQueue();
+      final v = r.read().verdict;
+      expect((v.kind, v.status), (MonitorVerdictKind.rigUpdates, MonitorStatus.changing));
+      final en = lookupAppLocalizations(const Locale('en'));
+      expect(monitorVerdictText(en, r.read(), r.now).$1, 'The SBC is being updated');
+      r.c.read(_away.notifier).set(null);
+      await pumpEventQueue();
+      expect(r.read().verdict.kind, MonitorVerdictKind.linkLost);
+    });
+
     test('with the link lost, a failed Stop still takes the top line (re-audit 3)', () async {
       final r = await _rig(run: _running());
       r.read();
@@ -447,7 +791,17 @@ void main() {
       expect(r.read().verdict.kind, MonitorVerdictKind.flipping);
       expect(r.read().now.word, MonitorNowWord.flipping);
       expect(r.read().flip.state, 'flipping');
-      expect(r.read().flip.step, 'Taking frames');
+      expect(r.read().flip.step, 'Exposure 180 s LIGHT — 2/2');
+    });
+
+    test('a plan stopped before its start time waits for nothing any more', () async {
+      final r = await _rig(
+          plan: SimpleRun(
+              sequenceId: 'seq-1', started: true, targets: const [_m42], startAt: _t0.add(const Duration(hours: 1))),
+          run: const SequenceRunStateInfo(sequenceId: 'seq-1', runId: 'r1', state: SequenceRunState.stopped));
+      expect(r.read().verdict.kind, MonitorVerdictKind.noPlan);
+      expect(r.read().now.word, MonitorNowWord.idle);
+      expect(r.read().now.countdownTo, isNull);
     });
 
     test('a meridian flip in progress, the wait before it, a pause and the wait for dark', () async {
@@ -463,6 +817,13 @@ void main() {
       final dusk = await _rig(plan: SimpleRun(sequenceId: 'seq-1', started: true, targets: const [_m42], startAt: _t0.add(const Duration(hours: 1))));
       expect(dusk.read().verdict.kind, MonitorVerdictKind.waitingForDark);
       expect(dusk.read().now.countdownTo, _t0.add(const Duration(hours: 1)));
+    });
+
+    test('a list with a start time that nobody started is not waiting for the dark', () async {
+      final ready = await _rig(plan: SimpleRun(sequenceId: 'seq-1', targets: const [_m42], startAt: _t0.add(const Duration(hours: 1))));
+      expect(ready.read().verdict.kind, MonitorVerdictKind.noPlan);
+      expect(ready.read().now.word, MonitorNowWord.idle);
+      expect(ready.read().now.countdownTo, isNull);
     });
   });
 
@@ -680,7 +1041,7 @@ void main() {
       test(state, () async {
         final r = await _rig(run: _running(flip: MeridianFlipInfo(state: state, expectedUtc: DateTime.utc(2026, 11, 11, 12))));
         expect(r.read().flip.state, state);
-        expect(r.read().flip.step, state == 'flipping' ? 'Taking frames' : null);
+        expect(r.read().flip.step, state == 'flipping' ? 'Exposure 180 s LIGHT — 2/2' : null);
       });
     }
 
@@ -807,11 +1168,28 @@ void main() {
       addTearDown(ws.close);
       final r = await _rig(run: _running(), events: ws.stream);
       final rms = r.c.read(guidingRmsProvider.notifier) as _Rms;
-      ws.add(WsEvent(type: 'frame.complete', ts: DateTime.utc(2026, 11, 11), seq: 1, payload: const {'frame_id': 'f1'}));
+      ws.add(WsEvent(type: 'frame.complete', ts: DateTime.utc(2026, 11, 11), seq: 1, payload: frameComplete('f1')));
       await Future<void>.delayed(Duration.zero);
       await Future<void>.delayed(Duration.zero);
       expect(r.read().lastFrame.frames.single.id, 'f1');
       expect(rms.refreshes, 1, reason: 'otherwise the RMS graph freezes at the series read when Monitor opened');
+    });
+
+    test("a frame's analysis fills it in, a malformed frame event adds nothing", () async {
+      final ws = StreamController<WsEvent>();
+      addTearDown(ws.close);
+      final r = await _rig(run: _running(), events: ws.stream);
+      for (final (type, payload) in [
+        ('frame.complete', {'frame_id': 'no-session'}),
+        ('frame.analyzed', {...frameAnalyzed('f1'), 'star_count': 'many'}),
+        ('frame.analyzed', frameAnalyzed('f1')),
+      ]) {
+        ws.add(WsEvent(type: type, ts: DateTime.utc(2026, 11, 11), seq: 1, payload: payload));
+      }
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(r.read().lastFrame.frames.map((f) => f.id), ['f1']);
+      expect((r.c.read(guidingRmsProvider.notifier) as _Rms).refreshes, 1);
     });
 
     test("the session start stays the run's first frames after the oldest are dropped", () async {

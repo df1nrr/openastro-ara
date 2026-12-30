@@ -1,5 +1,4 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/equipment/camera_state.dart';
@@ -8,6 +7,7 @@ import '../../theme/ara_colors.dart';
 import '../settings/settings_row.dart';
 import '../../util/friendly_error.dart';
 import '../../l10n/l10n.dart';
+import '../../util/typed_number.dart';
 
 /// Reusable cooler control block for both the Settings → Camera panel and the
 /// Imaging tab — the on/off switch, quick target presets (−10/−5/0/+5/+10 °C), a
@@ -68,6 +68,7 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     // The cooler↔fan sync lives in CameraStatusNotifier.setCooler (the single
     // cooler entry point) — see camera_state.dart.
     final s = ref.watch(cameraStatusProvider).maybeWhen(
@@ -88,15 +89,15 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _row('Sensor temperature',
+          _row(l10n.deviceCurrentTemperature,
               s.ccdTemperature == null
                   ? '—'
-                  : '${s.ccdTemperature!.toStringAsFixed(1)} °C'),
-          const Padding(
-            padding: EdgeInsets.only(top: 4),
+                  : '${l10n.decimal(s.ccdTemperature!, 1)} °C'),
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
             child: Text(
-              'Does not support cooling',
-              style: TextStyle(fontSize: 13, color: AraColors.textSecondary),
+              l10n.coolerNotSupported,
+              style: const TextStyle(fontSize: 13, color: AraColors.textSecondary),
             ),
           ),
         ],
@@ -110,16 +111,16 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const SettingsSectionHeader('Cooling target'),
-          _row('Sensor temperature',
-              s.ccdTemperature == null ? '—' : '${s.ccdTemperature!.toStringAsFixed(1)} °C'),
+          SettingsSectionHeader(l10n.coolerTargetHeader),
+          _row(l10n.deviceCurrentTemperature,
+              s.ccdTemperature == null ? '—' : '${l10n.decimal(s.ccdTemperature!, 1)} °C'),
           Padding(
             padding: const EdgeInsets.only(top: 8, bottom: 4),
             child: Row(
               children: [
-                const Text(
-                  'Target temperature (°C)',
-                  style: TextStyle(
+                Text(
+                  l10n.coolerTargetLabel,
+                  style: const TextStyle(
                     fontSize: 12,
                     color: AraColors.textSecondary,
                   ),
@@ -155,21 +156,17 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
                       signed: true,
                       decimal: true,
                     ),
-                    inputFormatters: [
-                      FilteringTextInputFormatter.allow(
-                        RegExp(r'^-?[0-9]*\.?[0-9]*$'),
-                      ),
-                    ],
-                    decoration: const InputDecoration(
+                    inputFormatters: NumberInput.signedDecimal,
+                    decoration: InputDecoration(
                       isDense: true,
-                      labelText: 'Custom (°C)',
+                      labelText: l10n.coolerCustom,
                     ),
                   ),
                 ),
                 const SizedBox(width: 12),
                 OutlinedButton(
                   onPressed: () => _setCustomTarget(),
-                  child: const Text('Set'),
+                  child: Text(l10n.coolerSet),
                 ),
               ],
             ),
@@ -182,20 +179,20 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SettingsSectionHeader('Cooling'),
-        _row('Sensor temperature',
-            s.ccdTemperature == null ? '—' : '${s.ccdTemperature!.toStringAsFixed(1)} °C'),
+        SettingsSectionHeader(l10n.coolerHeader),
+        _row(l10n.deviceCurrentTemperature,
+            s.ccdTemperature == null ? '—' : '${l10n.decimal(s.ccdTemperature!, 1)} °C'),
         if (s.coolerPowerPct != null)
-          _row('Cooler power', '${s.coolerPowerPct!.toStringAsFixed(0)} %'),
+          _row(l10n.coolerPower, '${s.coolerPowerPct!.toStringAsFixed(0)} %'),
         if (s.coolerOn && s.coolerSetpointC != null)
-          _row('Cooling to', '${s.coolerSetpointC!.toStringAsFixed(1)} °C'),
+          _row(l10n.coolerCoolingTo, '${l10n.decimal(s.coolerSetpointC!, 1)} °C'),
         // Cooler on/off.
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Row(
             children: [
-              const Expanded(child: Text('Cooler')),
-              Switch(value: s.coolerOn, onChanged: (v) => _setCooler(v)),
+              Expanded(child: Text(l10n.deviceCooler)),
+              Switch(value: s.coolerSwitchedOn, onChanged: (v) => _setCooler(v)),
             ],
           ),
         ),
@@ -204,9 +201,9 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
             padding: const EdgeInsets.only(top: 8, bottom: 4),
             child: Row(
               children: [
-                const Text(
-                  'Target temperature (°C)',
-                  style: TextStyle(
+                Text(
+                  l10n.coolerTargetLabel,
+                  style: const TextStyle(
                     fontSize: 12,
                     color: AraColors.textSecondary,
                   ),
@@ -244,21 +241,17 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
                     signed: true,
                     decimal: true,
                   ),
-                  inputFormatters: [
-                    FilteringTextInputFormatter.allow(
-                      RegExp(r'^-?[0-9]*\.?[0-9]*$'),
-                    ),
-                  ],
-                  decoration: const InputDecoration(
+                  inputFormatters: NumberInput.signedDecimal,
+                  decoration: InputDecoration(
                     isDense: true,
-                    labelText: 'Custom (°C)',
+                    labelText: l10n.coolerCustom,
                   ),
                 ),
               ),
               const SizedBox(width: 8),
               OutlinedButton(
                 onPressed: () => _setCustomTarget(),
-                child: const Text('Set'),
+                child: Text(l10n.coolerSet),
               ),
             ],
           ),
@@ -291,9 +284,9 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
   }
 
   Future<void> _setCustomTarget() async {
-    final t = double.tryParse(_target.text.trim());
+    final t = context.l10n.readNumber(_target.text);
     if (t == null) {
-      _toast('Enter a target temperature.');
+      _toast(context.l10n.coolerEnterTarget);
       return;
     }
     await _setTarget(t);
@@ -308,10 +301,10 @@ class _CoolerControlsState extends ConsumerState<CoolerControls> {
     try {
       final ok = await action();
       if (!ok) {
-        _toast('Another action is still in progress.');
+        _toast(l10n.filterDropdownBusy);
       }
     } catch (e) {
-      _toast("Couldn't change that: ${failureReason(l10n, e)}");
+      _toast('${l10n.errorCouldnt(l10n.actionChangeThat)}: ${failureReason(l10n, e)}');
     }
   }
 

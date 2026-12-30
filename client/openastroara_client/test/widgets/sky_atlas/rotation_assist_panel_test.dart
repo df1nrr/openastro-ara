@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/rotation_assist.dart';
@@ -119,6 +119,20 @@ void main() {
     await tester.tap(find.byKey(const Key('rotation-assist-start')));
     await tester.pump();
     expect(stub.starts, [(pa: 120.0, exposure: 1.5, mode: 'loop', bin: null)]);
+  });
+
+  testWidgets('three decimals behind a comma are no thousands of seconds', (
+    tester,
+  ) async {
+    final (stub, _) = await _pump(tester, idleWithDefault);
+    await tester.enterText(
+      find.byKey(const Key('rotation-assist-exposure')),
+      '2,500',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('rotation-assist-start')));
+    await tester.pump();
+    expect(stub.starts, [(pa: 120.0, exposure: 2.5, mode: 'loop', bin: null)]);
   });
 
   testWidgets('Single mode offers Take frame and sends single', (tester) async {

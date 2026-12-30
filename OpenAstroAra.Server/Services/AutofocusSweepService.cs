@@ -16,13 +16,15 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenAstroAra.Core.Enums;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Image.ImageAnalysis;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem.Autofocus;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Contracts.WsEvents;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -45,7 +47,8 @@ namespace OpenAstroAra.Server.Services;
 ///  * A probe with fewer than <see cref="MinStarsPerProbe"/> stars is dropped; fewer than half the
 ///    probes surviving, a failed capture, or an unusable fit FAILS the sweep — a fabricated focus
 ///    position quietly ruins every subsequent frame. A curve still falling at one edge re-centres
-///    there and sweeps again (up to <c>MaxSweepRecentres</c>) instead of extrapolating.
+///    there and sweeps again (up to <c>MaxSweepRecentres</c>) instead of extrapolating. A sweep whose best
+///    binned reading is still far out of focus never counts, whatever its fit says (AutofocusSweepService.FarOut.cs).
 ///  * On failure, the starting position is restored when the profile's
 ///    <c>RestorePositionOnFailure</c> is set (best-effort; restore errors are logged, the sweep
 ///    still reports failure).
@@ -79,14 +82,14 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
         settings.Steps >= 1 ? settings.Steps * 2 + 1 : 1;
 
     private readonly IProfileStore _profiles;
-    private readonly IFocuserMediator _focuser;
+    private readonly IFocuserPort _focuser;
     private readonly IAnalysisFrameSource _frames;
     private readonly Func<AnalysisFrame, CancellationToken, StarDetectionResult> _metric;
     // Null disables the coarse pass (tests that inject only the fine metric exercise the sweep alone).
     private readonly Func<AnalysisFrame, CancellationToken, double>? _coarseMetric;
     private readonly ILogger<AutofocusSweepService> _logger;
     private readonly ImageHistoryService? _history;
-    private readonly IFilterWheelMediator? _filterWheel;
+    private readonly IFilterWheelRole? _filterWheel;
     // §59.10 — optional surfacing of the collimation verdict (both nullable, guarded per-use like the
     // Safety precedent): a WS event for every confident read, a user notification only for the actionable
     // Slight/Significant bands. Absent in tests that don't exercise surfacing.
@@ -106,12 +109,12 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
 
     public AutofocusSweepService(
             IProfileStore profiles,
-            IFocuserMediator focuser,
+            IFocuserPort focuser,
             IAnalysisFrameSource frames,
             ILogger<AutofocusSweepService>? logger = null,
             Func<AnalysisFrame, CancellationToken, StarDetectionResult>? metric = null,
             ImageHistoryService? history = null,
-            IFilterWheelMediator? filterWheel = null,
+            IFilterWheelRole? filterWheel = null,
             IWsBroadcaster? ws = null,
             INotificationService? notifications = null,
             Func<AnalysisFrame, CancellationToken, double>? coarseMetric = null,
@@ -223,6 +226,10 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     /// <inheritdoc/>
     public AutofocusFailure? LastFailure => _lastFailure;
 
+    /// <inheritdoc/>
+    public FocusPlace? CurrentFocus =>
+        _focuser.GetPosition() is int position ? new FocusPlace(position, CurrentFilterName()) : null;
+
     private async Task<bool> RunGatedAsync(IProgress<ApplicationStatus> progress, CancellationToken token) {
         _lastFailure = null;
         // The run's own cancellation source, linked to the caller's token: the §59.12 Smart Focus pane cancels a
@@ -233,13 +240,15 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
         // Sweep and Smart Focus land every probe from a direction of their own choosing; the service's backlash overshoot would fight it.
         using var backlashOff = FocuserBacklash.Suppress();
         var settings = _profiles.GetAutofocusSettings();
-        var startInfo = _focuser.GetInfo();
-        var startPosition = startInfo?.Position ?? 0;
+        _exposure = settings.ExposureSeconds;
+        _climbOver = false;
+        _restoreLanding = null;
+        var startPosition = _focuser.GetPosition();
         var started = DateTimeOffset.UtcNow;
         var smartMode = _profiles.GetFocusCalibration() is not null;
         _tracker?.Begin(
             smartMode ? "smart" : "classic",
-            startPosition, smartMode ? SmartMaxShots : ProbeCount(settings), CurrentFilterName(), startInfo?.Temperature, runCts);
+            startPosition, smartMode ? SmartMaxShots : ProbeCount(settings), CurrentFilterName(), _focuser.GetReading().Temperature, runCts);
         try {
             // §59.1 mode routing: Smart when the profile carries a usable calibration, Classic otherwise
             // and as the §59.11 safety net. true = Smart succeeded; false = Smart ran and fell back
@@ -275,11 +284,12 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
         if (settings.Steps < 1 || settings.StepSize < 1) {
             return await RejectAsync($"invalid sweep configuration (Steps={settings.Steps}, StepSize={settings.StepSize})").ConfigureAwait(false);
         }
-        var info = _focuser.GetInfo();
-        if (info is not { Connected: true }) {
+        if (!_focuser.GetReading().Connected) {
             return await RejectAsync("focuser is not connected").ConfigureAwait(false);
         }
-        var startPosition = info.Position;
+        if (_focuser.GetPosition() is not int startPosition) {
+            return await RejectAsync("the focuser does not say where it is").ConfigureAwait(false);
+        }
         var restoreOnFailure = settings.RestorePositionOnFailure;
         // §59.8 — the step size this run sweeps with (auto: measured V width → CFZ seed → the stored value as the
         // wide first sweep; manual: the stored value). Everything below — coarse half-width, probe spacing, the
@@ -306,9 +316,12 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 return await FailAsync($"the sweep (±{settings.Steps} × {settings.StepSize} = {span} steps) is wider than the focuser's travel [{travel.Min}, {travel.Max}] — {fix}",
                     restoreOnFailure, startPosition).ConfigureAwait(false);
             }
-            // The overshoot every landing from above uses (one step, or 1.5× a measured backlash), read once.
+            // The overshoot the travel clamp keeps room for (one step, or 1.5× a measured backlash), and the one every
+            // landing from above uses, stopped at the top of the travel. Read once.
             var approach = ApproachOvershoot(settings);
-            var coarse = await CoarseCentreAsync(settings, startPosition, travel, progress, token).ConfigureAwait(false);
+            var landing = new Landing(SweepOvershoot(settings), travel);
+            _restoreLanding = landing;
+            var coarse = await CoarseCentreAsync(settings, startPosition, landing, progress, token).ConfigureAwait(false);
             if (coarse is not int coarseCentre) {
                 // CoarseCentreAsync logged the reason and left it in _lastCoarseFailure for the run record.
                 return await FailAsync(_lastCoarseFailure ?? "coarse search found no measurable focus", restoreOnFailure, startPosition, alreadyLogged: true).ConfigureAwait(false);
@@ -317,9 +330,9 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
             var centre = ClampSweepCentre(coarseCentre, settings, travel, approach);
             var points = new List<FocusPoint>(ProbeCount(settings));
             // §59.10 — retain each probe's (position, detected stars) for the end-of-sweep collimation read.
-            // At completion we feed the evaluator the single MOST-DEFOCUSED probe's stars (widest, best-resolved
-            // donuts, each near-centre star once) rather than the union across steps, which would double-count
-            // the same physical star and inflate the independent-star confidence.
+            // At completion the evaluator reads one probe at a time, those above focus first, from the outside
+            // inward, rather than the union across steps, which would double-count the same physical star and
+            // inflate the independent-star confidence.
             var probeStars = new List<(int Position, IReadOnlyList<DetectedStar> Stars)>(ProbeCount(settings));
             // §59.2 — every probe also yields a labelled (position, feature-vector) calibration sample for
             // free: the sweep IS the Smart Focus calibration pass (§59.15 "calibration piggybacks on Classic").
@@ -327,6 +340,7 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
             int frameWidth = 0, frameHeight = 0;
             var totalProbes = ProbeCount(settings);
             FocusCurveFitResult? fit = null;
+            double? inFocusBinned = null;
             for (var attempt = 0; ; attempt++) {
                 points.Clear();
                 probeStars.Clear();
@@ -334,6 +348,7 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 var tooDefocused = 0;
                 // Binned HFR per kept point (NaN where none was measured), for the end-of-sweep veto below.
                 var pointBinned = new List<double>(totalProbes);
+                var binnedReadings = new List<(int Position, double Binned)>(totalProbes);
                 _tracker?.BeginSweepAttempt();
                 // Outermost-first, stepping DOWN through every position: one approach direction means
                 // backlash biases every sample identically instead of splitting the curve in two.
@@ -345,7 +360,7 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 // enter the sweep moving down.
                 // Clamped: on a travel that holds the probes but not the overshoot above them, ClampSweepCentre
                 // can only keep the bottom probe inside it, and a focuser refuses a move past its MaxStep.
-                await _focuser.MoveFocuser((int)Math.Min((long)top + approach, travel.Max), token).ConfigureAwait(false);
+                await _focuser.MoveToAsync((int)Math.Min((long)top + landing.Approach, travel.Max), token).ConfigureAwait(false);
                 for (var i = 0; i <= settings.Steps * 2; i++) {
                     token.ThrowIfCancellationRequested();
                     var position = top - i * settings.StepSize;
@@ -358,8 +373,8 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                         MaxProgress = totalProbes,
                         ProgressType = ApplicationStatus.StatusProgressType.ValueOfMaxValue,
                     });
-                    var reached = await _focuser.MoveFocuser(position, token).ConfigureAwait(false);
-                    var frame = await _frames.CaptureForAnalysisAsync(settings.ExposureSeconds, settings.Binning, token).ConfigureAwait(false);
+                    var reached = await _focuser.MoveAndReadAsync(position, token).ConfigureAwait(false);
+                    var frame = await _frames.CaptureForAnalysisAsync(_exposure, settings.Binning, token).ConfigureAwait(false);
                     var result = _metric(frame, token);
                     var hfr = result.AverageHFR;
                     var stars = result.DetectedStars;
@@ -384,12 +399,13 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                     // A kept probe's feature vector (the calibration sample) also gives the run record its
                     // rim-vs-core asymmetry, the per-probe side signal the pane shows (#1139).
                     var features = kept ? FocusFeatureExtractor.Extract(result) : null;
-                    await RecordProbeAsync("fine", reached, hfr, stars, kept, totalProbes, kept ? frame : null, features?.MedianRimCoreAsymmetry).ConfigureAwait(false);
+                    await RecordProbeAsync("fine", reached, hfr, stars, kept, totalProbes, frame, features?.MedianRimCoreAsymmetry).ConfigureAwait(false);
                     if (!kept) {
                         continue;
                     }
                     points.Add(new FocusPoint(reached, hfr, stars));
                     pointBinned.Add(probeBinned);
+                    binnedReadings.Add((reached, probeBinned));
                     probeStars.Add((reached, result.StarList));
                     probeFeatures.Add((reached, features!));
                     frameWidth = frame.Width;
@@ -414,7 +430,7 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 var nearFocusProbes = totalProbes - tooDefocused;
                 var minTrustworthy = Math.Max(FocusCurveFit.MinPoints, (nearFocusProbes + 1) / 2);
                 if (points.Count < minTrustworthy) {
-                    return await FailAsync($"only {points.Count} of {nearFocusProbes} probes near focus had measurable stars (need {minTrustworthy}; {tooDefocused} more were too defocused to measure) — clouds, a slew smear, or focus far outside the sweep",
+                    return await FailAsync($"only {points.Count} of {nearFocusProbes} probes near focus had measurable stars (need {minTrustworthy}; {tooDefocused} more were too defocused to measure) — check for clouds or a cover, then run autofocus again",
                         restoreOnFailure, startPosition).ConfigureAwait(false);
                 }
 
@@ -430,8 +446,48 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 if (fit is not null) {
                     await RecordFitAsync(fit, fitPoints).ConfigureAwait(false);
                 }
-                if (fit is { IsUsable: true, WithinSampledRange: true } && fit.RSquared >= MinFitRSquared) {
+                // Decided once, by the sharpest probe: the blurred ones at the ends of the same sweep find fewer stars.
+                var sharpest = SharpestProbe(fitPoints);
+                var crowded = Crowded(sharpest.StarCount, frameWidth, frameHeight);
+                if (crowded) {
+                    LogCrowdedField(sharpest.StarCount, sharpest.Position);
+                }
+                var missed = crowded ? null : StillOutOfFocus(binnedReadings, FarOutLimit(sharpest.Hfr));
+                if (missed is { Far: false } atStop && ClampSweepCentre(atStop.Position, settings, travel, approach) == centre) {
+                    // The focuser's travel ends there: no sweep can look further, so the fit decides.
+                    missed = null;
+                }
+                if (missed is null && fit is { IsUsable: true, WithinSampledRange: true } && fit.RSquared >= MinFitRSquared
+                        && !FitOnBlurredProbe(fit, fitPoints, binnedReadings, settings.StepSize)) {
+                    inFocusBinned = InFocusBinned(binnedReadings, fit.BestPosition, settings.StepSize);
                     break;
+                }
+                if (missed is { } m) {
+                    LogSweepMissedFocus(bestBinned, m.Position, m.Far ? "far out of focus" : "still falling at the edge of the sweep");
+                    string? searchFailed = null;
+                    if (attempt < MaxSweepRecentres) {
+                        // Far out a sweep moved over by its own half-width would mostly read more of the same blur, so
+                        // the coarse search goes on from the best position instead.
+                        if (m.Far) {
+                            _tracker?.SetPhase("coarse");
+                        }
+                        var onward = m.Far
+                            ? await CoarseCentreAsync(settings, m.Position, landing, progress, token).ConfigureAwait(false)
+                            : m.Position;
+                        if (onward is int next && ClampSweepCentre(next, settings, travel, approach) is var followed && followed != centre) {
+                            LogSweepRecentred(followed, attempt + 1);
+                            centre = followed;
+                            continue;
+                        }
+                        searchFailed = onward is null ? _lastCoarseFailure : null;
+                    }
+                    var stopped = AtTravelLimit(m.Position, travel, approach);
+                    if (!stopped && searchFailed is not null) {
+                        // What stopped the search says more than the blur of the sweep before it: clouds, for one.
+                        return await FailAsync(searchFailed, restoreOnFailure, startPosition, alreadyLogged: true).ConfigureAwait(false);
+                    }
+                    return await FailAsync(OutOfFocusReason(m, centre, settings, stopped), restoreOnFailure, startPosition,
+                        atFocuserLimit: stopped).ConfigureAwait(false);
                 }
                 // The curve still falls toward one edge: focus lies just beyond the sampled range.
                 // Re-centre on that edge and sweep again rather than give up. Judged on the probes the fit
@@ -446,25 +502,25 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 // probes on the flat and the fit fails, and a failed run stores nothing, so it would stay stuck.
                 // Re-sweep at the step the probes themselves measure, centred on the sharpest probe.
                 if (attempt < MaxSweepRecentres && stepSource != "manual" && MeasuredHalfWidth(fitPoints) is double measuredWidth) {
-                    var resized = Math.Clamp((int)Math.Round(HalfWidthSweepFactor * measuredWidth / settings.Steps), MinAutoStepSize, MaxAutoStepSize);
+                    var resized = StepSizeFor(measuredWidth, settings.Steps);
                     if (resized < settings.StepSize * 3 / 4) {
-                        var sharpestAt = 0;
-                        for (var k = 1; k < fitPoints.Count; k++) {
-                            if (fitPoints[k].Hfr < fitPoints[sharpestAt].Hfr) {
-                                sharpestAt = k;
-                            }
-                        }
                         LogStepResized(settings.StepSize, resized, measuredWidth, attempt + 1);
                         settings = settings with { StepSize = resized };
                         _tracker?.SetStepSize(resized, "measured");
-                        centre = ClampSweepCentre((int)Math.Round(fitPoints[sharpestAt].Position), settings, travel, approach);
+                        centre = ClampSweepCentre((int)Math.Round(SharpestProbe(fitPoints).Position), settings, travel, approach);
                         continue;
                     }
                 }
-                return await FailAsync(fit is null
-                    ? "curve fit produced no result"
-                    : $"curve fit unusable (usable={fit.IsUsable}, inRange={fit.WithinSampledRange}, R²={fit.RSquared:0.###}, need ≥ {MinFitRSquared}) — widen the sweep or re-centre focus manually",
-                    restoreOnFailure, startPosition, atFocuserLimit: AtTravelLimit(EdgeMinimum(fitPoints), travel, approach)).ConfigureAwait(false);
+                // The whole V bottom can sit in the outer half of the sweep with too little of the far side to fit.
+                if (attempt < MaxSweepRecentres && OffCentreMinimum(fitPoints, binnedReadings, centre, settings.Steps * settings.StepSize) is int offCentre
+                        && ClampSweepCentre(offCentre, settings, travel, approach) is var moved && moved != centre) {
+                    LogSweepRecentred(moved, attempt + 1);
+                    centre = moved;
+                    continue;
+                }
+                LogFitUnusable(fit?.IsUsable ?? false, fit?.WithinSampledRange ?? false, fit?.RSquared ?? double.NaN, MinFitRSquared);
+                var (why, atLimit) = NoFitReason(fitPoints, binnedReadings, centre, settings, stepSource, travel, approach);
+                return await FailAsync(why, restoreOnFailure, startPosition, atFocuserLimit: atLimit).ConfigureAwait(false);
             }
 
             var best = (int)Math.Round(fit.BestPosition);
@@ -474,20 +530,21 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
             // final move matches the backlash baked into every sample. Unconditional: the sweep
             // ends at the bottom, so even a best at (or rounding to) the top edge needs the
             // overshoot — a direct move there would be upward, i.e. backlash-inconsistent.
-            // The overshoot clears the backlash a previous calibration measured (ApproachOvershoot).
-            var final = await LandFromAboveAsync(best, new Landing(approach, travel), token).ConfigureAwait(false);
+            // The overshoot clears the focuser's play (SweepOvershoot).
+            var final = await LandAndReadAsync(best, landing, token).ConfigureAwait(false);
             LogSweepComplete(final, fit.PredictedHfr, fit.RSquared, fit.Method);
             // §59.12 — one confirmation frame AT best focus: the measured in-focus HFR (not the fit's
             // prediction) and the picture of the focused field the Smart Focus pane shows. Best-effort.
             var (finalHfr, finalStars) = await ConfirmFocusQuietlyAsync(settings, final, token).ConfigureAwait(false);
             // §59.7 (#1139) — the backlash probe rides on the calibrating sweep: three more frames, ending
             // back on best from above. Needs the measured baseline; without one there is nothing to compare to.
-            var backlash = finalHfr is double baseline
-                ? await MeasureBacklashQuietlyAsync(settings, fit, final, baseline, travel, token).ConfigureAwait(false)
+            // Not during an imaging run that already knows the answer (BacklashProbeNeeded).
+            var backlash = finalHfr is double baseline && BacklashProbeNeeded()
+                ? await MeasureBacklashQuietlyAsync(settings, fit, final, baseline, landing, token).ConfigureAwait(false)
                 : new BacklashMeasurement(null, false);
-            await EvaluateCollimationQuietlyAsync(probeStars, fit.BestPosition, frameWidth, frameHeight).ConfigureAwait(false);
+            await EvaluateCollimationQuietlyAsync(settings, probeStars, fit.BestPosition, frameWidth, frameHeight).ConfigureAwait(false);
             RecordAutofocusQuietly();
-            RecordCalibrationQuietly(probeFeatures, fit, points, finalHfr, backlash);
+            RecordCalibrationQuietly(probeFeatures, fit, points, finalHfr, backlash, inFocusBinned);
             await RecordCompletedAsync("classic", final, finalHfr ?? fit.PredictedHfr, finalStars, started, _tracker?.Snapshot().Probes.Count ?? points.Count, backlash).ConfigureAwait(false);
             return true;
         } catch (OperationCanceledException) {
@@ -508,11 +565,14 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     // happens; the sweep boundary reports it). Guarded by the sweep gate — one run at a time.
     private string? _lastCoarseFailure;
 
+    // How a failed or cancelled run goes back to its start; null before the run has read the focuser's travel.
+    private Landing? _restoreLanding;
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "A filter-wheel info read is cosmetic for the run record; a device fault here must not stop the sweep.")]
     private string? CurrentFilterName() {
         try {
-            return _filterWheel?.GetInfo()?.SelectedFilter?.Name;
+            return _filterWheel?.GetReading().Filter?.Name;
         } catch (Exception) {
             return null;
         }
@@ -557,14 +617,16 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
         return PublishAutofocusEventAsync(WsEventCatalog.AutofocusFailed, payload);
     }
 
-    /// <summary>One probe into the run record + the §59.15 <c>step_complete</c> event; a kept fine probe's
-    /// frame is rendered as the run's current picture. Smart shots record but don't publish here (they
+    /// <summary>One probe into the run record + the §59.15 <c>step_complete</c> event; its
+    /// <paramref name="frame"/>, when given, is rendered as the run's current picture. The picture carries the
+    /// HFR only of a kept fine or Smart probe: a dropped one measured nothing to trust, and a coarse one is
+    /// measured on the binned frame, another scale. Smart shots record but don't publish here (they
     /// have their own <c>shot_complete</c>).</summary>
     private async Task RecordProbeAsync(string phase, int position, double hfr, int stars, bool kept, int totalSteps, AnalysisFrame? frame,
             double? asymmetry = null) {
         var probe = _tracker?.AddProbe(phase, position, hfr, stars, kept, asymmetry);
         if (frame is not null) {
-            RenderFrameQuietly(frame, position, hfr);
+            RenderFrameQuietly(frame, position, kept && phase != "coarse" ? hfr : double.NaN);
         }
         if (phase == "smart") {
             return;
@@ -625,7 +687,7 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     private async Task<(double? Hfr, int? Stars)> ConfirmFocusQuietlyAsync(AutofocusSettingsDto settings, int position, CancellationToken token) {
         try {
             _tracker?.SetPhase("confirming");
-            var frame = await _frames.CaptureForAnalysisAsync(settings.ExposureSeconds, settings.Binning, token).ConfigureAwait(false);
+            var frame = await _frames.CaptureForAnalysisAsync(_exposure, settings.Binning, token).ConfigureAwait(false);
             var result = _metric(frame, token);
             var hfr = result.AverageHFR;
             var measurable = result.DetectedStars >= MinStarsPerProbe && hfr > 0 && double.IsFinite(hfr) && !result.NoiseFlooded;
@@ -673,8 +735,8 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
         if (_history is null) return;
         try {
             _history.RecordAutofocus(
-                _focuser.GetInfo()?.Temperature ?? double.NaN,
-                _filterWheel?.GetInfo()?.SelectedFilter?.Name);
+                _focuser.GetReading().Temperature ?? double.NaN,
+                _filterWheel?.GetReading().Filter?.Name);
         } catch (Exception ex) {
             LogHistoryRecordFailed(ex);
         }
@@ -690,7 +752,8 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Post-success bookkeeping boundary: the calibration write touches device info + the profile store; the sweep already succeeded and must be reported as such. CA1031's log-and-recover boundary applies.")]
     private void RecordCalibrationQuietly(List<(int Position, FocusFeatureVector Features)> probeFeatures,
-            FocusCurveFitResult fit, IReadOnlyList<FocusPoint> points, double? measuredInFocusHfr = null, BacklashMeasurement? backlash = null) {
+            FocusCurveFitResult fit, IReadOnlyList<FocusPoint> points, double? measuredInFocusHfr = null, BacklashMeasurement? backlash = null,
+            double? inFocusBinned = null) {
         try {
             // Gate on the ROUND-TRIPPED wire shape — Build validates exactly what a later session will
             // reload, so a DTO-bridge regression can never store samples the load path can't use.
@@ -706,11 +769,7 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 return;
             }
 
-            // NaN (focuser has no temperature probe) is unrepresentable in JSON — store null instead.
-            double? temperature = _focuser.GetInfo()?.Temperature;
-            if (temperature is { } t && !double.IsFinite(t)) {
-                temperature = null;
-            }
+            var temperature = _focuser.GetReading().Temperature; // null: the focuser has no temperature probe
 
             // §59.8 — the V's half-width rides along: the next automatic sweep is sized from it.
             double min = double.PositiveInfinity, max = double.NegativeInfinity;
@@ -730,58 +789,62 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 LogCurveHalfWidth(hw);
             }
 
+            var (backlashSteps, backlashVerified) = BacklashToStore(_profiles.GetFocusCalibration(), backlash);
             _profiles.PutFocusCalibration(new FocusCalibrationDto(
                 Samples: dtos,
                 CalibratedUtc: DateTimeOffset.UtcNow,
                 FocuserTemperatureC: temperature,
-                Filter: _filterWheel?.GetInfo()?.SelectedFilter?.Name,
+                Filter: _filterWheel?.GetReading().Filter?.Name,
                 CurveHalfWidthSteps: halfWidth is { } w ? Math.Round(w, 1) : null,
                 // The MEASURED in-focus HFR (the confirmation frame), not the fit's minimum: Smart Focus
                 // judges "already in focus" against it.
                 InFocusHfr: measuredInFocusHfr is { } measured && double.IsFinite(measured) && measured > 0
                     ? Math.Round(measured, 4)
                     : Math.Round(fit.PredictedHfr, 4),
-                // §59.7 — the probe's upward backlash (null when it could not measure).
-                BacklashUpSteps: backlash?.UpSteps,
-                BacklashVerified: backlash is { UpSteps: not null } b ? b.Verified : null));
+                // §59.7 — the probe's upward backlash, or the verified one it did not improve on.
+                BacklashUpSteps: backlashSteps,
+                BacklashVerified: backlashVerified,
+                // What "in focus" reads on the binned frame, for the far-out-of-focus limit of the next runs.
+                InFocusBinnedHfr: inFocusBinned is { } binned ? Math.Round(binned, 2) : null));
             LogCalibrationRecorded(dtos.Count);
         } catch (Exception ex) {
             LogCalibrationRecordFailed(ex);
         }
     }
 
-    // §59.10 collimation health — a free byproduct of the completed sweep. The MOST-DEFOCUSED probe's donut
-    // stars (widest, best-resolved obstruction shadow) vector-average (in CollimationEvaluator) into a
-    // decentering verdict; a refractor / in-focus field yields no donut stars → Insufficient, silently skipped.
-    // A confident read is logged + broadcast as a WS event; the actionable Slight/Significant bands also post a
-    // user notification. Post-success + best-effort: a diagnostic read must never turn a completed autofocus
-    // into a failure.
+    // §59.10 collimation health — a free byproduct of the completed sweep. One probe's donut stars vector-average
+    // (in CollimationEvaluator) into a decentering verdict; an in-focus field yields no donut stars → Insufficient,
+    // silently skipped, and a refractor has no obstruction to be off centre. A confident read is logged + broadcast
+    // as a WS event; the actionable Slight/Significant bands also post a user notification. Post-success +
+    // best-effort: a diagnostic read must never turn a completed autofocus into a failure.
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Post-success diagnostic boundary: the §59.10 collimation read runs after a successful sweep and must never fail it; any fault is logged and swallowed. CA1031's log-and-recover boundary applies.")]
     private async Task EvaluateCollimationQuietlyAsync(
+            AutofocusSettingsDto settings,
             IReadOnlyList<(int Position, IReadOnlyList<DetectedStar> Stars)> probeStars,
             double bestPosition, int width, int height) {
         try {
-            // Pick the probe furthest from the fitted best focus — the widest donut with the deepest, best-
-            // resolved obstruction shadow, and each near-centre star counted once (no cross-step double-count).
-            IReadOnlyList<DetectedStar> stars = Array.Empty<DetectedStar>();
-            double maxDist = -1;
-            foreach (var (position, list) in probeStars) {
-                double dist = Math.Abs(position - bestPosition);
-                if (dist > maxDist) {
-                    maxDist = dist;
-                    stars = list;
-                }
+            if (FocusFeatureProfile.Parse(settings.TelescopeType) == TelescopeType.Refractor) {
+                return;
             }
-
-            var verdict = CollimationEvaluator.Evaluate(stars, width, height);
+            // One probe at a time, each near-centre star counted once. The furthest from focus first: the widest
+            // donut with the best-resolved shadow; it can be too faint to tell, and then the next one in is read.
+            // The probes above focus come before those below, because the shadow changes sides when the focuser
+            // crosses focus: the direction must mean the same after every run.
+            var outwardIn = probeStars.OrderByDescending(p => p.Position > bestPosition)
+                .ThenByDescending(p => Math.Abs(p.Position - bestPosition));
+            var reads = outwardIn.Select(p => (p.Position, Verdict: CollimationEvaluator.Evaluate(p.Stars, width, height))).ToList();
+            // Rings that are brighter on one side in any picture can come from a tilted mirror: then only an alarm counts,
+            // and a picture that looks good does not take that back.
+            var least = reads.Exists(r => r.Verdict.Lopsided) ? CollimationSeverity.Slight : CollimationSeverity.Good;
+            var (at, verdict) = reads.Find(r => r.Verdict.Severity >= least);
             if (verdict.Severity == CollimationSeverity.Insufficient) {
-                return; // no confident read (refractor, in-focus, or too few near-centre donut stars)
+                return; // no confident read (in-focus, too few near-centre donut stars, stars that do not agree, or lopsided rings)
             }
-            LogCollimation(verdict.Severity, verdict.OffsetPercent, verdict.DirectionDegrees, verdict.StarsUsed);
-            await PublishCollimationAsync(verdict).ConfigureAwait(false);
+            LogCollimation(verdict.Severity, verdict.AtLeast ? "at least " : string.Empty, verdict.OffsetPercent, verdict.DirectionDegrees, verdict.StarsUsed);
+            await PublishCollimationAsync(verdict, at).ConfigureAwait(false);
             if (verdict.Severity is CollimationSeverity.Slight or CollimationSeverity.Significant) {
-                await NotifyCollimationAsync(verdict).ConfigureAwait(false);
+                await NotifyCollimationAsync(verdict, at).ConfigureAwait(false);
             }
         } catch (Exception ex) {
             LogCollimationFailed(ex);
@@ -792,7 +855,7 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     // JsonElement construction (ToJsonString → Parse) per the GuiderService/SafetyReactionService precedent.
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "WS publish is best-effort; a broadcaster fault must never abort the post-success collimation read. Log-and-recover boundary.")]
-    private async Task PublishCollimationAsync(CollimationVerdict verdict) {
+    private async Task PublishCollimationAsync(CollimationVerdict verdict, int focuserPosition) {
         if (_ws is null) {
             return;
         }
@@ -802,6 +865,8 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
                 ["offset_percent"] = Math.Round(verdict.OffsetPercent, 2),
                 ["direction_degrees"] = Math.Round(verdict.DirectionDegrees, 1),
                 ["stars_used"] = verdict.StarsUsed,
+                ["focuser_position"] = focuserPosition,
+                ["at_least"] = verdict.AtLeast,
             };
             using var doc = JsonDocument.Parse(payload.ToJsonString());
             await _ws.PublishAsync(WsEventCatalog.AutofocusCollimationVerdict, doc.RootElement.Clone(), CancellationToken.None).ConfigureAwait(false);
@@ -810,25 +875,41 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
         }
     }
 
+    // The hour on the clock face of the picture. From the angle as it is published and rounded like the client does
+    // (CollimationVerdict.clockHour), so that the notification and the card name the same hour.
+    internal static int ClockHour(double directionDegrees) {
+        var degrees = ((Math.Round(directionDegrees, 1) % 360) + 360) % 360;
+        var hour = ((int)Math.Round(degrees / 30, MidpointRounding.AwayFromZero) + 3) % 12;
+        return hour == 0 ? 12 : hour;
+    }
+
     // Only the actionable bands notify the user (§59.10): Slight → a warning, Significant → critical with the
-    // "collimate before continuing" recommendation. The eyepiece-referenced clock-position direction is a later
-    // slice (it needs the optical train's mirror flips), so the message reports magnitude, not a clock face.
+    // "collimate before continuing" recommendation. The clock face is that of the picture, and the picture is named:
+    // the eyepiece view would need the optical train's mirror flips. A size that is a lower limit is said as "at least",
+    // and "slight" then as what it is: the least it can be.
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Notification store faults must never mask the completed sweep. Log-and-recover boundary.")]
-    private async Task NotifyCollimationAsync(CollimationVerdict verdict) {
+    private async Task NotifyCollimationAsync(CollimationVerdict verdict, int focuserPosition) {
         if (_notifications is null) {
             return;
         }
         try {
             bool significant = verdict.Severity == CollimationSeverity.Significant;
-            var message = $"Collimation check after autofocus: the obstruction-shadow centroid is offset {verdict.OffsetPercent:0.#}% of the donut diameter, measured across {verdict.StarsUsed} donut stars."
-                + (significant ? " Recommended to collimate before continuing." : string.Empty);
+            bool canBeMoreThanSlight = verdict.AtLeast && !significant;
+            var hour = ClockHour(verdict.DirectionDegrees);
+            var message = string.Create(CultureInfo.InvariantCulture,
+                $"Collimation check after autofocus: the dark middle of the out-of-focus stars is {(verdict.AtLeast ? "at least " : string.Empty)}{verdict.OffsetPercent:0.#}% of the star's width off center, toward {hour} o'clock in the picture taken at focuser position {focuserPosition} ({verdict.StarsUsed} stars). On the other side of focus it can point the other way.")
+                + (significant ? " Recommended to collimate before continuing."
+                    : canBeMoreThanSlight ? " It can be more than slight: check the collimation before you continue."
+                    : string.Empty);
             await _notifications.CreateAsync(new NotificationDto(
                 Id: Guid.NewGuid(),
                 PostedUtc: DateTimeOffset.UtcNow,
                 Severity: significant ? NotificationSeverity.Critical : NotificationSeverity.Warning,
                 Category: NotificationCategory.Equipment,
-                Title: significant ? "Significant miscollimation detected" : "Slight miscollimation detected",
+                Title: significant ? "Significant miscollimation detected"
+                    : canBeMoreThanSlight ? "Miscollimation detected, slight or more"
+                    : "Slight miscollimation detected",
                 Message: message,
                 Read: false,
                 Dismissed: false,
@@ -846,7 +927,13 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     private async Task RestoreAsync(bool restore, int startPosition, CancellationToken ct = default) {
         if (!restore) return;
         try {
-            await _focuser.MoveFocuser(startPosition, ct).ConfigureAwait(false);
+            // From above, like every probe: a sweep ends below the start, and moved straight back up a focuser with
+            // play stops short of it while its counter reads the start.
+            if (_restoreLanding is { } landing) {
+                await LandFromAboveAsync(startPosition, landing, ct).ConfigureAwait(false);
+            } else {
+                await _focuser.MoveToAsync(startPosition, ct).ConfigureAwait(false);
+            }
             LogRestored(startPosition);
         } catch (Exception ex) {
             LogRestoreFailed(ex, startPosition);
@@ -871,6 +958,15 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     /// thin wing: dropped from the fit (never below the trustworthy minimum) so the V is fitted on the
     /// probes that measured a star field rather than a few fragments of doughnuts.</summary>
     internal const double ThinWingStarFraction = 0.1;
+
+    /// <summary>The probe with the lowest full-resolution HFR, the first of equals.</summary>
+    private static FocusPoint SharpestProbe(IReadOnlyList<FocusPoint> points) {
+        var sharpest = points[0];
+        foreach (var p in points) {
+            sharpest = p.Hfr < sharpest.Hfr ? p : sharpest;
+        }
+        return sharpest;
+    }
 
     private static double BestFinite(IReadOnlyList<double> values) {
         var best = double.PositiveInfinity;
@@ -967,6 +1063,9 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
         return kept;
     }
 
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Autofocus: curve fit unusable (usable={Usable}, inRange={InRange}, R²={RSquared:0.###}, need ≥ {Needed})")]
+    private partial void LogFitUnusable(bool usable, bool inRange, double rSquared, double needed);
+
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Autofocus: {Dropped} of {Total} probes saw too few stars to trust far from focus — fitting the V on the rest")]
     private partial void LogThinWingsDropped(int dropped, int total);
 
@@ -1006,8 +1105,8 @@ public sealed partial class AutofocusSweepService : IAutofocusExecutor, IDisposa
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning, Message = "Autofocus: failed to record the §59.2 Smart Focus calibration — the sweep still succeeded")]
     private partial void LogCalibrationRecordFailed(Exception ex);
 
-    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Autofocus collimation ({Severity}): centroid offset {OffsetPercent:0.#}% of donut diameter toward {DirectionDegrees:0.#}° in the image frame, from {StarsUsed} donut stars")]
-    private partial void LogCollimation(CollimationSeverity severity, double offsetPercent, double directionDegrees, int starsUsed);
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Autofocus collimation ({Severity}): centroid offset {AtLeast}{OffsetPercent:0.#}% of donut diameter toward {DirectionDegrees:0.#}° in the image frame, from {StarsUsed} donut stars")]
+    private partial void LogCollimation(CollimationSeverity severity, string atLeast, double offsetPercent, double directionDegrees, int starsUsed);
 
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning, Message = "Autofocus: §59.10 collimation evaluation failed on a completed sweep — the sweep still succeeded")]
     private partial void LogCollimationFailed(Exception ex);

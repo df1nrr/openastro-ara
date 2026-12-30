@@ -101,3 +101,8 @@ referred to by its slug until it is written, and numbered then.
 - [A Prompt is raised in one client state module](0021-a-prompt-is-raised-in-one-client-module.md)
 - [A Refusal is declared once](0022-a-refusal-is-declared-once.md)
 - [The Sequencer owns its equipment seam, and a missing capability refuses](0023-the-sequencer-owns-its-equipment-seam.md)
+- [Polar Align moves the mount the way NINA does, with a short list of added guards](0024-polar-align-moves-the-mount-like-nina.md)
+- [Rig Occupancy is one register in the daemon](0025-rig-occupancy-is-one-register.md)
+- [Move Admission is one module in the Telescope service](0026-move-admission-is-one-module.md)
+- [Ara is one app with two looks, and a feature works in both](0027-one-app-two-looks.md)
+- [The app talks to AlpacaBridge only to find, set up and update an SBC](0028-the-app-talks-to-alpacabridge-only-to-set-up-an-sbc.md)

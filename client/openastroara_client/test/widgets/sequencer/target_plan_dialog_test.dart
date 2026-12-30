@@ -1,5 +1,5 @@
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/state/settings/loaded_section.dart';
@@ -11,6 +11,9 @@ import 'package:openastroara/state/settings/filter_wheel_labels_state.dart';
 import 'package:openastroara/state/settings/optics_settings_state.dart';
 import 'package:openastroara/state/settings/site_settings_state.dart';
 import 'package:openastroara/widgets/sequencer/target_plan_dialog.dart';
+import '../../support/imaging_sections.dart';
+import '../../support/settings_values.dart';
+import '../../support/sub_length_rig.dart';
 
 class _SeededOptics extends OpticsSettingsNotifier {
   _SeededOptics(this._v);
@@ -193,16 +196,28 @@ void main() {
       }
     });
 
+    testWidgets('the guide switch off gives a plan without guiding', (tester) async {
+      final choice = await open(tester, filters: shoSet, interact: (t) async {
+        final guide = find.text('Guide with OpenAstro Guider');
+        await t.ensureVisible(guide);
+        await t.pumpAndSettle();
+        await t.tap(guide);
+        await t.pumpAndSettle();
+        await t.tap(find.text('Create run'));
+      });
+      expect(choice!.guide, isFalse);
+    });
+
     testWidgets('#1140 P2 a fitted sky-model k for Hα lengthens the Hα step\'s exposure only', (tester) async {
       // A configured rig; the plan clamps the Glover floor to [30 s, 10 min] and
       // under the saturation ceiling, so pick the sky (Bortle) where the Hα floor
       // itself sets the step — then halving the measured sky rate must move it.
       List<Object> rig(int bortle) => <Object>[
-        opticsSettingsProvider.overrideWith(() => _SeededOptics(const OpticsSettings(
+        opticsSettingsProvider.overrideWith(() => _SeededOptics(const TestOpticsSettings(
             focalLengthMm: 447, reducerFactor: 1.0, sensorWidthPx: 6248, sensorHeightPx: 4176, pixelSizeUm: 3.76, apertureMm: 91))),
-        cameraElectronicsProvider.overrideWith(() => _SeededElectronics(const CameraElectronics(
+        cameraElectronicsProvider.overrideWith(() => _SeededElectronics(const TestCameraElectronics(
             readNoiseE: 0.7, fullWellE: 50000, electronsPerAdu: 0.8, quantumEfficiencyPeak: 0.8))),
-        siteSettingsProvider.overrideWith(() => _SeededSite(SiteSettings(bortleClass: bortle))),
+        siteSettingsProvider.overrideWith(() => _SeededSite(TestSiteSettings(bortleClass: bortle))),
       ];
       Future<Map<String, double>> exposures(int bortle, SkyModelCalibration? record) async {
         final choice = await open(tester, filters: shoSet, overrides: [
@@ -233,12 +248,92 @@ void main() {
       expect(fitted['OIII'], spec['OIII'], reason: 'OIII has no fitted k');
     });
 
+    // The plan the card [label] makes, and the lines on that card.
+    Future<(Map<String, double>, List<String>)> card(
+      WidgetTester tester,
+      String label,
+      List<Object> overrides,
+    ) async {
+      var lines = <String>[];
+      final choice = await open(tester, filters: shoSet, overrides: overrides, interact: (t) async {
+        final card = find.ancestor(of: find.text(label), matching: find.byType(InkWell)).first;
+        lines = [
+          for (final text in t.widgetList<Text>(
+            find.descendant(of: card, matching: find.byType(Text))))
+            text.data!,
+        ].skip(2).toList();
+        await t.ensureVisible(card);
+        await t.pumpAndSettle();
+        await t.tap(card);
+        await t.pump();
+        await t.tap(find.text('Create run'));
+      });
+      return ({for (final s in choice!.filterPlan!) s.filterName: s.exposureSeconds}, lines);
+    }
+
+    testWidgets('#1532 a long default exposure does not raise the suggested sub', (tester) async {
+      final (subs, _) = await card(tester, 'L only', [
+        ...subLengthRig(),
+        imagingDefaultsFromRig(const TestImagingDefaults(defaultExposure: Duration(seconds: 300))),
+      ]);
+      expect(subs, {'L': 30}, reason: 'a bright broadband filter needs 9 s, not the 300 s default');
+    });
+
+    testWidgets('#1532 optics missing: the default is used and the card says why', (tester) async {
+      final (subs, lines) = await card(tester, 'Narrowband · SHO', [
+        ...subLengthRig(optics: const TestOpticsSettings()),
+        imagingDefaultsFromRig(const TestImagingDefaults(defaultExposure: Duration(seconds: 120))),
+      ]);
+      expect(subs, {'Ha': 120, 'OIII': 120, 'SII': 120});
+      expect(lines, [
+        'Ha, OIII, SII: 2 min is your default exposure. Set your telescope and '
+            'camera in Settings to get a recommended length.',
+      ]);
+    });
+
+    testWidgets('#1532 no read noise: the plan chooser says once that its lengths are for a typical camera', (tester) async {
+      const why = "Suggested lengths are for a typical camera. Set your camera's "
+          'read noise in Settings for better ones.';
+      Future<void> look(CameraElectronics camera, Matcher said) async {
+        await open(tester, filters: shoSet, overrides: [
+          ...subLengthRig(electronics: camera),
+          imagingDefaultsFromRig(),
+        ], interact: (t) async {
+          expect(find.text('Ha only'), findsOneWidget, reason: 'more than one card');
+          expect(find.text(why), said);
+          await t.tap(find.text('Cancel'));
+        });
+        await tester.pumpWidget(const SizedBox());
+      }
+
+      await look(const TestCameraElectronics(fullWellE: 50000), findsOneWidget);
+      await look(subElectronics, findsNothing);
+    });
+
+    testWidgets('#1532 a clamped length is marked', (tester) async {
+      Future<(Map<String, double>, List<String>)> at(String label, int bortle) =>
+          card(tester, label, [
+            ...subLengthRig(site: TestSiteSettings(bortleClass: bortle)),
+            imagingDefaultsFromRig(),
+          ]);
+      final (short, shortLines) = await at('L only', 6);
+      expect(short, {'L': 30});
+      expect(shortLines, ["L: 30 s is Ara's shortest sub, and your sky needs less."]);
+      await tester.pumpWidget(const SizedBox());
+      final (long, longLines) = await at('Ha only', 1);
+      expect(long, {'Ha': 600});
+      expect(longLines, ["Ha: 10 min is Ara's longest sub, and a longer one would have less noise."]);
+      await tester.pumpWidget(const SizedBox());
+      final (_, none) = await at('Ha only', 6);
+      expect(none, isEmpty, reason: 'nothing to say about a length that is fine');
+    });
+
     testWidgets('camera electronics not loaded: the plan reads unset electronics, never a saved value', (tester) async {
       Future<Map<String, double>> exposures(List<Object> electronics) async {
         final choice = await open(tester, filters: shoSet, overrides: [
-          opticsSettingsProvider.overrideWith(() => _SeededOptics(const OpticsSettings(
+          opticsSettingsProvider.overrideWith(() => _SeededOptics(const TestOpticsSettings(
               focalLengthMm: 447, reducerFactor: 1.0, sensorWidthPx: 6248, sensorHeightPx: 4176, pixelSizeUm: 3.76, apertureMm: 91))),
-          siteSettingsProvider.overrideWith(() => _SeededSite(const SiteSettings(bortleClass: 5))),
+          siteSettingsProvider.overrideWith(() => _SeededSite(const TestSiteSettings(bortleClass: 5))),
           ...electronics,
         ], interact: (t) async {
           await t.tap(find.text('Narrowband · SHO'));
@@ -250,7 +345,7 @@ void main() {
       }
       final notLoaded = await exposures(const []);
       final unset = await exposures([
-        cameraElectronicsProvider.overrideWith(() => _SeededElectronics(const CameraElectronics())),
+        cameraElectronicsProvider.overrideWith(() => _SeededElectronics(const TestCameraElectronics())),
       ]);
       expect(notLoaded, unset);
     });

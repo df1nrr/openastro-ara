@@ -46,11 +46,15 @@ internal static class ProfileSectionSamples {
         ["TrackingCalibration"] = new TrackingCalibrationDto(CeilingSeconds: 45, MeasuredUtc: Now, PolarAlignErrorArcmin: 3,
             PixelScaleArcsec: 1.2, SeeingFwhmArcsec: 2.5, PriorSeconds: null, Source: "measured", Rungs: []),
         ["SkyModelCalibration"] = new SkyModelCalibrationDto(Now, 5, []),
-        ["CalibrationState"] = new CalibrationStateDto(new GuiderCalibrationEntryDto(true, Now), new GuiderCalibrationEntryDto(true, Now)),
+        ["CalibrationState"] = new CalibrationStateDto(new GuiderCalibrationEntryDto(true, Now), new GuiderCalibrationEntryDto(true, Now),
+            new GuidingTuneRecordDto(Now, "rig", 3, CameraAngle: new CameraAngleDto(10, 20, true)), new GuidingTuneRecordDto(Now, "rig", 3),
+            CameraAngle: new CameraAngleDto(35, 20, true)),
         ["EquipmentIdentity"] = new EquipmentIdentityDto(new Dictionary<string, DeviceIdentityDto> { ["camera"] = new("uid-1", "Sample cam", Now) }),
         ["SavedTargets"] = new SavedTargetsDto([new SavedTargetDto("M31", ["Andromeda"], 10.5, 41.25, "typed", Now)]),
         ["FilterFocusOffsets"] = new FilterFocusOffsetsDto([new FilterFocusOffsetDto(2, 14)]),
         ["CoolingFan"] = new CoolingFanDto("sample-switch", 2),
+        // The limits must leave out a part of the circle and the address must be one, or the write clears them.
+        ["RigSetup"] = new RigSetupDto(8, -170.5, 170.5, "sample-bridge:6800"),
     };
 
     public static object Sample(PropertyInfo section, object defaultValue) {
@@ -66,7 +70,12 @@ internal static class ProfileSectionSamples {
             var t = Nullable.GetUnderlyingType(ps[i].ParameterType) ?? ps[i].ParameterType;
             if (t == typeof(string)) { args[i] = args[i] + "-x"; nudged = true; } else if (t == typeof(int)) { args[i] = args[i] is int n ? n + 1 : 7; nudged = true; } else if (t == typeof(double)) { args[i] = args[i] is double d ? d + 1.5 : 7.5; nudged = true; } else if (t == typeof(bool)) { args[i] = args[i] is bool b ? !b : true; nudged = true; } else if (t == typeof(DateTimeOffset)) { args[i] = Now; nudged = true; }
         }
-        if (nudged) { return ctor.Invoke(args); }
+        if (nudged) {
+            var sample = ctor.Invoke(args);
+            // #1589 — "Stop before meridian" heals onto its choices on write, so its nudge is the next choice.
+            return sample is SafetyPoliciesDto safety ? safety with { MeridianPauseMin = MeridianPause.Snap(safety.MeridianPauseMin) }
+                : sample;
+        }
         throw new InvalidOperationException($"No sample for section {section.Name}: add one to ProfileSectionSamples.Hand.");
     }
 

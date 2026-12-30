@@ -100,7 +100,11 @@ public sealed class PlaceholderSequencerService : ISequencerService {
         return PlaceholderEquipmentHelpers.Accepted("sequencer.start", idempotencyKey);
     }
 
-    public Task<OperationAcceptedDto> PauseAsync(Guid id, string? idempotencyKey, CancellationToken ct) {
+    public Task<OperationAcceptedDto> PauseAsync(Guid id, string? idempotencyKey, CancellationToken ct) =>
+        PauseAsync(id, afterFrame: false, idempotencyKey, ct);
+
+    // The placeholder runs no frames, so a pause after the frame and a pause now are the same.
+    public Task<OperationAcceptedDto> PauseAsync(Guid id, bool afterFrame, string? idempotencyKey, CancellationToken ct) {
         if (_runs.TryGetValue(id, out var run) && run.State == SequenceRunState.Running) {
             run.State = SequenceRunState.Paused;
             _ = EmitAsync(WsEventCatalog.SequencePaused, id, run);
@@ -112,6 +116,10 @@ public sealed class PlaceholderSequencerService : ISequencerService {
         // Placeholder engine has no running container to skip; Accepted no-op.
         return Task.FromResult(PlaceholderEquipmentHelpers.Accepted("sequencer.skip", idempotencyKey));
     }
+
+    // The placeholder engine is never on a target.
+    public Task<OperationAcceptedDto?> SkipTargetAsync(Guid id, string? idempotencyKey, CancellationToken ct) =>
+        Task.FromResult<OperationAcceptedDto?>(null);
 
     public Task<OperationAcceptedDto> ResumeAsync(Guid id, SequenceResumeRequestDto? request, string? idempotencyKey, CancellationToken ct) {
         if (_runs.TryGetValue(id, out var run) && run.State == SequenceRunState.Paused) {
@@ -155,11 +163,17 @@ public sealed class PlaceholderSequencerService : ISequencerService {
 
     public Task<IReadOnlyList<Guid>> PauseActiveRunsAsync(bool adoptable, CancellationToken ct) => PauseActiveRunsAsync(ct);
 
+    public Task<IReadOnlyList<Guid>> PauseActiveRunsAsync(bool adoptable, bool interruptFrames, CancellationToken ct) => PauseActiveRunsAsync(ct);
+
     public Task<IReadOnlyList<Guid>> ActiveRunIdsAsync(CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Guid>>(_runs.Where(kv => SequencerService.IsAbortableRun(kv.Value.State)).Select(kv => kv.Key).ToList());
 
     public Task<IReadOnlyList<Guid>> UnfinishedRunIdsAsync(CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Guid>>(_runs.Where(kv => !SequencerService.IsTerminal(kv.Value.State)).Select(kv => kv.Key).ToList());
+
+    public bool HasUnfinishedRun => _runs.Any(kv => !SequencerService.IsTerminal(kv.Value.State));
+
+    public bool StartBeginsNothing(Guid id) => HasUnfinishedRun;
 
     public Task<IReadOnlyList<Guid>> PauseActiveRunsAsync(CancellationToken ct) {
         var paused = new List<Guid>();
@@ -201,10 +215,17 @@ public sealed class PlaceholderSequencerService : ISequencerService {
     public Task<SequenceLiveEditResult> MoveRunItemAsync(Guid id, SequenceRunItemMoveRequestDto request, string? idempotencyKey, CancellationToken ct) =>
         Task.FromResult(new SequenceLiveEditResult(SequenceLiveEditOutcome.RunNotMutable, "placeholder runs carry no editable plan tree"));
 
+    public Task<SequenceLiveEditResult> SetRunFieldsAsync(Guid id, SequenceRunFieldsRequestDto request, string? idempotencyKey, CancellationToken ct) =>
+        Task.FromResult(new SequenceLiveEditResult(SequenceLiveEditOutcome.RunNotMutable, "placeholder runs carry no editable plan tree"));
+
+    public Task HoldRunsAfterMountStopAsync(CancellationToken ct) => PauseActiveRunsAsync(ct);
+
     public Task<IReadOnlyList<Guid>> DaemonPausedRunsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
 
-    public Task<int> ResumeRunsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct) {
+    public Task<int> ResumeRunsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct) => ResumeRunsAsync(ids, bySafety: false, ct);
+
+    public Task<int> ResumeRunsAsync(IReadOnlyCollection<Guid> ids, bool bySafety, CancellationToken ct) {
         var resumed = 0;
         foreach (var id in ids) {
             ct.ThrowIfCancellationRequested();
@@ -218,7 +239,6 @@ public sealed class PlaceholderSequencerService : ISequencerService {
 
     private async Task RunWorkerAsync(Guid sequenceId, RunState run) {
         try {
-            run.State = SequenceRunState.Running;
             await EmitAsync(WsEventCatalog.SequenceStarted, sequenceId, run);
             for (var i = 0; i < run.InstructionCount; i++) {
                 if (run.Cts.IsCancellationRequested) break;
@@ -280,7 +300,8 @@ public sealed class PlaceholderSequencerService : ISequencerService {
 
     private sealed class RunState {
         public Guid RunId { get; } = Guid.NewGuid();
-        public SequenceRunState State { get; set; } = SequenceRunState.Starting;
+        // Running from the start: a worker that wrote it later could write over an Abort or a Stop that came first.
+        public SequenceRunState State { get; set; } = SequenceRunState.Running;
         public int? CurrentInstructionIndex { get; set; }
         public string? CurrentInstructionDescription { get; set; }
         public int InstructionsCompleted { get; set; }

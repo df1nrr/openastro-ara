@@ -14,10 +14,11 @@
 
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Model.Equipment;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Profile.Interfaces;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem.Autofocus;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
@@ -45,14 +46,12 @@ public sealed class FilterOffsetCalibrationService {
     private readonly IBatchJobService _jobs;
     private readonly ICameraService _camera;
     private readonly IFocuserService _focuser;
-    private readonly IFocuserMediator _focuserMediator;
+    private readonly IFocuserPort _focuserPort;
     private readonly IFilterWheelService _wheel;
-    private readonly IFilterWheelMediator _wheelMediator;
+    private readonly IFilterWheelRole _wheelRole;
     private readonly IProfileStore _profiles;
     private readonly IProfileService _profile;
-    private readonly ActiveRunSessionRegistry _runs;
-    private readonly IBahtinovFocusService _bahtinov;
-    private readonly IGuideFocusService _guideFocus;
+    private readonly RigOccupancy _occupancy;
 
     private readonly object _gate = new();
     private Run? _run;
@@ -63,27 +62,23 @@ public sealed class FilterOffsetCalibrationService {
             IBatchJobService jobs,
             ICameraService camera,
             IFocuserService focuser,
-            IFocuserMediator focuserMediator,
+            IFocuserPort focuserPort,
             IFilterWheelService wheel,
-            IFilterWheelMediator wheelMediator,
+            IFilterWheelRole wheelRole,
             IProfileStore profiles,
             IProfileService profile,
-            ActiveRunSessionRegistry runs,
-            IBahtinovFocusService bahtinov,
-            IGuideFocusService guideFocus) {
+            RigOccupancy occupancy) {
         _autofocus = autofocus;
         _tracker = tracker;
         _jobs = jobs;
         _camera = camera;
         _focuser = focuser;
-        _focuserMediator = focuserMediator;
+        _focuserPort = focuserPort;
         _wheel = wheel;
-        _wheelMediator = wheelMediator;
+        _wheelRole = wheelRole;
         _profiles = profiles;
         _profile = profile;
-        _runs = runs;
-        _bahtinov = bahtinov;
-        _guideFocus = guideFocus;
+        _occupancy = occupancy;
     }
 
     public bool IsRunning {
@@ -94,34 +89,35 @@ public sealed class FilterOffsetCalibrationService {
         }
     }
 
-    /// <summary>Start a calibration of <paramref name="positions"/> (null = the default picks). Throws
-    /// <see cref="InvalidOperationException"/> with the reason when a precondition fails (409) and
+    /// <summary>Start a calibration of <paramref name="positions"/> (null = the default picks). Throws a
+    /// <see cref="RefusalException"/> with its cause when a precondition fails (409) and
     /// <see cref="ArgumentOutOfRangeException"/> for a slot the wheel does not have (400).</summary>
     public async Task<BatchJobDto> StartAsync(IReadOnlyList<int>? positions, CancellationToken ct) {
-        var busy = IsRunning ? "an offset calibration is already running"
-            : _tracker.IsRunning ? "an autofocus run is in progress"
-            : _bahtinov.IsActive ? "the Bahtinov focus readout is running"
-            : _guideFocus.IsActive ? "guide-camera focus is running"
-            : _runs.HasAny ? "a plan is running"
-            : null;
-        if (busy is not null) {
-            throw new InvalidOperationException($"Focus offsets can't be calibrated while {busy}.");
+        if (IsRunning) {
+            throw AlreadyCalibrating();
+        }
+        // #1675 — one focus routine at a time: guide-camera focus too, though it shares no device with this.
+        if (_occupancy.Running(RigHolding.MainCamera | RigHolding.Focuser | RigHolding.GuideCamera) is { } holder) {
+            throw new RefusalException(RefusalCatalog.AnotherRoutineRunning, $"Focus offsets can't be calibrated while {holder.Name} is running.",
+                new Dictionary<string, object?> { ["routine"] = holder.Token });
         }
         var camera = await _camera.GetAsync(ct).ConfigureAwait(false);
         var focuser = await _focuser.GetAsync(ct).ConfigureAwait(false);
         var wheel = await _wheel.GetAsync(ct).ConfigureAwait(false);
-        var missing = new List<string>();
-        if (camera?.State != EquipmentConnectionState.Connected) missing.Add("camera");
-        if (focuser?.State != EquipmentConnectionState.Connected) missing.Add("focuser");
-        if (wheel?.State != EquipmentConnectionState.Connected) missing.Add("filter wheel");
+        var missing = new List<(RefusalCause Cause, string Name)>();
+        if (camera?.State != EquipmentConnectionState.Connected) missing.Add((RefusalCatalog.NoCamera, "camera"));
+        if (focuser?.State != EquipmentConnectionState.Connected) missing.Add((RefusalCatalog.FocuserNotConnected, "focuser"));
+        if (wheel?.State != EquipmentConnectionState.Connected) missing.Add((RefusalCatalog.FilterWheelNotConnected, "filter wheel"));
         if (missing.Count > 0) {
-            throw new InvalidOperationException($"Connect the {string.Join(" and ", missing)} to calibrate focus offsets.");
+            // The first one is the cause; the sentence and `missing` name them all.
+            throw new RefusalException(missing[0].Cause, $"Connect the {string.Join(" and ", missing.Select(m => m.Name))} to calibrate focus offsets.",
+                new Dictionary<string, object?> { ["missing"] = missing.Select(m => m.Name.Replace(' ', '_')).ToArray() });
         }
         if (wheel!.Manual) {
-            throw new InvalidOperationException("Calibrating focus offsets needs a motorised filter wheel; the manual filter wheel can't change filters by itself.");
+            throw new RefusalException(RefusalCatalog.OffsetCalibrationManualWheel, "Calibrating focus offsets needs a motorised filter wheel; the manual filter wheel can't change filters by itself.");
         }
         if (focuser!.Capabilities is not { AbsoluteFocuser: true } caps) {
-            throw new InvalidOperationException("Calibrating focus offsets needs an absolute focuser; a relative focuser has no positions to compare.");
+            throw new RefusalException(RefusalCatalog.OffsetCalibrationRelativeFocuser, "Calibrating focus offsets needs an absolute focuser; a relative focuser has no positions to compare.");
         }
 
         var slots = wheel.Slots;
@@ -134,7 +130,7 @@ public sealed class FilterOffsetCalibrationService {
         var reference = ChooseReference(slots, picks, _profiles.GetAutofocusSettings().AfFilter);
         var measured = picks.Where(p => p != reference).OrderBy(p => p).ToList();
         if (reference is null || measured.Count == 0) {
-            throw new InvalidOperationException("Pick at least one filter besides the reference filter.");
+            throw new RefusalException(RefusalCatalog.OffsetCalibrationNoFilter, "Pick at least one filter besides the reference filter.");
         }
         // The full CFZ: twice the half-CFZ step the Classic sweep seeds from. Null without µm/step or optics.
         var cfz = AutofocusSweepService.CfzStepSize(caps.StepSizeUm > 0 ? caps.StepSizeUm : null, _profiles.GetOpticsSettings()) * 2;
@@ -143,19 +139,33 @@ public sealed class FilterOffsetCalibrationService {
         var rows = slots.Where(s => s.Position == reference || measured.Contains(s.Position)).OrderBy(s => s.Position)
             .Select(s => new Row(s.Position, s.Name, previous[s.Position])).ToList();
         var run = new Run(reference.Value, rows, cfz);
+        Run? last;
         lock (_gate) {
             if (_run?.State == "running") {
-                throw new InvalidOperationException("Focus offsets can't be calibrated while an offset calibration is already running.");
+                throw AlreadyCalibrating();
             }
+            last = _run;
             _run = run;
         }
-        // A per-run identity: a finishing job of the previous run is a 409, never a silent join.
-        var job = _jobs.Enqueue("filter_offset_calibration", run.Order.Count, Work(run), run.Id.ToString());
+        BatchJobDto job;
+        try {
+            // A per-run identity: a finishing job of the previous run is a 409, never a silent join.
+            job = _jobs.Enqueue("filter_offset_calibration", run.Order.Count, Work(run), run.Id.ToString());
+        } catch (BatchJobConflictException) {
+            // This run has no job and would read as running for good: the last run's results stay instead.
+            lock (_gate) {
+                _run = last;
+            }
+            throw AlreadyCalibrating();
+        }
         lock (_gate) {
             run.JobId = job.JobId;
         }
         return job;
     }
+
+    private static RefusalException AlreadyCalibrating() =>
+        new(RefusalCatalog.OffsetCalibrationActive, "Focus offsets can't be calibrated while an offset calibration is already running.");
 
     /// <summary>Stop the running calibration. False when none is running.</summary>
     public bool TryCancel() {
@@ -255,6 +265,8 @@ public sealed class FilterOffsetCalibrationService {
         Justification = "Job boundary: a filter-change fault of any kind ends the calibration as failed with its reason, after the end state is restored.")]
     private Func<Action<int>, CancellationToken, Task> Work(Run run) =>
         async (tick, ct) => {
+            // Published only at the end: the run is over when the wheel and the focuser rest again, not before.
+            var ending = "failed";
             try {
                 for (var i = 0; i < run.Order.Count; i++) {
                     var row = run.Rows.First(r => r.Position == run.Order[i]);
@@ -285,24 +297,22 @@ public sealed class FilterOffsetCalibrationService {
                     tick(i + 1);
                 }
                 lock (_gate) {
-                    run.State = run.ReferenceFirst is null && run.ReferenceSecond is null ? "failed" : "complete";
-                    if (run.State == "failed") {
+                    ending = run.ReferenceFirst is null && run.ReferenceSecond is null ? "failed" : "complete";
+                    if (ending == "failed") {
                         var name = run.Rows.First(r => r.Position == run.Reference).Name;
                         run.Reason = $"The reference filter {name} failed both autofocus runs: {run.Rows.First(r => r.Position == run.Reference).FailureReason}";
                     }
                 }
             } catch (OperationCanceledException) {
-                lock (_gate) {
-                    run.State = "cancelled";
-                }
+                ending = "cancelled";
             } catch (Exception ex) {
                 lock (_gate) {
-                    run.State = "failed";
                     run.Reason = ex.Message;
                 }
             } finally {
                 await ReturnToReferenceAsync(run).ConfigureAwait(false);
                 lock (_gate) {
+                    run.State = ending;
                     run.CurrentPosition = null;
                     foreach (var row in run.Rows.Where(r => r.Status == "pending")) {
                         row.Status = row.Position == run.Reference && row.FailureReason is not null ? "failed" : "skipped";
@@ -310,10 +320,10 @@ public sealed class FilterOffsetCalibrationService {
                 }
             }
             // The job lands as the calibration did; a calibration with failed filters is still complete.
-            if (run.State == "cancelled") {
+            if (ending == "cancelled") {
                 throw new OperationCanceledException("Offset calibration was cancelled.");
             }
-            if (run.State == "failed") {
+            if (ending == "failed") {
                 throw new InvalidOperationException(run.Reason);
             }
         };
@@ -321,7 +331,7 @@ public sealed class FilterOffsetCalibrationService {
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "One filter's autofocus may throw any device or math exception; it fails that filter, not the run. Cancellation still propagates.")]
     private async Task<(int? Best, double? RSquared, string? Failure)> MeasureAsync(Row row, CancellationToken ct) {
-        await _wheelMediator.ChangeFilter(new FilterInfo(row.Name, row.PreviousOffset, (short)row.Position), null, ct).ConfigureAwait(false);
+        await _wheelRole.ChangeFilter(new FilterInfo(row.Name, row.PreviousOffset, (short)row.Position), null, ct).ConfigureAwait(false);
         _tracker.StampNextTrigger(Trigger);
         bool ok;
         try {
@@ -333,7 +343,9 @@ public sealed class FilterOffsetCalibrationService {
         }
         var record = _tracker.Snapshot();
         if (ok) {
-            return (record.FinalPosition ?? _focuserMediator.GetInfo().Position, record.Fit?.RSquared, null);
+            return (record.FinalPosition ?? _focuserPort.GetPosition()) is int best
+                ? (best, record.Fit?.RSquared, null)
+                : (null, null, "the focuser does not say where it is");
         }
         // A Cancel from the Smart Focus pane stops the autofocus in progress: the user wants the routine stopped.
         if (record.State == "cancelled") {
@@ -356,8 +368,12 @@ public sealed class FilterOffsetCalibrationService {
             return;
         }
         try {
-            await _wheelMediator.ChangeFilter(new FilterInfo(reference.Name, reference.PreviousOffset, (short)reference.Position), null, CancellationToken.None).ConfigureAwait(false);
-            await _focuserMediator.MoveFocuser(position, CancellationToken.None).ConfigureAwait(false);
+            // Connected in place of the motorised wheel meanwhile: it would wait for a hand swap, without a time limit.
+            if (await _wheel.GetAsync(CancellationToken.None).ConfigureAwait(false) is { Manual: true }) {
+                throw new InvalidOperationException("the manual filter wheel can't change filters by itself");
+            }
+            await _wheelRole.ChangeFilter(new FilterInfo(reference.Name, reference.PreviousOffset, (short)reference.Position), null, CancellationToken.None).ConfigureAwait(false);
+            await _focuserPort.MoveToAsync(position, CancellationToken.None).ConfigureAwait(false);
         } catch (Exception ex) {
             lock (_gate) {
                 run.Reason ??= $"Could not return to the reference filter {reference.Name}: {ex.Message}";

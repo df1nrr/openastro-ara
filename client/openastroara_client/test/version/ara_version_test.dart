@@ -2,6 +2,30 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/version/ara_version.dart';
 
 void main() {
+  test('a version is newer than every one that came out before it', () {
+    final order = [
+      for (final v in [
+        '0.0.1',
+        '0.8.9',
+        '0.9.0-beta.1',
+        '0.9.0-beta.2',
+        '0.9.0-beta.10',
+        '0.9.0',
+        '0.9.1-beta.1',
+        '0.9.1',
+        '0.10.0',
+        '1.0.0-beta.1',
+        '1.0.0',
+      ])
+        AraVersion.tryParse(v)!,
+    ];
+    for (final (i, a) in order.indexed) {
+      for (final (j, b) in order.indexed) {
+        expect(a.newerThan(b), i > j, reason: '$a after $b');
+      }
+    }
+  });
+
   group('AraVersion.tryParse', () {
     test('reads a stable version', () {
       expect(AraVersion.tryParse('1.2.3'), const AraVersion(1, 2, 3));
@@ -51,16 +75,18 @@ void main() {
   });
 
   group('release stage', () {
-    test('a beta is beta, major 0 is alpha, the rest is stable', () {
+    test('a beta is beta, 0.0.x is alpha, the rest is stable', () {
       expect(releaseStageOf('1.0.0-beta.1'), ReleaseStage.beta);
-      expect(releaseStageOf('0.3.0-beta.1'), ReleaseStage.beta);
+      expect(releaseStageOf('0.9.0-beta.1'), ReleaseStage.beta);
       expect(releaseStageOf('0.0.1'), ReleaseStage.alpha);
+      expect(releaseStageOf('0.9.0'), ReleaseStage.stable);
       expect(releaseStageOf('1.0.0'), ReleaseStage.stable);
       expect(releaseStageOf('2.4.1'), ReleaseStage.stable);
     });
 
     test('only an alpha gets a letter after the version', () {
       expect(displayVersion('0.0.1'), '0.0.1a');
+      expect(displayVersion('0.9.0'), '0.9.0');
       expect(displayVersion('1.0.0-beta.1'), '1.0.0-beta.1');
       expect(displayVersion('1.0.0'), '1.0.0');
     });

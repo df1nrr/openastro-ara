@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../util/friendly_error.dart';
 import '../../../l10n/l10n.dart';
@@ -47,7 +47,14 @@ class _StoragePanelState extends ConsumerState<StoragePanel>
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _hydrate());
+    // Opening keeps edits not saved yet; [_hydrate] (Reload) drops them.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final api = _api();
+      if (api != null) {
+        ref.read(storageSettingsProvider.notifier).hydrateFromServer(api);
+      }
+    });
   }
 
   Future<void> _hydrate() async {
@@ -139,10 +146,9 @@ class _StoragePanelState extends ConsumerState<StoragePanel>
                   ref.read(storageSettingsProvider).value!.saveDirectory,
               parse: n.setSaveDirectory,
             ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Padding(
-                padding: const EdgeInsets.only(left: 280, top: 4),
+            SettingsLabelledField(
+              field: Align(
+                alignment: Alignment.centerLeft,
                 child: OutlinedButton.icon(
                   onPressed: () async {
                     final server = ref.read(activeServerProvider);
@@ -198,13 +204,15 @@ class _StoragePanelState extends ConsumerState<StoragePanel>
             },
           ),
         Padding(
-          padding: const EdgeInsets.only(left: 280, bottom: 4),
-          child: Text(
-            s.fileFormat == StorageFileFormat.xisf
-                ? 'PixInsight reads compressed XISF directly.'
-                : 'FITS is always written uncompressed. Pick XISF to compress frames.',
-            style: Theme.of(context).textTheme.bodySmall
-                ?.copyWith(color: AraColors.textSecondary),
+          padding: const EdgeInsets.only(bottom: 4),
+          child: SettingsLabelledField(
+            field: Text(
+              s.fileFormat == StorageFileFormat.xisf
+                  ? 'PixInsight reads compressed XISF directly.'
+                  : 'FITS is always written uncompressed. Pick XISF to compress frames.',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: AraColors.textSecondary),
+            ),
           ),
         ),
         const SettingsRow(
@@ -404,12 +412,14 @@ class _DestinationCard extends ConsumerWidget {
         .where((d) => d.isAraStore)
         .cast<StorageDevice?>()
         .firstWhere((_) => true, orElse: () => null);
-    final onSystemDisk =
-        devices.asData?.value.any((d) => d.isSystemDisk && d.isAraStore) ??
-        false;
-
-    final free = space.asData?.value?.freeBytes;
-    final total = space.asData?.value?.totalBytes;
+    final folder = space.asData?.value;
+    final free = folder?.freeBytes;
+    final total = folder?.totalBytes;
+    final hasFigures = free != null && total != null && total > 0;
+    // With no store, frames go to a folder on the server's own disk, once the
+    // list says there is none and the folder is there.
+    final wearing =
+        current?.wearsOut ?? (devices.asData != null && hasFigures);
     final usedFraction = (free != null && total != null && total > 0)
         ? 1 - (free / total)
         : null;
@@ -417,12 +427,14 @@ class _DestinationCard extends ConsumerWidget {
     // Name it the way the user labelled it, not /dev/sdb1. friendlyName owns
     // the label→model→path fallback (including empty strings) — one place.
     final title =
-        current?.friendlyName ??
-        (onSystemDisk
-            ? 'Internal storage'
-            : (space.asData?.value?.isFallback ?? false)
+        current?.friendlyName(context.l10n) ??
+        ((folder?.isFallback ?? false)
             ? 'Server default folder'
-            : 'Internal storage');
+            : devices.asData == null && devices.isLoading
+            ? context.l10n.shellStorageReading
+            : devices.asData == null || (folder != null && !hasFigures)
+            ? context.l10n.shellStorageUnknownDisk
+            : context.l10n.shellStorageInternal);
 
     final subtitle = space.when(
       loading: () => 'Reading…',
@@ -450,10 +462,15 @@ class _DestinationCard extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          LayoutBuilder(builder: (context, box) {
+            final what = Row(
             children: [
               Icon(
-                current != null ? Icons.usb : Icons.sd_card,
+                current == null
+                    ? Icons.sd_card
+                    : current.isInternal
+                    ? Icons.storage
+                    : Icons.usb,
                 size: 32,
                 color: AraColors.textSecondary,
               ),
@@ -485,20 +502,35 @@ class _DestinationCard extends ConsumerWidget {
                   ],
                 ),
               ),
-              // "Look again at what's on this disk" — for the user who
-              // plugs in a drive that already holds a season of frames.
-              _RescanButton(),
-              const SizedBox(width: 8),
-              StorageCheckDiskButton(),
-              const SizedBox(width: 8),
-              StorageEjectButton(),
-              const SizedBox(width: 8),
-              FilledButton(
-                onPressed: () => showStorageDriveDialog(context, ref),
-                child: const Text('Change…'),
-              ),
             ],
-          ),
+            );
+            final buttons = Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.end,
+              children: [
+                // "Look again at what's on this disk" — for the user who
+                // plugs in a drive that already holds a season of frames.
+                _RescanButton(),
+                StorageCheckDiskButton(),
+                StorageEjectButton(),
+                FilledButton(
+                  onPressed: () => showStorageDriveDialog(context, ref),
+                  child: const Text('Change…'),
+                ),
+              ],
+            );
+            return box.maxWidth < MediaQuery.textScalerOf(context).scale(680)
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 12,
+                    children: [what, buttons],
+                  )
+                : Row(
+                    spacing: 8,
+                    children: [Expanded(child: what), buttons],
+                  );
+          }),
           if (usedFraction != null) ...[
             const SizedBox(height: 14),
             ClipRRect(
@@ -514,7 +546,7 @@ class _DestinationCard extends ConsumerWidget {
             const SizedBox(height: 12),
             const _CopyRow(),
           ],
-          if (current == null && !(space.asData?.value == null)) ...[
+          if (wearing) ...[
             const SizedBox(height: 14),
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -527,10 +559,7 @@ class _DestinationCard extends ConsumerWidget {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Frames are going to the server\'s internal storage. '
-                    'Sustained imaging wears out SD cards — choose an external '
-                    'drive and it will be reconnected automatically after every '
-                    'restart.',
+                    storageInternalReminder(context.l10n),
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: AraColors.textSecondary,
                     ),
@@ -638,7 +667,9 @@ class _EjectButtonState extends ConsumerState<StorageEjectButton> {
       ref.invalidate(storageDevicesProvider);
       notify(
         outcome.success
-            ? l10n.storageEjected
+            ? store.first.isInternal
+                  ? l10n.storageEjectedInternal
+                  : l10n.storageEjected
             : outcome.code == 'device_busy'
             ? l10n.storageEjectBusy
             : l10n.storageEjectFailed(outcome.detail ?? outcome.code),
@@ -931,36 +962,37 @@ class _PreviewCacheRowState extends ConsumerState<_PreviewCacheRow> {
     }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 280,
-            child: Row(
-              children: [
-                Text(
-                  'Thumbnails + previews',
-                  style: Theme.of(context).textTheme.bodyMedium
-                      ?.copyWith(color: AraColors.textSecondary),
-                ),
-                const HelpIcon(helpKey: 'session.storage.preview_cache'),
-              ],
+      child: SettingsLabelledField(
+        label: Row(
+          children: [
+            Flexible(
+              child: Text(
+                'Thumbnails + previews',
+                style: Theme.of(context).textTheme.bodyMedium
+                    ?.copyWith(color: AraColors.textSecondary),
+              ),
             ),
-          ),
-          Expanded(child: Text(sizeText)),
-          OutlinedButton.icon(
-            onPressed: _cleaning || info == null || info.files == 0
-                ? null
-                : _clean,
-            icon: _cleaning
-                ? const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: AdaptiveProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.cleaning_services_outlined, size: 16),
-            label: Text(_cleaning ? 'Cleaning…' : 'Clean cache'),
-          ),
-        ],
+            const HelpIcon(helpKey: 'session.storage.preview_cache'),
+          ],
+        ),
+        field: Row(
+          children: [
+            Expanded(child: Text(sizeText)),
+            OutlinedButton.icon(
+              onPressed: _cleaning || info == null || info.files == 0
+                  ? null
+                  : _clean,
+              icon: _cleaning
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: AdaptiveProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.cleaning_services_outlined, size: 16),
+              label: Text(_cleaning ? 'Cleaning…' : 'Clean cache'),
+            ),
+          ],
+        ),
       ),
     );
   }

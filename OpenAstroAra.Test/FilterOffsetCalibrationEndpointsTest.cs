@@ -14,18 +14,17 @@
 
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Model.Equipment;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Profile.Interfaces;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem.Autofocus;
 using OpenAstroAra.Server;
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 using OpenAstroAra.Server.Endpoints;
 using OpenAstroAra.Server.Services;
 using System;
@@ -59,17 +58,28 @@ namespace OpenAstroAra.Test {
             public Dictionary<int, Queue<int?>> Script = new();
             public int? BlockOnSlot;
             public int? BlockChangeToSlot;
+            public int? BreakChangeToSlot;
             public readonly TaskCompletionSource ChangeBlocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            /// <summary>Set: the move back to the reference filter at the end (the one change nothing can cancel) waits for it.</summary>
+            public TaskCompletionSource? HoldReturn;
+            /// <summary>The wheel jams on that move back.</summary>
+            public bool BreakReturn;
+            public readonly TaskCompletionSource Returning = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public int CurrentSlot = 3;
             public int FocuserPosition = 5000;
+            /// <summary>False: the focuser does not say where it is, and no autofocus records where it ended.</summary>
+            public bool PositionReadable = true;
             public bool Manual;
             public bool Absolute = true;
             public bool CameraConnected = true;
+            public bool FocuserConnected = true;
+            public bool WheelConnected = true;
             public string AfFilter = "L";
             public OpticsSettingsDto? Optics;
             public readonly List<(int Slot, string? Filter, string? Trigger)> AutofocusRuns = new();
             public readonly AutofocusRunTracker Tracker = new();
             public readonly ActiveRunSessionRegistry Runs = new();
+            public bool PolarAligning;
             public readonly InMemoryProfileStore Store = new();
             public readonly OpenAstroAra.Profile.Profile Profile = new();
             public readonly Mock<IBahtinovFocusService> Bahtinov = new();
@@ -93,30 +103,42 @@ namespace OpenAstroAra.Test {
                 var slots = Names.Select((n, i) => new FilterSlotDto(i, n, 0)).ToList();
                 var wheel = new Mock<IFilterWheelService>();
                 wheel.Setup(w => w.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
-                    new FilterWheelDto("fw", "Wheel", EquipmentConnectionState.Connected, new FilterWheelStateDto("idle", CurrentSlot), slots, Manual));
-                var wheelMediator = new Mock<IFilterWheelMediator>();
-                wheelMediator.Setup(w => w.ChangeFilter(It.IsAny<FilterInfo>(), It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()))
+                    new FilterWheelDto("fw", "Wheel", WheelConnected ? EquipmentConnectionState.Connected : EquipmentConnectionState.Disconnected, new FilterWheelStateDto("idle", CurrentSlot), slots, Manual));
+                var wheelRole = new Mock<IFilterWheelRole>();
+                wheelRole.Setup(w => w.ChangeFilter(It.IsAny<FilterInfo>(), It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()))
                     .Returns(async (FilterInfo f, IProgress<ApplicationStatus>? _, CancellationToken ct) => {
                         if (BlockChangeToSlot == f.Position) {
                             ChangeBlocked.TrySetResult();
                             await Task.Delay(Timeout.Infinite, ct);
                         }
+                        if (BreakChangeToSlot == f.Position) {
+                            throw new InvalidOperationException("the wheel is stuck");
+                        }
+                        if (HoldReturn is not null && !ct.CanBeCanceled) {
+                            Returning.TrySetResult();
+                            await HoldReturn.Task;
+                        }
+                        if (BreakReturn && !ct.CanBeCanceled) {
+                            throw new InvalidOperationException("the wheel jammed");
+                        }
                         CurrentSlot = f.Position;
-                        return f;
                     });
                 var focuser = new Mock<IFocuserService>();
                 focuser.Setup(f => f.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
-                    new FocuserDto("foc", "Focuser", EquipmentConnectionState.Connected,
+                    new FocuserDto("foc", "Focuser", FocuserConnected ? EquipmentConnectionState.Connected : EquipmentConnectionState.Disconnected,
                         new FocuserCapabilitiesDto(0, 100_000, 2.0, false, Absolute), new FocuserStateDto("idle", FocuserPosition, null, false)));
-                var focuserMediator = new Mock<IFocuserMediator>();
-                focuserMediator.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync((int p, CancellationToken _) => FocuserPosition = p);
+                var focuserPort = new Mock<IFocuserPort>();
+                focuserPort.SetupMoves((p, _) => Task.FromResult(FocuserPosition = p));
+                focuserPort.Setup(f => f.GetPosition()).Returns(() => PositionReadable ? FocuserPosition : null);
                 var camera = new Mock<ICameraService>();
                 camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
                     new CameraDto("cam", "Camera", CameraConnected ? EquipmentConnectionState.Connected : EquipmentConnectionState.Disconnected,
                         null, new CameraStateDto("idle", null, null, false, null)));
                 var profile = new Mock<IProfileService>();
                 profile.SetupGet(p => p.ActiveProfile).Returns(Profile);
+
+                var polar = new Mock<IPolarAlignService>();
+                polar.SetupGet(p => p.IsActive).Returns(() => PolarAligning);
 
                 var builder = WebApplication.CreateSlimBuilder();
                 builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -125,12 +147,18 @@ namespace OpenAstroAra.Test {
                 builder.Services.AddSingleton<IBatchJobService>(new InMemoryBatchJobService(null));
                 builder.Services.AddSingleton(camera.Object);
                 builder.Services.AddSingleton(focuser.Object);
-                builder.Services.AddSingleton(focuserMediator.Object);
+                builder.Services.AddSingleton(focuserPort.Object);
                 builder.Services.AddSingleton(wheel.Object);
-                builder.Services.AddSingleton(wheelMediator.Object);
+                builder.Services.AddSingleton(wheelRole.Object);
                 builder.Services.AddSingleton<IProfileStore>(Store);
                 builder.Services.AddSingleton(profile.Object);
                 builder.Services.AddSingleton(Runs);
+                builder.Services.AddSingleton(new RigOccupancy().RegisterSession(Runs, () => null)
+                    .RegisterPolarAlign(() => polar.Object)
+                    .RegisterFilterOffsetCalibration(() => Service)
+                    .RegisterAutofocus(() => Tracker)
+                    .RegisterBahtinov(() => Bahtinov.Object)
+                    .RegisterGuideFocus(() => GuideFocus.Object));
                 builder.Services.AddSingleton(Bahtinov.Object);
                 builder.Services.AddSingleton(GuideFocus.Object);
                 builder.Services.AddSingleton<FilterOffsetCalibrationService>();
@@ -139,6 +167,7 @@ namespace OpenAstroAra.Test {
                     opts.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower; // as Program.cs
                 });
                 App = builder.Build();
+                App.Use(RefusalHandler.Middleware); // as Program.cs: a refusal's answer is built there only (ADR 0022)
                 EquipmentEndpoints.MapOffsetCalibration(App.MapGroup("/api/v1/equipment/filterwheel"));
                 await App.StartAsync();
                 Http = new HttpClient { BaseAddress = new Uri(App.Urls.First()) };
@@ -175,6 +204,16 @@ namespace OpenAstroAra.Test {
                 return default;
             }
 
+            /// <summary>The job of a calibration lands a moment after the calibration itself; until then a new one is refused.</summary>
+            public async Task WaitForTheJobAsync() {
+                var jobs = App.Services.GetRequiredService<IBatchJobService>();
+                var job = Service.Snapshot()!.JobId;
+                for (var i = 0; jobs.GetJob(job)?.State is "queued" or "running"; i++) {
+                    Assert.That(i, Is.LessThan(250), "the job never landed");
+                    await Task.Delay(20);
+                }
+            }
+
             public async ValueTask DisposeAsync() {
                 Http?.Dispose();
                 if (App is not null) {
@@ -196,13 +235,20 @@ namespace OpenAstroAra.Test {
                 rig.AutofocusRuns.Add((slot, record.Filter, record.Trigger));
                 if (rig.BlockOnSlot == slot) {
                     rig.Blocked.TrySetResult();
-                    await Task.Delay(Timeout.Infinite, token);
+                    try {
+                        await Task.Delay(Timeout.Infinite, token);
+                    } catch (OperationCanceledException) {
+                        rig.Tracker.Cancel(rig.FocuserPosition); // as the sweep does (AutofocusSweepService)
+                        throw;
+                    }
                 }
                 if (rig.Script[slot].Dequeue() is int best) {
                     rig.FocuserPosition = best;
                     rig.Tracker.SetFit(new FocusCurveFitResult { BestPosition = best, PredictedHfr = 2, RSquared = 0.97, IsUsable = true, WithinSampledRange = true },
                         best - 100, best + 100);
-                    rig.Tracker.Complete(best, 2.0, 40);
+                    if (rig.PositionReadable) {
+                        rig.Tracker.Complete(best, 2.0, 40);
+                    }
                     return true;
                 }
                 rig.Tracker.Fail("only 2 of 9 probes had measurable stars", null);
@@ -329,6 +375,20 @@ namespace OpenAstroAra.Test {
             Assert.That(Row(result, 0).GetProperty("status").GetString(), Is.EqualTo("failed"));
         }
 
+        // Taken for 0, it became the filter's offset.
+        [Test]
+        public async Task A_best_position_nobody_knows_fails_the_filter() {
+            await using var rig = new Rig { PositionReadable = false };
+            rig.Seed([1000, 1000], [1050]);
+            await rig.StartAsync();
+
+            using var started = await rig.CalibrateAsync(0, 1);
+            var result = await rig.WaitForEndAsync();
+
+            Assert.That(result.GetProperty("state").GetString(), Is.EqualTo("failed"));
+            Assert.That(result.GetProperty("reason").GetString(), Does.Contain("the focuser does not say where it is"));
+        }
+
         [Test]
         public async Task Cancel_mid_run_leaves_the_offsets_untouched_and_the_reference_in_place() {
             await using var rig = new Rig { BlockOnSlot = 2 };
@@ -349,20 +409,144 @@ namespace OpenAstroAra.Test {
             Assert.That(await rig.PostAsync("cancel"), Is.EqualTo(409), "nothing left to cancel");
         }
 
-        [TestCase("plan", "a plan is running")]
-        [TestCase("autofocus", "an autofocus run is in progress")]
-        [TestCase("bahtinov", "the Bahtinov focus readout is running")]
-        [TestCase("guide_focus", "guide-camera focus is running")]
-        [TestCase("calibration", "an offset calibration is already running")]
-        [TestCase("manual_wheel", "motorised filter wheel")]
-        [TestCase("relative_focuser", "absolute focuser")]
-        [TestCase("no_camera", "Connect the camera")]
-        [TestCase("nothing_picked", "besides the reference")]
-        public async Task A_precondition_that_fails_is_a_409_with_the_reason(string precondition, string reason) {
+        // The wheel and the focuser still move while the reference filter goes back: the run is not over until they are done.
+        [TestCase(true, "cancelled", "skipped")]
+        [TestCase(false, "complete", "measured")]
+        [TestCase(false, "failed", "skipped")]
+        public async Task A_calibration_still_runs_while_the_reference_filter_goes_back(bool cancel, string state, string lastFilter) {
+            await using var rig = new Rig {
+                BlockOnSlot = cancel ? 1 : null,
+                BreakChangeToSlot = state == "failed" ? 1 : null,
+                HoldReturn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+            };
+            rig.Seed([1000, 1000], [1040], [990]);
+            await rig.StartAsync();
+            var occupancy = rig.App.Services.GetRequiredService<RigOccupancy>();
+
+            using var started = await rig.CalibrateAsync(0, 1, 2);
+            if (cancel) {
+                await rig.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(await rig.PostAsync("cancel"), Is.EqualTo(204));
+            }
+            await rig.Returning.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That((await rig.GetAsync())!.Value.GetProperty("state").GetString(), Is.EqualTo("running"));
+            Assert.That(occupancy.Holder(RigHolding.Focuser), Is.EqualTo("filter-offset calibration"), "nothing else may take the focuser yet");
+            using (var second = await rig.CalibrateAsync(0, 1)) {
+                Assert.That((int)second.StatusCode, Is.EqualTo(409));
+            }
+            Assert.That(await rig.PostAsync("save"), Is.EqualTo(409), "nothing to save yet");
+            Assert.That(await rig.PostAsync("discard"), Is.EqualTo(409), "nothing to discard yet");
+
+            rig.HoldReturn.SetResult();
+            var result = await rig.WaitForEndAsync();
+            Assert.That(result.GetProperty("state").GetString(), Is.EqualTo(state));
+            Assert.That(Row(result, 2).GetProperty("status").GetString(), Is.EqualTo(lastFilter));
+            Assert.That(rig.CurrentSlot, Is.EqualTo(0));
+            Assert.That(rig.FocuserPosition, Is.EqualTo(1000));
+            Assert.That(occupancy.Holder(RigHolding.Focuser), Is.Null);
+        }
+
+        // A return that does not work ends the calibration too, and says so: nothing waits for a wheel that will not come back.
+        [TestCase("a jammed wheel", "Could not return to the reference filter L: the wheel jammed")]
+        [TestCase("a manual wheel", "Could not return to the reference filter L: the manual filter wheel can't change filters by itself")]
+        public async Task A_reference_filter_that_does_not_come_back_ends_the_calibration_with_the_reason(string instead, string reason) {
+            await using var rig = new Rig { BlockOnSlot = 1, BreakReturn = instead == "a jammed wheel" };
+            rig.Seed([1000, 1000, 1000], [1040]);
+            await rig.StartAsync();
+            using var started = await rig.CalibrateAsync(0, 1);
+            await rig.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (instead == "a manual wheel") {
+                rig.Manual = true; // connected in the middle of the calibration
+                rig.HoldReturn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); // it waits for a hand
+            }
+
+            Assert.That(await rig.PostAsync("cancel"), Is.EqualTo(204));
+            var result = await rig.WaitForEndAsync();
+
+            Assert.Multiple(() => {
+                Assert.That(result.GetProperty("state").GetString(), Is.EqualTo("cancelled"));
+                Assert.That(result.GetProperty("reason").GetString(), Is.EqualTo(reason));
+                Assert.That(result.GetProperty("filters").EnumerateArray().Select(f => f.GetProperty("status").GetString()), Has.None.EqualTo("pending"));
+            });
+
+            await rig.WaitForTheJobAsync();
+            (rig.Manual, rig.HoldReturn, rig.BreakReturn, rig.BlockOnSlot) = (false, null, false, null);
+            using var again = await rig.CalibrateAsync(0, 1);
+            Assert.That((int)again.StatusCode, Is.EqualTo(202), "a new calibration starts");
+            Assert.That((await rig.WaitForEndAsync()).GetProperty("state").GetString(), Is.EqualTo("complete"));
+        }
+
+        // The job of the calibration before this one may need a moment more to land.
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task A_calibration_the_job_service_refuses_does_not_stay_running(bool resultsWaitForSave) {
+            await using var rig = new Rig();
+            rig.Seed([1000, 1000], [1040]);
+            await rig.StartAsync();
+            var jobs = rig.App.Services.GetRequiredService<IBatchJobService>();
+            if (resultsWaitForSave) {
+                using var first = await rig.CalibrateAsync(0, 1);
+                await rig.WaitForEndAsync();
+                await rig.WaitForTheJobAsync();
+            }
+            var earlier = jobs.Enqueue("filter_offset_calibration", 1, (_, ct) => Task.Delay(Timeout.Infinite, ct), "an earlier calibration");
+
+            using var refused = await rig.CalibrateAsync(0, 1);
+            var problem = await refused.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Multiple(() => {
+                Assert.That((int)refused.StatusCode, Is.EqualTo(409));
+                Assert.That(problem.GetProperty("detail").GetString(), Is.EqualTo("Focus offsets can't be calibrated while an offset calibration is already running."));
+                Assert.That(rig.Service.IsRunning, Is.False, "no job runs for it, so nothing would ever end it");
+            });
+            var kept = await rig.GetAsync();
+            Assert.That(kept is { } results ? IntOrNull(Row(results, 1), "offset") : null, Is.EqualTo(resultsWaitForSave ? 40 : (int?)null), "the results before it still wait for Save");
+            jobs.TryCancel(earlier.JobId);
+        }
+
+        // #2143 — the calibration is a Rig Occupancy routine: Emergency Stop ends the job, not just the autofocus run in it,
+        // and the job ends as a cancel does (the reference filter back in place).
+        [Test]
+        public async Task Emergency_Stop_ends_the_calibration_job() {
+            await using var rig = new Rig { BlockOnSlot = 2 };
+            rig.Seed([1000, 1000], [1040], [990], [1100]);
+            await rig.StartAsync();
+            using var started = await rig.CalibrateAsync(0, 1, 2, 3);
+            await rig.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var occupancy = rig.App.Services.GetRequiredService<RigOccupancy>();
+            Assert.That(occupancy.Holder(RigHolding.Focuser), Is.EqualTo("filter-offset calibration"), "the job names itself, not its autofocus run");
+
+            var stop = await new EmergencyStopService(occupancy: occupancy).ExecuteAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            var result = await rig.WaitForEndAsync();
+
+            Assert.Multiple(() => {
+                Assert.That(stop.FailedRungs, Is.Empty);
+                Assert.That(result.GetProperty("state").GetString(), Is.EqualTo("cancelled"));
+                Assert.That(rig.CurrentSlot, Is.EqualTo(0), "the reference filter is back in place");
+                Assert.That(rig.Service.IsRunning, Is.False);
+            });
+        }
+
+        [TestCase("plan", "another-routine-running", "a sequence is running", "plan")]
+        [TestCase("polar_align", "another-routine-running", "polar alignment is running", "polar_align")]
+        [TestCase("autofocus", "another-routine-running", "autofocus is running", "autofocus")]
+        [TestCase("bahtinov", "another-routine-running", "the Bahtinov focus readout is running", "bahtinov")]
+        [TestCase("guide_focus", "another-routine-running", "guide-camera focus is running", "guide_focus")]
+        [TestCase("calibration", "offset-calibration-active", "an offset calibration is already running", null)]
+        [TestCase("manual_wheel", "offset-calibration-manual-wheel", "motorised filter wheel", null)]
+        [TestCase("relative_focuser", "offset-calibration-relative-focuser", "absolute focuser", null)]
+        [TestCase("no_camera", "no-camera", "Connect the camera to", "camera")]
+        [TestCase("no_focuser", "focuser-not-connected", "Connect the focuser to", "focuser")]
+        [TestCase("no_wheel", "filter-wheel-not-connected", "Connect the filter wheel to", "filter_wheel")]
+        [TestCase("no_camera_or_focuser", "no-camera", "Connect the camera and focuser to", "camera, focuser")]
+        [TestCase("nothing_picked", "offset-calibration-no-filter", "besides the reference", null)]
+        public async Task A_precondition_that_fails_is_a_409_with_the_declared_cause(string precondition, string cause, string detail, string? named) {
             await using var rig = new Rig {
                 Manual = precondition == "manual_wheel",
                 Absolute = precondition != "relative_focuser",
-                CameraConnected = precondition != "no_camera",
+                CameraConnected = precondition is not ("no_camera" or "no_camera_or_focuser"),
+                FocuserConnected = precondition is not ("no_focuser" or "no_camera_or_focuser"),
+                WheelConnected = precondition != "no_wheel",
                 BlockOnSlot = 1,
             };
             rig.Seed([1000, 1000], [1040]);
@@ -370,6 +554,7 @@ namespace OpenAstroAra.Test {
             using var runCts = new CancellationTokenSource();
             switch (precondition) {
                 case "plan": rig.Runs.Enter(Guid.NewGuid()); break;
+                case "polar_align": rig.PolarAligning = true; break;
                 case "autofocus": rig.Tracker.Begin("classic", 0, 9, "L", null, runCts); break;
                 case "bahtinov": rig.Bahtinov.SetupGet(b => b.IsActive).Returns(true); break;
                 case "guide_focus": rig.GuideFocus.SetupGet(g => g.IsActive).Returns(true); break;
@@ -383,11 +568,35 @@ namespace OpenAstroAra.Test {
 
             using var response = precondition == "nothing_picked" ? await rig.CalibrateAsync(0) : await rig.CalibrateAsync(0, 1);
             Assert.That((int)response.StatusCode, Is.EqualTo(409));
-            Assert.That(await response.Content.ReadAsStringAsync(), Does.Contain(reason));
+            var problem = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.That(problem.GetProperty("reason").GetString(), Is.EqualTo(cause));
+            Assert.That(problem.GetProperty("title").GetString(), Is.EqualTo(RefusalCatalog.All.Single(c => c.Token == cause).Title));
+            Assert.That(problem.GetProperty("detail").GetString(), Does.Contain(detail));
+            // The app does not show the detail of a cause it knows: what is in the way is a parameter too.
+            Assert.That(problem.TryGetProperty("routine", out var routine) ? routine.GetString()
+                : problem.TryGetProperty("missing", out var missing) ? string.Join(", ", missing.EnumerateArray().Select(m => m.GetString())) : null, Is.EqualTo(named));
             if (precondition == "calibration") {
                 Assert.That(await rig.PostAsync("cancel"), Is.EqualTo(204));
                 await rig.WaitForEndAsync();
             }
+        }
+
+        // The last calibration's results can be on view a moment before its job ends.
+        // A start then has no job of its own: it must not read as a calibration that runs for good.
+        [Test]
+        public async Task A_start_while_the_last_job_still_finishes_is_refused_and_leaves_no_calibration_running() {
+            await using var rig = new Rig();
+            await rig.StartAsync();
+            var jobs = rig.App.Services.GetRequiredService<IBatchJobService>();
+            var last = jobs.Enqueue("filter_offset_calibration", 1, (_, ct) => Task.Delay(Timeout.Infinite, ct), "the last run");
+
+            using var refused = await rig.CalibrateAsync(0, 1);
+            Assert.That((int)refused.StatusCode, Is.EqualTo(409));
+            var problem = await refused.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.That(problem.GetProperty("reason").GetString(), Is.EqualTo("offset-calibration-active"));
+            Assert.That(rig.Service.IsRunning, Is.False);
+
+            Assert.That(jobs.TryCancel(last.JobId), Is.True);
         }
 
         [Test]
@@ -435,15 +644,11 @@ namespace OpenAstroAra.Test {
             var bahtinov = new Mock<IBahtinovFocusService>(MockBehavior.Strict);
             var guideFocus = new Mock<IGuideFocusService>(MockBehavior.Strict);
             var refusals = new[] {
-                await BahtinovFocusEndpoints.StartAsync(new BahtinovFocusStartRequestDto(), bahtinov.Object, rig.Service, CancellationToken.None),
-                await EquipmentEndpoints.StartGuideFocusAsync(new GuideFocusStartRequestDto(), guideFocus.Object, rig.Service, CancellationToken.None),
+                await Assert.ThrowsAsync<RefusalException>(() => BahtinovFocusEndpoints.StartAsync(new BahtinovFocusStartRequestDto(), bahtinov.Object, rig.Service, CancellationToken.None)),
+                await Assert.ThrowsAsync<RefusalException>(() => EquipmentEndpoints.StartGuideFocusAsync(new GuideFocusStartRequestDto(), guideFocus.Object, rig.Service, CancellationToken.None)),
             };
 
-            foreach (var refusal in refusals) {
-                var problem = refusal as ProblemHttpResult;
-                Assert.That(problem?.StatusCode, Is.EqualTo(StatusCodes.Status409Conflict));
-                Assert.That(problem!.ProblemDetails.Title, Is.EqualTo("offset_calibration_refused"));
-            }
+            Assert.That(refusals.Select(r => r!.Cause), Is.All.EqualTo(RefusalCatalog.OffsetCalibrationActive));
             bahtinov.VerifyNoOtherCalls();
             guideFocus.VerifyNoOtherCalls();
             Assert.That(await rig.PostAsync("cancel"), Is.EqualTo(204));
@@ -459,10 +664,10 @@ namespace OpenAstroAra.Test {
             await rig.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             var jobs = new Mock<IBatchJobService>(MockBehavior.Strict);
-            var result = EquipmentEndpoints.RunAutofocus(new Mock<IAutofocusExecutor>().Object, jobs.Object, rig.Store, rig.Tracker,
-                rig.Bahtinov.Object, rig.Service);
+            var refusal = Assert.Throws<RefusalException>(() => EquipmentEndpoints.RunAutofocus(new Mock<IAutofocusExecutor>().Object, jobs.Object, rig.Store, rig.Tracker,
+                rig.Bahtinov.Object, rig.Service));
 
-            Assert.That((result as ProblemHttpResult)?.StatusCode, Is.EqualTo(StatusCodes.Status409Conflict));
+            Assert.That(refusal!.Cause, Is.EqualTo(RefusalCatalog.OffsetCalibrationActive));
             jobs.VerifyNoOtherCalls();
             Assert.That(await rig.PostAsync("cancel"), Is.EqualTo(204));
             await rig.WaitForEndAsync();

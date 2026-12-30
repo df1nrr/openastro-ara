@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../util/friendly_error.dart';
 import '../../l10n/l10n.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,8 +13,10 @@ import '../../state/settings/phd2_settings_state.dart';
 import '../../theme/ara_colors.dart';
 import '../profile/profile_import_flow.dart' show friendlyDaemonError;
 import '../settings/editable_field.dart';
+import '../settings/section_load_state.dart';
 import 'guider_advanced_dialog.dart';
 import '../adaptive_controls.dart';
+import '../guider/guide_suggestion_text.dart' show DecOneWayDitherHint;
 
 /// Open the §63.18 guiding-tune dialog (the quick-adjust controls that used to
 /// live inline in the Imaging tab's Guiding panel — moved to a focused dialog
@@ -145,7 +147,7 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
               minimumMove: draft.minimumMove,
               decMinimumMove: draft.decMinimumMove,
               decGuideMode: draft.decGuideMode,
-              ditherPixels: draft.ditherPixels,
+              ditherMainPx: draft.ditherMainPx,
               guideExposureMs: draft.guideExposureMs,
               guideCameraGain: draft.guideCameraGain,
             ),
@@ -157,8 +159,11 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
           .pushProfile(tuningOnly: true);
       // #1748 — a setting the Guider's algorithm does not have shows here, where it was changed.
       var notApplied = const <GuiderNotApplied>[];
+      int? exposureMs;
       try {
         notApplied = await ref.read(guiderAdvancedApiProvider)?.getGuider().then((v) => v.notApplied) ?? notApplied;
+        // #2321 — for an exposure the guider does not have, the rig saved the closest one: the next Apply must not send the old one again.
+        if (notApplied.isNotEmpty) exposureMs = (await api.getPhd2Section()).value.guideExposureMs;
       } catch (_) {
         // The list is a hint; the Apply itself succeeded.
       }
@@ -168,6 +173,10 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
             ? 'Applied — guiding continues uninterrupted.'
             : 'Applied, except what is listed below. Guiding continues.';
         _notApplied = notApplied;
+        final now = _draft;
+        if (exposureMs != null && now?.guideExposureMs == draft.guideExposureMs) {
+          _draft = now?.copyWith(guideExposureMs: exposureMs);
+        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -188,8 +197,8 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
         ref.watch(guiderStatusProvider).asData?.value?.isConnected ?? false;
     // Fall back to the provider's values for display while the draft is
     // unseeded (pre-hydrate); edits are only possible once the draft exists.
-    final Phd2Settings phd2 =
-        _draft ?? ref.watch(phd2SettingsProvider).value ?? const Phd2Settings();
+    // Neither: the section is not loaded, and the controls say so (ADR 0015).
+    final phd2 = _draft ?? ref.watch(phd2SettingsProvider).value;
 
     return Dialog(
       backgroundColor: AraColors.bgPanel,
@@ -239,6 +248,13 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
                 ),
               // Controls stay visible when disconnected (values are still the
               // saved profile) but inert, matching the settings panel's gating.
+              if (phd2 == null)
+                SectionNotLoaded(
+                  section: ref.watch(phd2SettingsProvider),
+                  padding: EdgeInsets.zero,
+                  onRetry: _hydrate,
+                )
+              else
               IgnorePointer(
                 ignoring: !connected,
                 child: Opacity(
@@ -261,13 +277,13 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
                       EditableNumberRow(
                         label: 'RA minimum move (px)',
                         currentValue: phd2.minimumMove.toString(),
-                        getCanonical: () => _current.minimumMove.toString(),
+                        getCanonical: () => (_current ?? phd2).minimumMove.toString(),
                         parse: (s) {
                           // Mirror setMinimumMove's bound (>= 0): an invalid
                           // entry never enters the draft, so the canonical
                           // resync snaps the field back — and Apply can never
                           // silently drop it.
-                          final v = double.tryParse(s);
+                          final v = context.l10n.readNumber(s);
                           if (v != null && v >= 0) {
                             _edit((d) => d.copyWith(minimumMove: v));
                           }
@@ -276,9 +292,9 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
                       EditableNumberRow(
                         label: 'Dec minimum move (px)',
                         currentValue: phd2.decMinimumMove.toString(),
-                        getCanonical: () => _current.decMinimumMove.toString(),
+                        getCanonical: () => (_current ?? phd2).decMinimumMove.toString(),
                         parse: (s) {
-                          final v = double.tryParse(s);
+                          final v = context.l10n.readNumber(s);
                           if (v != null && v >= 0) {
                             _edit((d) => d.copyWith(decMinimumMove: v));
                           }
@@ -329,7 +345,7 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
                       EditableNumberRow(
                         label: 'Guide camera gain (%)',
                         currentValue: phd2.guideCameraGain.toString(),
-                        getCanonical: () => _current.guideCameraGain.toString(),
+                        getCanonical: () => (_current ?? phd2).guideCameraGain.toString(),
                         parse: (s) {
                           final v = int.tryParse(s);
                           if (v != null && v >= 0 && v <= 100) {
@@ -350,15 +366,16 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
                           if (v != null) _edit((d) => d.copyWith(decGuideMode: v));
                         },
                       ),
+                      DecOneWayDitherHint(decGuideMode: phd2.decGuideMode),
                       EditableNumberRow(
-                        label: 'Dither pixels',
-                        currentValue: phd2.ditherPixels.toString(),
-                        getCanonical: () => _current.ditherPixels.toString(),
+                        label: 'Dither (main-camera pixels)',
+                        currentValue: phd2.ditherMainPx.toString(),
+                        getCanonical: () => (_current ?? phd2).ditherMainPx.toString(),
                         parse: (s) {
-                          // Mirror setDitherPixels's bound (>= 0) — see above.
-                          final v = double.tryParse(s);
+                          // Mirror setDitherMainPx's bound (>= 0) — see above.
+                          final v = context.l10n.readNumber(s);
                           if (v != null && v >= 0) {
-                            _edit((d) => d.copyWith(ditherPixels: v));
+                            _edit((d) => d.copyWith(ditherMainPx: v));
                           }
                         },
                       ),
@@ -366,7 +383,8 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
                   ),
                 ),
               ),
-              if (_hydrateError != null)
+              // Not loaded: the failure shows in the not-loaded state above.
+              if (_hydrateError != null && phd2 != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Text(
@@ -427,9 +445,10 @@ class _GuidingTuneDialogState extends ConsumerState<GuidingTuneDialog> {
     );
   }
 
-  /// The values the controls show: the draft once seeded, else the provider.
-  Phd2Settings get _current =>
-      _draft ?? ref.read(phd2SettingsProvider).value ?? const Phd2Settings();
+  /// The values the controls show: the draft once seeded, else the provider;
+  /// null while neither holds a copy.
+  Phd2Settings? get _current =>
+      _draft ?? ref.read(phd2SettingsProvider).value;
 
   /// Apply an edit to the local draft (no-op until the hydrate seeds it).
   void _edit(Phd2Settings Function(Phd2Settings) change) {

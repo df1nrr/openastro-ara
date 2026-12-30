@@ -1,6 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/state/settings/filter_set_state.dart';
 import 'package:openastroara/util/optimal_sub.dart' show defaultReadNoiseE;
 import 'package:openastroara/util/optimal_sub_calculator.dart';
@@ -23,6 +25,8 @@ Future<void> _pump(
   WidgetTester tester, {
   Map<String, double> k = const {},
   Map<String, double> bandwidth = const {},
+  CalculatorInputs initial = _rig,
+  Locale? locale,
 }) async {
   tester.view.physicalSize = const Size(1400, 2400);
   tester.view.devicePixelRatio = 1.0;
@@ -30,10 +34,17 @@ Future<void> _pump(
   await tester.pumpWidget(
     ProviderScope(
       child: MaterialApp(
-        home: OptimalSubCalculatorDialog(
-          initial: _rig,
-          kByKind: k,
-          bandwidthByKind: bandwidth,
+        locale: locale,
+        localizationsDelegates: appLocalizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: OptimalSubCalculatorForm(
+              initial: initial,
+              kByKind: k,
+              bandwidthByKind: bandwidth,
+            ),
+          ),
         ),
       ),
     ),
@@ -95,7 +106,6 @@ void main() {
     tester,
   ) async {
     await _pump(tester);
-    expect(find.text('Optimal Sub calculator'), findsOneWidget);
     // Integer rows keep their zeros: a focus-out commit must not read 50000 back as 5.
     expect(
       tester
@@ -139,6 +149,58 @@ void main() {
     await _type(tester, 'e⁻/ADU (0 = unknown)', '-0.8');
     expect(find.text('Needs e⁻/ADU of 0 or more.'), findsOneWidget);
     expect(find.byType(ErrorWidget), findsNothing);
+  });
+
+  testWidgets('every figure of the calculator has a comma in Brazilian Portuguese (#1751)', (tester) async {
+    Future<List<String>> figures(Locale locale) async {
+      await tester.pumpWidget(const SizedBox());
+      await _pump(
+        tester,
+        locale: locale,
+        initial: _rig.copyWith(surfaceBrightnessMagArcsec2: 21.5, skyCalibrationK: 0.75, filterBandwidthNm: 7),
+      );
+      return [
+        for (final t in tester.widgetList<Text>(find.byType(Text))) ?t.data,
+        for (final f in tester.widgetList<TextField>(find.byType(TextField))) ...[
+          f.controller!.text,
+          ?f.decoration?.hintText,
+        ],
+      ].where((t) => t.contains(RegExp(r'\d[.,]\d'))).toList();
+    }
+
+    final english = await figures(const Locale('en'));
+    final portuguese = await figures(const Locale('pt', 'BR'));
+    expect(english, containsAll(['1.5', contains('Suggested exposure:'), contains('Integration budget:')]));
+    expect(portuguese, hasLength(english.length));
+    expect(portuguese.where((t) => t.contains(RegExp(r'\d\.\d'))), isEmpty);
+
+    // A comma in the field is still the same figure for the sum.
+    await _type(tester, 'Read noise (e⁻)', '1,5');
+    expect(find.text('1,5'), findsOneWidget);
+  });
+
+  testWidgets('a comma marks thousands only where a thousand fits', (
+    tester,
+  ) async {
+    await _pump(tester);
+    for (final (label, typed, shows) in [
+      ('e⁻/ADU (0 = unknown)', '1,234', '1.234'),
+      ('Sky model calibration k', '1,125', '1.125'),
+      ('Aperture (mm)', '1,016', '1016'),
+      ('Focal length (mm)', '2,032', '2032'),
+      ('Full well (e⁻)', '51,400', '51400'),
+    ]) {
+      await _type(tester, label, typed);
+      expect(
+        tester
+            .widget<EditableNumberRow>(
+              find.widgetWithText(EditableNumberRow, label),
+            )
+            .currentValue,
+        shows,
+        reason: label,
+      );
+    }
   });
 
   testWidgets(

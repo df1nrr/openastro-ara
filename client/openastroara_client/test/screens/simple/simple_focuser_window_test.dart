@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,6 +23,7 @@ import 'package:openastroara/state/settings/loaded_section.dart';
 
 import '../../support/fake_section_rig.dart';
 import '../../support/imaging_sections.dart';
+import '../../support/settings_values.dart';
 
 /// A focuser that records where it was sent.
 class _Focuser extends FocuserNotifier {
@@ -112,7 +113,7 @@ Future<_Focuser> _pump(
   final focuser = _Focuser(wire);
   _live = _Live();
   _af = FakeAutofocusSection(
-    initial: afLoaded ? const AutofocusSettings() : null,
+    initial: afLoaded ? const TestAutofocusSettings() : null,
   );
   final c = _c = ProviderContainer(
     overrides: [
@@ -326,7 +327,6 @@ void main() {
     'the focuser window: position, temperature, and a coarse and a fine knob',
     (tester) async {
       await _pump(tester, _wire());
-      expect(find.text('Focuser · ZWO EAF'), findsOneWidget);
       expect(find.text('12 000'), findsOneWidget);
       expect(find.text('8.4 °C'), findsOneWidget);
       expect(_knob('coarse'), findsOneWidget);
@@ -479,8 +479,10 @@ void main() {
     expect(af.top, greaterThan(tester.getRect(find.text('Out')).bottom));
     expect(
       af.width,
-      tester.getRect(find.byKey(const Key('simple-device-focuser'))).width,
-      reason: 'full width',
+      tester
+          .getRect(find.byKey(const Key('simple-window-row-Autofocus during plans')))
+          .width,
+      reason: 'the full width of the card',
     );
   });
 
@@ -585,7 +587,7 @@ void main() {
   );
 
   testWidgets(
-    'Autofocus is green to start; while it runs the button is red, reads Cancel autofocus, and has no stop square',
+    'Autofocus is blue to start; while it runs the button is red, reads Cancel autofocus, and has no stop square',
     (tester) async {
       await _pump(tester, _wire());
       Color fill() => tester
@@ -598,7 +600,7 @@ void main() {
                 .first,
           )
           .color!;
-      expect(fill(), AraColors.accentConnected);
+      expect(fill(), AraColors.selectionBg);
       _live.running();
       await tester.pump();
       expect(
@@ -775,7 +777,7 @@ void main() {
       expect(chipFor('simple-focuser-sharp-custom'), findsOneWidget);
       expect(
         find.text(
-          "Set in Advanced Mode's Settings. Pick a preset to replace those values.",
+          'Set in All settings › Autofocus. Pick a preset to replace those values.',
         ),
         findsOneWidget,
       );
@@ -828,7 +830,7 @@ void main() {
     'a Keep focus sharp pick on the offline cache copy is refused: nothing sent, it says why (ADR 0015)',
     (tester) async {
       await _pump(tester, _wire(), afLoaded: false);
-      _c.read(autofocusSettingsProvider.notifier).seed(const AutofocusSettings());
+      _c.read(autofocusSettingsProvider.notifier).seed(const TestAutofocusSettings());
       await tester.pump();
       expect(_c.read(autofocusSettingsProvider).source, SectionSource.cache);
       await tester.tap(chipFor('simple-focuser-sharp-tight'));
@@ -869,20 +871,22 @@ void main() {
   final fonts =
       '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts';
   final hasFonts = File('$fonts/Roboto-Regular.ttf').existsSync();
+  // Loaded once, not inside each test: under Flutter 3.50 a font load in a
+  // test body leaves a system-fonts frame callback pending at teardown.
+  setUpAll(() async {
+    if (!hasFonts) return;
+    await (FontLoader('Roboto')..addFont(
+          Future.value(
+            ByteData.view(File('$fonts/Roboto-Regular.ttf').readAsBytesSync().buffer),
+          ),
+        ))
+        .load();
+  });
   for (final scale in [1.0, 1.3]) {
     testWidgets(
       'every row label fits on one line at ${scale}x text',
       skip: !hasFonts,
       (tester) async {
-        final roboto = FontLoader('Roboto')
-          ..addFont(
-            Future.value(
-              ByteData.view(
-                File('$fonts/Roboto-Regular.ttf').readAsBytesSync().buffer,
-              ),
-            ),
-          );
-        await roboto.load();
         tester.platformDispatcher.textScaleFactorTestValue = scale;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         // The window's inner width: 360 pt grown with the text, less its padding.

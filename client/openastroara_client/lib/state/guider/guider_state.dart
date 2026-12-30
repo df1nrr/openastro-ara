@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/guider_status.dart';
 import '../../models/server.dart';
 import '../../models/ws_event.dart';
+import '../../models/ws_event_types.dart';
 import '../../services/guider_api.dart';
 import '../equipment/mount_state.dart';
 import '../profile_management_state.dart';
@@ -48,14 +51,49 @@ class GuiderStatusNotifier extends AsyncNotifier<GuiderStatus?> {
   // new server's result.
   int _generation = 0;
 
+  /// #1901 — the rig pushes nothing when its own connect after a boot ends, and
+  /// the full UI reads the guider only when asked.
+  Timer? _bootConnect;
+
+  /// How often it is read meanwhile.
+  static const bootConnectInterval = Duration(seconds: 10);
+
+  void _followBootConnect(GuiderStatus? status) {
+    if (status?.connectionState
+        case GuiderConnectionState.connecting || GuiderConnectionState.waiting) {
+      _bootConnect ??= Timer.periodic(bootConnectInterval, (_) => refresh());
+    } else {
+      _bootConnect?.cancel();
+      _bootConnect = null;
+    }
+  }
+
   @override
   Future<GuiderStatus?> build() async {
     _refreshing = false;
     _generation++;
+    ref.onDispose(() => _followBootConnect(null));
+    listenSelf((_, next) => _followBootConnect(next.value));
+    // #1871 — the guide camera went, came back or did not reconnect: read it now,
+    // also where nothing polls the guider.
+    ref.listen(wsEventsProvider, (_, next) {
+      final event = next.asData?.value;
+      if (event != null && _tellsOfTheCamera(event)) {
+        // The client itself, so that a read under way does not swallow this one.
+        unawaited(refresh(ref.read(guiderApiProvider)));
+      }
+    });
     final api = ref.watch(guiderApiProvider);
     if (api == null) return null;
     return api.getStatus();
   }
+
+  static bool _tellsOfTheCamera(WsEvent event) => switch (event.type) {
+    WsEventTypes.equipmentFault || WsEventTypes.equipmentFaultActionTaken =>
+      event.payload['device_type'] == 'guider',
+    WsEventTypes.guiderEvent => event.payload['kind'] == 'camera_reconnect_failed',
+    _ => false,
+  };
 
   /// How often [connect] re-reads while the guider is connecting.
   @visibleForTesting
@@ -161,6 +199,7 @@ class GuiderStatusNotifier extends AsyncNotifier<GuiderStatus?> {
   /// [guideStartLateFailureProvider] instead (#1756).
   Future<void> startGuiding() => _guideAction((api) async {
         _dropLateStart();
+        ref.read(guideStartLateFailureProvider.notifier).clear();
         // Listening before the ask: a guider that refuses at once can answer
         // before the 202 does.
         final done = <Object?, Map<String, dynamic>>{};
@@ -271,6 +310,24 @@ class GuiderStatusNotifier extends AsyncNotifier<GuiderStatus?> {
 final guiderStatusProvider =
     AsyncNotifierProvider<GuiderStatusNotifier, GuiderStatus?>(
         GuiderStatusNotifier.new);
+
+/// While watched, the guider is read again every 2 s while it does anything and
+/// every 10 s while it is idle: some changes push nothing (a stop that lands
+/// seconds after the ask, rig 2026-11-04; a plan's Start guiding on the rig,
+/// rig 2026-11-13; a live view that starts again once its camera is back,
+/// #1871). With no guider at all (no status) it asks nothing.
+final guiderPollProvider = Provider.autoDispose<void>((ref) {
+  final busy = ref.watch(guiderStatusProvider.select((s) => switch (s.value) {
+    null => null,
+    final g => g.isBusy || g.liveViewWaits,
+  }));
+  if (busy == null) return;
+  final timer = Timer.periodic(
+    Duration(seconds: busy ? 2 : 10),
+    (_) => ref.read(guiderStatusProvider.notifier).refresh(),
+  );
+  ref.onDispose(timer.cancel);
+});
 
 /// #1756 — the last Guider start's failure that came after the start returned
 /// (the Guider had reached calibrating): null until one comes. Each failure is

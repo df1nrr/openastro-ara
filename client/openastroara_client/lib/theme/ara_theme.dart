@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'ara_colors.dart';
 
@@ -34,6 +34,16 @@ ThemeData buildAraTheme() {
       backgroundColor: AraColors.bgPanel,
       foregroundColor: AraColors.textPrimary,
       elevation: 0,
+    ),
+    // Android's back swipe comes in like its Back button, and so to what lies
+    // above the pages first. Material's own transition hands the swipe straight
+    // to the top page, under a window that covers it. This is the same
+    // transition without that.
+    pageTransitionsTheme: PageTransitionsTheme(
+      builders: {
+        ...const PageTransitionsTheme().builders,
+        TargetPlatform.android: const FadeForwardsPageTransitionsBuilder(),
+      },
     ),
     navigationRailTheme: const NavigationRailThemeData(
       backgroundColor: AraColors.bgPanel,

@@ -13,10 +13,12 @@
 #endregion "copyright"
 
 using Newtonsoft.Json;
+using OpenAstroAra.Core.Enums;
 using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Core.Utility;
+using OpenAstroAra.Sequencer.Connections;
+using OpenAstroAra.Sequencer.Container;
 using OpenAstroAra.Sequencer.Utility;
 using OpenAstroAra.Sequencer.Validations;
 using System;
@@ -31,13 +33,13 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Guider {
 
     [JsonObject(MemberSerialization.OptIn)]
     public class StartGuiding : SequenceItem, IValidatable {
-        private IGuiderMediator guiderMediator;
+        private IGuiderRole guider;
 
-        public StartGuiding(IGuiderMediator guiderMediator) {
-            this.guiderMediator = guiderMediator;
+        public StartGuiding(IGuiderRole guider) {
+            this.guider = guider;
         }
 
-        private StartGuiding(StartGuiding cloneMe) : this(cloneMe.guiderMediator) {
+        private StartGuiding(StartGuiding cloneMe) : this(cloneMe.guider) {
             CopyMetaData(cloneMe);
         }
 
@@ -65,36 +67,84 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Guider {
             }
         }
 
+        public override Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) =>
+            StartOrPause(this, guider, ItemUtility.GetPauseGate(this.Parent), () => CalibrateEachNight
+                ? guider.StartGuidingCalibratedTonightAsync(progress, token)
+                : guider.StartGuidingAsync(ForceCalibration, progress, token), progress, token);
+
+        /// <summary>Guiding comes back after a slew that stopped it, as the Start Guiding step starts it: a run whose guider
+        /// does not start pauses instead of going on unguided. A run knows what it owes (<see cref="OwedGuiding"/>);
+        /// <paramref name="stoppedGuiding"/> is for a step with no run around it.</summary>
+        internal static async Task RestartAfterSlew(IGuiderRole guider, ISequenceItem step, bool stoppedGuiding, IProgress<ApplicationStatus> progress, CancellationToken token) {
+            if (ItemUtility.GetPauseGate(step.Parent) is not null) {
+                await OwedGuiding.StartAsync(step, progress, token);
+                return;
+            }
+            if (!stoppedGuiding) {
+                return;
+            }
+            try {
+                await guider.StartGuidingAsync(false, progress, token);
+            } catch (SequenceEntityFailedException ex) when (ex is GuidingNotStartedException or EquipmentRefusedException { Cause: EquipmentRefusalCause.NotConnected }) {
+                Logger.Warning($"Guiding did not start again after the slew: {PlainReason(guider, ex.Message)}");
+            }
+        }
+
+        /// <summary>#2362 — guiding that the run owes (<see cref="OwedGuiding"/>) is settled when it is on, and also when the person
+        /// skips the step that starts it: the run then goes on without guiding.</summary>
+        internal static async Task StartOrPause(ISequenceItem step, IGuiderRole guider, PauseGate? gate, Func<Task> start, IProgress<ApplicationStatus> progress, CancellationToken token) {
+            try {
+                await StartUntilItGuides(guider, gate, start, progress, token);
+            } catch (OperationCanceledException) when (step.Status == SequenceEntityStatus.SKIPPED) {
+                OwedGuiding.Forget(step.Parent);
+                throw;
+            }
+            if (gate is not null) {
+                gate.GuidingOwed = null;
+            }
+        }
+
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A guider fault of any kind is a reason to park the run awaiting the user, with its message, not a reason to image unguided; cancellation is rethrown.")]
-        public override async Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
+        private static async Task StartUntilItGuides(IGuiderRole guider, PauseGate? gate, Func<Task> start, IProgress<ApplicationStatus> progress, CancellationToken token) {
             // A rig with a guider does not image unguided by accident: when guiding will not start the
             // run parks awaiting the user (the guider refused, lost its star, is not connected…) and
             // Resume tries again. Only a run with no pause gate (validation, standalone execution)
             // still fails the instruction outright. Night of 2026-10-03: Start Guiding failed once,
             // the run carried on unguided for an hour and every dither was skipped.
-            var gate = ItemUtility.GetPauseGate(this.Parent);
             var attempt = 0;
+            var askedAgain = false;
             while (true) {
                 attempt++;
+                var pause = gate?.InterruptToken ?? CancellationToken.None;
                 string? reason = null;
-                bool started;
+                var forGood = false;
+                var started = false;
                 try {
-                    started = CalibrateEachNight
-                        ? await guiderMediator.StartGuidingCalibratedTonight(progress, token)
-                        : await guiderMediator.StartGuiding(ForceCalibration, progress, token);
+                    await start();
+                    started = true;
                 } catch (OperationCanceledException) {
                     throw;
+                } catch (GuidingNotStartedException ex) {
+                    reason = ex.Reason;
+                    forGood = ex.EndedForGood;
                 } catch (Exception ex) {
-                    started = false;
                     reason = ex.Message;
                 }
-                // A refused start returns false without throwing; the guider's own reason is kept for the pause.
                 if (!started) {
-                    reason ??= guiderMediator.LastStartError;
+                    token.ThrowIfCancellationRequested(); // #2067 — ended by a pause or a stop: the guider refused nothing
+                    if (gate is not null && (pause.IsCancellationRequested || gate.MountStopped)) {
+                        // The same in a parallel block, where a pause does not cancel the token. Resume may have come already.
+                        gate.HoldsAfterMountStop();
+                        await gate.WaitWhilePausedAsync(token);
+                        askedAgain = false;
+                        continue;
+                    }
                 }
                 // #1875: one quiet retry before the run pauses; the first refusal is often equipment still connecting.
-                if (!started && attempt % 2 == 1) {
+                // A calibration that failed gets none: the same pulses move the same star as far as they did.
+                if (!started && !askedAgain && !forGood) {
+                    askedAgain = true;
                     Logger.Warning($"Start guiding: {reason ?? "the guider did not start guiding"} — retrying once before pausing");
                     continue;
                 }
@@ -104,7 +154,7 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Guider {
                     }
                     return;
                 }
-                var why = PlainReason(reason);
+                var why = PlainReason(guider, reason);
                 if (gate is null) {
                     throw new SequenceEntityFailedException($"Failed to start guiding: {why}");
                 }
@@ -114,30 +164,45 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Guider {
                 });
                 gate.RequestPause(PauseKind.AwaitingUser);
                 await gate.WaitWhilePausedAsync(token);
+                askedAgain = false;
                 Logger.Info("Start guiding: resumed — trying to start guiding again");
             }
         }
 
-        /// <summary>The guider's own refusal text for unconnected equipment is not a sentence for a person at the rig.
-        /// The reason is the text of a thrown error, or the guider's LastStartError after a refused start.</summary>
-        internal static string PlainReason(string? reason) {
+        /// <summary><see cref="PlainReason(string?)"/>, and why Ara did not guide on the calibration it had (#2360).</summary>
+        public static string PlainReason(IGuiderRole guider, string? reason) {
+            var plain = PlainReason(reason);
+            return guider.WhyCalibrationNoLongerFits is { } misfit
+                ? $"{plain.TrimEnd('.', ' ')}; the old calibration no longer fits, because {misfit}"
+                : plain;
+        }
+
+        /// <summary>The guider's own refusal text for unconnected equipment is not a sentence for a person at the rig,
+        /// and the guider client's text for a guider that did not answer names a program the user does not see
+        /// (#1589). The reason is the text of a thrown error, or the guider's own words for a start that did not work.</summary>
+        public static string PlainReason(string? reason) {
             if (string.IsNullOrWhiteSpace(reason)) {
                 return "the guider did not start guiding";
             }
-            return reason.Contains("equipment must be connected", StringComparison.OrdinalIgnoreCase)
-                ? "the guider's camera or mount is not connected"
+            if (reason.Contains("equipment must be connected", StringComparison.OrdinalIgnoreCase)) {
+                return "the guider's camera or mount is not connected";
+            }
+            // "RA Calibration Failed: star did not move enough", "DEC Calibration Failed: …", "Backlash Clearing Failed: …"
+            if (reason.EndsWith("Failed: star did not move enough", StringComparison.OrdinalIgnoreCase)) {
+                var axis = reason.StartsWith("RA", StringComparison.OrdinalIgnoreCase) ? "RA" : "Dec";
+                return $"the calibration failed: the guide star did not move enough in {axis}";
+            }
+            return reason.Contains("Unable to get response from phd2", StringComparison.OrdinalIgnoreCase)
+                ? "the guider did not answer"
                 : reason;
         }
 
         public bool Validate() {
             bool validated = true;
             var i = new List<string>();
-            if (!guiderMediator.GetInfo().Connected) {
+            if (!guider.GetReading().Connected) {
                 i.Add(Loc.Instance["LblGuiderNotConnected"]);
                 validated = false;
-            }
-            if (ForceCalibration && !guiderMediator.GetInfo().CanClearCalibration) {
-                i.Add(Loc.Instance["LblGuiderCannotClearCalibration"]);
             }
             Issues = i;
 

@@ -1,7 +1,12 @@
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
 import 'package:openastroara/models/discovered_device.dart';
 import 'package:openastroara/models/equipment_device_status.dart';
@@ -16,6 +21,8 @@ import 'package:openastroara/state/equipment/rotator_command_state.dart';
 import 'package:openastroara/state/equipment/rotator_state.dart';
 import 'package:openastroara/state/saved_server_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
+
+import '../../../support/refused_answer.dart';
 
 class _FakeSavedServerService implements SavedServerService {
   _FakeSavedServerService(this._stored);
@@ -43,9 +50,13 @@ class _FakeRotatorApi implements EquipmentDeviceClient<RotatorStatus> {
       calls.add('connect:${device.name}');
   @override
   Future<void> disconnect() async => calls.add('disconnect');
+  /// Holds the answer of a command until the test gives it.
+  Completer<void>? answer;
   @override
-  Future<void> command(String subpath, [Map<String, dynamic>? body]) async =>
-      calls.add('command:$subpath:$body');
+  Future<void> command(String subpath, [Map<String, dynamic>? body]) async {
+    calls.add('command:$subpath:$body');
+    await answer?.future;
+  }
   @override
   void close() {}
 }
@@ -84,7 +95,7 @@ class _Run extends SequenceRunStateNotifier {
 }
 
 Future<_FakeRotatorApi> _pump(WidgetTester tester, RotatorStatus? status,
-    {bool planRunning = false}) async {
+    {bool planRunning = false, Locale? locale, ValueListenable<bool>? open}) async {
   await _wideSurface(tester);
   final api = _FakeRotatorApi(status);
   await tester.pumpWidget(ProviderScope(
@@ -94,8 +105,19 @@ Future<_FakeRotatorApi> _pump(WidgetTester tester, RotatorStatus? status,
           _FakeSavedServerService(const [AraServer(hostname: 'h', port: 5555)])),
       rotatorApiFactoryProvider.overrideWithValue((_) => api),
       sequenceRunStateProvider.overrideWith(() => _Run(planRunning)),
+      sequenceApiProvider.overrideWithValue(null),
     ],
-    child: const MaterialApp(home: Scaffold(body: EquipmentRotatorPanel())),
+    child: MaterialApp(
+      locale: locale,
+      localizationsDelegates: appLocalizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(
+        body: ValueListenableBuilder(
+          valueListenable: open ?? ValueNotifier(true),
+          builder: (_, open, _) => open ? const EquipmentRotatorPanel() : const SizedBox(),
+        ),
+      ),
+    ),
   ));
   await tester.pumpAndSettle();
   return api;
@@ -154,6 +176,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.calls.any((c) => c.startsWith('command:reverse:')), isTrue,
         reason: api.calls.toString());
+  });
+
+  // #1751: the help of the rotator limits names this switch.
+  testWidgets('the reverse toggle has its name in Brazilian Portuguese', (tester) async {
+    await _pump(tester, _status(), locale: const Locale('pt', 'BR'));
+    expect(find.text('Inverter direção'), findsOneWidget);
   });
 
   testWidgets('no reverse toggle when the device cannot reverse', (tester) async {
@@ -246,6 +274,67 @@ void main() {
     await tester.pump(const Duration(milliseconds: 3500));
     await tester.pump();
     expect(find.text("Couldn't move the rotator"), findsOneWidget);
+  });
+
+  testWidgets('Stop right after Move halts it and is no failed move', (
+    tester,
+  ) async {
+    final api = await _pump(tester, _status());
+    await tester.enterText(find.byType(TextField), '270');
+    await tester.tap(find.widgetWithText(FilledButton, 'Move'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('rotator-stop')));
+    await tester.pump();
+    expect(sent(api, 'halt'), isTrue, reason: api.calls.toString());
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.text("Couldn't move the rotator"), findsNothing);
+  });
+
+  testWidgets('a refusal that comes after the page closed is still said (#1751)', (tester) async {
+    final open = ValueNotifier(true);
+    final api = await _pump(tester, _status(), open: open);
+    api.answer = Completer();
+    await tester.tap(find.byType(Switch).first);
+    await tester.pump();
+    expect(sent(api, 'reverse'), isTrue, reason: api.calls.toString());
+    open.value = false;
+    await tester.pump();
+    api.answer!.completeError(StateError('x'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining("Couldn't set reverse"), findsOneWidget);
+  });
+
+  testWidgets('a failed move names the move in Brazilian Portuguese (#1751)', (tester) async {
+    final api = await _pump(tester, _status(), locale: const Locale('pt', 'BR'));
+    api.answer = Completer();
+    await tester.enterText(find.byType(TextField), '270');
+    await tester.tap(find.widgetWithText(FilledButton, 'Mover'));
+    await tester.pump();
+    expect(sent(api, 'move'), isTrue, reason: api.calls.toString());
+    api.answer!.completeError(StateError('x'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Não foi possível mover: '), findsOneWidget);
+  });
+
+  testWidgets('a command the rig refuses because no rotator is connected says so in Brazilian Portuguese (#2366)', (tester) async {
+    for (final (command, act) in [
+      ('move', find.widgetWithText(FilledButton, 'Mover')),
+      ('sync', find.widgetWithText(OutlinedButton, 'Sincronizar')),
+      ('halt', find.byKey(const Key('rotator-stop'))),
+      ('reverse', find.byType(Switch).first),
+    ]) {
+      await tester.pumpWidget(const SizedBox());
+      final api = await _pump(tester, _status(), locale: const Locale('pt', 'BR'));
+      api.answer = Completer();
+      await tester.enterText(find.byType(TextField), '270');
+      await tester.tap(act);
+      await tester.pump();
+      expect(sent(api, command), isTrue, reason: api.calls.toString());
+      api.answer!.completeError(refusedAnswer('rotator-not-connected'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Nenhum rotador está conectado. Conecte-o'), findsOneWidget, reason: command);
+    }
   });
 
   testWidgets('no device connected shows the empty state + Connect…',

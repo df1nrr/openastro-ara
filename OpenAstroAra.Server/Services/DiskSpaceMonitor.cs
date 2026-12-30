@@ -344,7 +344,9 @@ namespace OpenAstroAra.Server.Services {
                 } else if (ShouldPauseSequence(policy)) {
                     // #1185 — the §35 safety pause: the run suspends at the next instruction boundary and
                     // the pre-capture check refuses new frames; freeing space and resuming picks it back up.
-                    pausedRuns = (await _sequencer.PauseActiveRunsAsync(ct)).Count;
+                    var paused = await _sequencer.PauseActiveRunsAsync(ct);
+                    _sequencer.LeaveToThePerson(paused, alsoAdoptable: false);
+                    pausedRuns = paused.Count;
                     if (pausedRuns > 0) {
                         LogPausedSequences(pausedRuns, freeGb, saveDir);
                     }
@@ -385,8 +387,8 @@ namespace OpenAstroAra.Server.Services {
                         Dismissed: false,
                         DismissedUtc: null,
                         Payload: null,
-                        RelatedEntityType: null,
-                        RelatedEntityId: null),
+                        RelatedEntityType: NotificationConditions.RelatedEntityType,
+                        RelatedEntityId: EventType),
                     ct);
             }
 
@@ -405,8 +407,8 @@ namespace OpenAstroAra.Server.Services {
                         Dismissed: false,
                         DismissedUtc: null,
                         Payload: null,
-                        RelatedEntityType: null,
-                        RelatedEntityId: null),
+                        RelatedEntityType: NotificationConditions.RelatedEntityType,
+                        RelatedEntityId: EventType),
                     ct);
             }
         }

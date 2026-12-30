@@ -19,6 +19,7 @@ using OpenAstroAra.Core.Model;
 using OpenAstroAra.Equipment.Equipment.MyTelescope;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Profile.Interfaces;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem;
 using OpenAstroAra.Sequencer.SequenceItem.Platesolving;
 using OpenAstroAra.Sequencer.SequenceItem.Telescope;
@@ -49,20 +50,20 @@ namespace OpenAstroAra.Test {
         private static Mock<ITelescopeMediator> Mount() {
             var mount = new Mock<ITelescopeMediator>();
             mount.Setup(m => m.GetInfo()).Returns(new TelescopeInfo { Connected = true, AtPark = false });
-            mount.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            mount.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
             return mount;
         }
 
-        private static Mock<IGuiderMediator> Guider(bool wasGuiding, List<string>? order = null) {
-            var guider = new Mock<IGuiderMediator>();
-            guider.Setup(g => g.StopGuiding(It.IsAny<CancellationToken>())).Returns(() => {
+        private static Mock<IGuiderRole> Guider(bool wasGuiding, List<string>? order = null) {
+            var guider = new Mock<IGuiderRole>();
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>())).Returns(() => {
                 order?.Add("stop_guiding");
                 return Task.FromResult(wasGuiding);
             });
-            guider.Setup(g => g.StartGuiding(It.IsAny<bool>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
+            guider.Setup(g => g.StartGuidingAsync(It.IsAny<bool>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
                 .Returns(() => {
                     order?.Add("start_guiding");
-                    return Task.FromResult(true);
+                    return Task.CompletedTask;
                 });
             return guider;
         }
@@ -103,7 +104,7 @@ namespace OpenAstroAra.Test {
             Assert.That(seen, Is.Not.Null, "the step never centred: a blind slew lands wherever the mount's pointing model says");
             Assert.That(seen!.RA, Is.EqualTo(target.Coordinates.RA).Within(1e-9));
             Assert.That(seen.Dec, Is.EqualTo(target.Coordinates.Dec).Within(1e-9));
-            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()), Times.Never,
+            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()), Times.Never,
                 "the centring executor owns the slew; a second blind slew first would only add a goto");
         }
 
@@ -113,7 +114,7 @@ namespace OpenAstroAra.Test {
             var item = new SlewScopeToRaDec(Mount().Object, Guider(wasGuiding: false).Object, Profile(centerAfterSlew: true),
                 Centering(converges: false).Object) { Coordinates = Helix() };
 
-            await Assert.ThrowsAsync<SequenceEntityFailedException>(() => item.Execute(NoProgress, CancellationToken.None));
+            await Assert.ThrowsAsync<CenteringFailedException>(() => item.Execute(NoProgress, CancellationToken.None));
         }
 
         [Test]
@@ -128,7 +129,7 @@ namespace OpenAstroAra.Test {
 
             await item.Execute(NoProgress, CancellationToken.None);
 
-            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()), Times.Once);
+            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()), Times.Once);
             centering.VerifyNoOtherCalls();
         }
 
@@ -156,7 +157,7 @@ namespace OpenAstroAra.Test {
 
             await item.Execute(NoProgress, CancellationToken.None);
 
-            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()), Times.Once);
+            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()), Times.Once);
             centering.VerifyNoOtherCalls();
         }
 
@@ -170,7 +171,7 @@ namespace OpenAstroAra.Test {
 
             await item.Execute(NoProgress, CancellationToken.None);
 
-            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()), Times.Once);
+            mount.Verify(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [Test]
@@ -193,7 +194,7 @@ namespace OpenAstroAra.Test {
             profile.ActiveProfile.PlateSolveSettings.SlewToTarget = true;
             var factory = OpenAstroAra.Server.Services.HeadlessSequencerFactory.WithDefaults(
                 telescopeMediator: Mount().Object,
-                guiderMediator: Guider(wasGuiding: false).Object,
+                guider: Guider(wasGuiding: false).Object,
                 profileService: profile,
                 centeringExecutor: centering.Object);
             var item = factory.GetItem<SlewScopeToRaDec>();

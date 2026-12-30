@@ -1,8 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/state/profile_management_state.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/models/equipment_device_status.dart';
@@ -18,6 +20,7 @@ import 'package:openastroara/state/settings/optics_settings_state.dart';
 import 'package:openastroara/widgets/settings/editable_field.dart';
 
 import '../../../support/fake_section_rig.dart';
+import '../../../support/settings_values.dart';
 
 /// #1264 Imaging → Unguided: the stored ceiling, its ladder and Recalibrate.
 class _Fixed extends TrackingCalibrationNotifier {
@@ -34,11 +37,13 @@ class _Fixed extends TrackingCalibrationNotifier {
 }
 
 class _SeededMount extends MountNotifier {
-  _SeededMount(this._v, {this.neverLoads = false});
+  _SeededMount(this._v, {this.neverLoads = false, this.fails = false});
   final MountStatus? _v;
-  final bool neverLoads;
+  final bool neverLoads, fails;
   @override
-  Future<MountStatus?> build() => neverLoads ? Completer<MountStatus?>().future : Future.value(_v);
+  Future<MountStatus?> build() => fails
+      ? Future.error(StateError('a raw error'))
+      : neverLoads ? Completer<MountStatus?>().future : Future.value(_v);
 }
 
 MountStatus _mount(MountSpecSheet? specs) => MountStatus(
@@ -57,6 +62,8 @@ Future<_Fixed> _pump(
   MountSpecSheet? specs,
   bool mountKnown = false,
   bool mountLoading = false,
+  bool mountFails = false,
+  Locale? locale,
 }) async {
   tester.view.physicalSize = const Size(1600, 1600);
   tester.view.devicePixelRatio = 1.0;
@@ -72,12 +79,17 @@ Future<_Fixed> _pump(
           FakeSectionRig({
             'unguided': rigDefaults['unguided'],
             'optics': rigDefaults['optics'],
+            // The site loads itself (its seeing feeds the basis hint).
+            'site': rigDefaults['site'],
           }).api(),
         ),
         trackingCalibrationProvider.overrideWith(() => notifier),
-        mountProvider.overrideWith(() => _SeededMount(mountKnown ? _mount(specs) : null, neverLoads: mountLoading)),
+        mountProvider.overrideWith(() => _SeededMount(mountKnown ? _mount(specs) : null, neverLoads: mountLoading, fails: mountFails)),
       ],
       child: MaterialApp(
+        locale: locale,
+        localizationsDelegates: appLocalizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
         builder: (context, child) => MediaQuery(
           data: MediaQuery.of(context)
               .copyWith(textScaler: const TextScaler.linear(0.5)),
@@ -180,6 +192,28 @@ void main() {
     expect(find.textContaining('No spec sheet for this mount'), findsOneWidget);
   });
 
+  testWidgets('the spec-sheet row is wholly in Brazilian Portuguese (#1751)', (tester) async {
+    const pt = Locale('pt', 'BR');
+    Future<void> row(String value) async {
+      expect(find.text('Ficha técnica da montagem'), findsOneWidget);
+      expect(find.text(value), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    }
+
+    // A sheet that does not name its mount.
+    await _pump(tester, connected: true, mountKnown: true, locale: pt,
+        specs: const MountSpecSheet(source: 'manufacturer', wormPeriodS: 638, periodicErrorPpArcsec: 25, hasPec: true));
+    await row('Esta montagem: Erro periódico de 25″ p-p em 638 s · fabricante · PEC disponível');
+    await _pump(tester, connected: true, mountKnown: true, locale: pt);
+    await row('Sem ficha técnica para esta montagem — a primeira execução sem guiagem mede o limite com exposições cada vez mais longas.');
+    await _pump(tester, connected: true, locale: pt);
+    await row('Montagem não conectada.');
+    await _pump(tester, connected: true, mountLoading: true, locale: pt);
+    await row('Lendo a montagem…');
+    await _pump(tester, connected: true, mountFails: true, locale: pt);
+    await row('Não foi possível ler a montagem — verifique a conexão dela.');
+  });
+
   testWidgets('#1264 the knobs edit the Unguided settings (guard switch, ladder text)', (tester) async {
     await _pump(tester, connected: true, mountKnown: true);
     final element = tester.element(find.byType(ImagingUnguidedPanel));
@@ -246,8 +280,8 @@ void main() {
   });
 
   test('#1264 basisGapFor names the missing figure, and only then', () {
-    const noOptics = OpticsSettings();
-    const optics = OpticsSettings(focalLengthMm: 447, pixelSizeUm: 3.76);
+    const noOptics = TestOpticsSettings();
+    const optics = TestOpticsSettings(focalLengthMm: 447, pixelSizeUm: 3.76);
     expect(basisGapFor('max', optics: noOptics, seeingArcsec: 0), isNull);
     expect(basisGapFor('pixel', optics: noOptics, seeingArcsec: 3), contains('optics'));
     expect(basisGapFor('pixel', optics: optics, seeingArcsec: 0), isNull);

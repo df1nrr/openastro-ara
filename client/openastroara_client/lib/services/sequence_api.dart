@@ -1,10 +1,27 @@
 import 'package:dio/dio.dart';
 
+import '../models/sequence/nina_dom.dart';
 import '../models/sequence/nina_sequence_parser.dart';
 import '../models/sequence/sequence_node.dart';
 import '../models/sequence/sequence_share_export.dart';
 import '../models/sequence/sequence_summary.dart';
 import '../models/server.dart';
+
+/// #2168 — the daemon refused a live setting edit because the plan changed
+/// since the client read it (someone added, removed or moved an item): 409
+/// with the `sequence-plan-changed` problem type.
+bool isPlanChangedError(Object e) {
+  if (e is! DioException || e.response?.statusCode != 409) return false;
+  final data = e.response?.data;
+  final type = data is Map ? data['type'] : null;
+  return type is String && type.endsWith('/sequence-plan-changed');
+}
+
+/// The rig's daemon is from before `skip-target`. Never answered with
+/// `skip-current` instead: that goes on with the same target.
+class SkipTargetUnsupported implements Exception {
+  const SkipTargetUnsupported();
+}
 
 /// The §38 sequencer operations the state layer depends on. An interface so
 /// tests can supply a pure fake (no Dio); [SequenceApi] is the Dio-backed
@@ -80,7 +97,14 @@ abstract interface class SequenceClient {
   Future<SequenceRunStateInfo?> getRunState(String id);
 
   Future<String> start(String id);
+  /// #2172 — Pause now: the exposure in progress stops, is not saved or
+  /// counted, and is taken again on Resume.
   Future<String> pause(String id);
+
+  /// #2172 — "Pause after this frame": the exposure in progress finishes and
+  /// is filed, then the run pauses. An older daemon ignores the body and
+  /// pauses after the frame anyway.
+  Future<String> pauseAfterFrame(String id);
 
   /// §38.10 resume with options: [recenter] plate-solves + re-centers the
   /// paused target before imaging continues (daemon skips it when the run
@@ -88,10 +112,26 @@ abstract interface class SequenceClient {
   /// an autofocus sweep. Both execute BEFORE the pause gate releases.
   Future<String> resume(String id, {bool recenter = true, bool refocus = false});
 
+  /// #2344 — the answer "image at the angle the camera has now" to a run that
+  /// waits for the camera to be turned ([SequenceRunStateInfo.cameraTurn]): it
+  /// goes on, and does not ask again for this target.
+  Future<String> resumeAtCameraAngle(String id);
+
   /// §38 skip-current: cancel whatever the run is executing right now (e.g. a
   /// target that's no longer well-positioned) so the sequence advances to the
   /// next item. A no-op the daemon still 202-accepts when nothing is running.
   Future<String> skipCurrent(String id);
+
+  /// End the target the run is on, every frame of it (or its Flats or
+  /// Calibration block); [skipCurrent] ends only the step in hand. A paused run
+  /// stays paused before the next entry. 409 when no target is in hand;
+  /// [SkipTargetUnsupported] from a rig with an older daemon.
+  Future<String> skipTarget(String id);
+
+  /// #1875 — the frames done per row of each entry of the plan, by the entry's
+  /// name: the rig's own count, so a target that ended early reads short.
+  /// Null for an unknown id.
+  Future<Map<String, List<int>>?> getPlanFrames(String id);
   Future<String> abort(String id);
   Future<String> stop(String id);
 
@@ -126,6 +166,16 @@ abstract interface class SequenceClient {
   /// [newIndex] within its parent (destination must be after the running
   /// item). Returns the updated detail.
   Future<SequenceDetail> moveRunItem(String id, List<int> path, int newIndex);
+
+  /// #2168 live mid-run edit: change settings (exposure time, a loop's count,
+  /// …) on the RUNNING or paused plan. Steps that start later use the new
+  /// values; the frame in hand keeps its own. All-or-nothing: a refusal
+  /// (409/422 with the daemon's reason) changes nothing. Returns the updated
+  /// detail. [baseModifiedUtc] is the `modified_utc` of the copy the paths
+  /// came from: when the plan changed since, the daemon changes nothing and
+  /// answers 409 `sequence-plan-changed` ([isPlanChangedError]).
+  Future<SequenceDetail> setRunFields(String id, List<FieldChange> changes,
+      {String? baseModifiedUtc});
 
   /// §70.5 share-export: fetch the sequence's shareable manifest
   /// (`POST /{id}/share-export`) so the client can write it to a `.araseq.json`
@@ -404,13 +454,54 @@ class SequenceApi implements SequenceClient {
   Future<String> pause(String id) => _lifecycle(id, 'pause');
 
   @override
+  Future<String> pauseAfterFrame(String id) =>
+      _lifecycle(id, 'pause', body: {'after_frame': true});
+
+  @override
   Future<String> resume(String id,
           {bool recenter = true, bool refocus = false}) =>
       _lifecycle(id, 'resume',
           body: {'recenter': recenter, 'refocus': refocus});
 
   @override
+  Future<String> resumeAtCameraAngle(String id) => _lifecycle(id, 'resume',
+      body: {'recenter': false, 'refocus': false, 'keep_camera_angle': true});
+
+  @override
   Future<String> skipCurrent(String id) => _lifecycle(id, 'skip-current');
+
+  @override
+  Future<String> skipTarget(String id) async {
+    try {
+      return await _lifecycle(id, 'skip-target');
+    } on DioException catch (e) {
+      // The route answers an unknown run with a 409: a 404 is no route.
+      if (e.response?.statusCode == 404) throw const SkipTargetUnsupported();
+      rethrow;
+    }
+  }
+
+  @override
+  Future<Map<String, List<int>>?> getPlanFrames(String id) async {
+    try {
+      final res = await _dio.get<dynamic>(
+          '/api/v1/sequences/${Uri.encodeComponent(id)}/plan');
+      return {
+        if (res.data case {'targets': final List<dynamic> targets})
+          for (final t in targets)
+            if (t case {'name': final String name, 'rows': final List<dynamic> rows})
+              name: [
+                for (final r in rows)
+                  r is Map && r['frames_done'] is num
+                      ? (r['frames_done'] as num).toInt()
+                      : 0,
+              ],
+      };
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) return null;
+      rethrow;
+    }
+  }
 
   @override
   Future<String> abort(String id) => _lifecycle(id, 'abort');
@@ -452,6 +543,17 @@ class SequenceApi implements SequenceClient {
               options: options,
               data: {'path': path, 'new_index': newIndex}));
 
+  @override
+  Future<SequenceDetail> setRunFields(String id, List<FieldChange> changes,
+          {String? baseModifiedUtc}) =>
+      _liveEdit(
+          id,
+          (url, options) => _dio.post<dynamic>(url, options: options, data: {
+                'changes': [for (final c in changes) c.toJson()],
+                'base_modified_utc': ?baseModifiedUtc,
+              }),
+          endpoint: 'fields');
+
   /// Shared §38.9 live-edit plumbing: build the run-items URL, stamp a fresh
   /// Idempotency-Key (a retry after a lost response replays the original
   /// outcome daemon-side instead of double-applying against a live run), run
@@ -461,13 +563,14 @@ class SequenceApi implements SequenceClient {
   Future<SequenceDetail> _liveEdit(
       String id,
       Future<Response<dynamic>> Function(String url, Options options)
-          send) async {
+          send,
+      {String endpoint = 'items'}) async {
     if (id.isEmpty) {
       throw ArgumentError.value(id, 'id', 'sequence id must not be empty');
     }
     final key = 'le-${DateTime.now().microsecondsSinceEpoch}-'
         '${identityHashCode(this).toRadixString(16)}';
-    final url = '/api/v1/sequences/${Uri.encodeComponent(id)}/run/items';
+    final url = '/api/v1/sequences/${Uri.encodeComponent(id)}/run/$endpoint';
     final options = Options(headers: {'Idempotency-Key': key});
     Response<dynamic> res;
     try {

@@ -1,5 +1,5 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../services/storage_space_api.dart';
@@ -96,7 +96,7 @@ class _SessionStatsPanelState extends ConsumerState<SessionStatsPanel> {
       children: [
         const SettingsSectionHeader('Statistics'),
         Text(
-          'Every chart in the Stats tab — and the image library — is built '
+          'Everything on the Stats page — and in the image library — is built '
           'from the frame catalog on your rig. The catalog normally follows '
           'your imaging automatically; these tools are for when it and '
           'reality disagree.',

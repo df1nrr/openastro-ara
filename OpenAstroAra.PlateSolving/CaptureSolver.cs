@@ -15,7 +15,6 @@
 using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Utility;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Equipment.Model;
 using OpenAstroAra.PlateSolving.Interfaces;
 using OpenAstroAra.Profile.Interfaces;
@@ -29,15 +28,15 @@ using System.Threading.Tasks;
 namespace OpenAstroAra.PlateSolving {
 
     public class CaptureSolver : ICaptureSolver {
-        private IImagingMediator imagingMediator;
-        private IFilterWheelMediator filterWheelMediator;
+        private IPlateSolveCamera camera;
+        private IPlateSolveFilterWheel filterWheel;
 
         public CaptureSolver(IPlateSolver plateSolver,
                 IPlateSolver blindSolver,
-                IImagingMediator imagingMediator,
-                IFilterWheelMediator filterWheelMediator) {
-            this.imagingMediator = imagingMediator;
-            this.filterWheelMediator = filterWheelMediator;
+                IPlateSolveCamera camera,
+                IPlateSolveFilterWheel filterWheel) {
+            this.camera = camera;
+            this.filterWheel = filterWheel;
             this.ImageSolver = new ImageSolver(plateSolver, blindSolver);
         }
 
@@ -48,9 +47,9 @@ namespace OpenAstroAra.PlateSolving {
             PlateSolveResult plateSolveResult;
             do {
                 remainingAttempts--;
-                var oldFilter = filterWheelMediator.GetInfo()?.SelectedFilter;
+                var oldFilter = filterWheel.SelectedFilter;
                 progress?.Report(new ApplicationStatus() { Status = Loc.Instance["LblCameraStateExposing"] });
-                var renderedImage = await imagingMediator.CaptureAndPrepareImage(seq, new PrepareImageParameters(detectStars: false), ct, progress);
+                var renderedImage = await camera.CaptureAndPrepareImage(seq, new PrepareImageParameters(detectStars: false), ct, progress);
                 progress?.Report(new ApplicationStatus() { Status = string.Empty });
 
                 if (renderedImage == null) {
@@ -58,7 +57,7 @@ namespace OpenAstroAra.PlateSolving {
                 } else {
                     Task filterChangeTask = Task.CompletedTask;
                     if (oldFilter != null) {
-                        filterChangeTask = filterWheelMediator.ChangeFilter(oldFilter, token: ct);
+                        filterChangeTask = filterWheel.ChangeFilter(oldFilter, token: ct);
                     }
 
                     solveProgress?.Report(
@@ -70,6 +69,9 @@ namespace OpenAstroAra.PlateSolving {
                     ct.ThrowIfCancellationRequested();
 
                     plateSolveResult = await ImageSolver.Solve(renderedImage.RawImageData, parameter, progress, ct);
+                    if (renderedImage.RawImageData?.MetaData?.Image?.ExposureStart is DateTime start && start > DateTime.MinValue) {
+                        plateSolveResult.ExposureStart = start.ToUniversalTime();
+                    }
 
                     solveProgress?.Report(
                         new PlateSolveProgress {
@@ -85,6 +87,15 @@ namespace OpenAstroAra.PlateSolving {
                         // frame is valid regardless; like CenteringSolver's finally-restore it is
                         // best-effort and must not mask the solve result.
                         Logger.Warning($"Restoring filter after plate-solve capture failed: {ex.Message}");
+                    }
+
+                    if (!plateSolveResult.Success
+                            && (parameter.StarCheck == StarCheck.StopWhenBlurred || (parameter.StarCheck == StarCheck.NameTheCause && remainingAttempts <= 0))) {
+                        plateSolveResult.Stars = await Task.Run(() => FrameStarsJudge.Judge(renderedImage.RawImageData, parameter, ct), CancellationToken.None);
+                        if (parameter.StarCheck == StarCheck.StopWhenBlurred && plateSolveResult.Stars == FrameStars.Blurred) {
+                            Logger.Warning("Plate solve: the stars are blurred, so the same exposure is not tried again");
+                            return plateSolveResult;
+                        }
                     }
 
                     if (!plateSolveResult.Success && remainingAttempts > 0) {

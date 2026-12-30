@@ -12,8 +12,8 @@
 
 #endregion "copyright"
 
+using OpenAstroAra.TestHarness.Net;
 using System.Collections.Concurrent;
-using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -41,7 +41,8 @@ public sealed class FakeGuider : IAsyncDisposable {
         public SemaphoreSlim WriteLock { get; } = new(1, 1);
     }
 
-    private readonly TcpListener _listener;
+    private readonly HeldPort _port;
+    private readonly Socket _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _acceptLoop;
     private readonly ConcurrentDictionary<Connection, byte> _connections = new();
@@ -51,10 +52,9 @@ public sealed class FakeGuider : IAsyncDisposable {
     private readonly Dictionary<string, Func<JsonObject, JsonNode?>> _rpcResults = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _receivedMethods = [];
 
-    private FakeGuider(int port) {
-        _listener = new TcpListener(IPAddress.Loopback, port);
-        _listener.Start();
-        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+    private FakeGuider(HeldPort port, Socket listener) {
+        _port = port;
+        _listener = listener;
         // PHD2 greets every new connection with Version then an initial AppState.
         _onConnectEvents.Add(PhdEvents.Version());
         _onConnectEvents.Add(PhdEvents.AppState("Stopped"));
@@ -62,16 +62,25 @@ public sealed class FakeGuider : IAsyncDisposable {
     }
 
     /// <summary>The loopback TCP port the fake guider is listening on.</summary>
-    public int Port { get; }
+    public int Port => _port.Port;
 
     /// <summary>The number of currently-open client connections — lets a test wait deterministically for an accept/close.</summary>
     public int ConnectionCount => _connections.Count;
 
-    /// <summary>
-    /// Starts a fake guider on an ephemeral loopback port (pass 4400 to mimic the real
-    /// daemon's well-known port in a non-parallel rig).
-    /// </summary>
-    public static FakeGuider Start(int port = 0) => new(port);
+    /// <summary>Starts a fake guider on an ephemeral loopback port.</summary>
+    public static FakeGuider Start() {
+        var port = HeldPort.Listening(out var listener);
+        return new(port, listener);
+    }
+
+    /// <summary>Starts a fake guider on a port the test held so far (a guider that comes up later). The guider owns
+    /// the port from here on and lets it go when it is disposed.</summary>
+    public static FakeGuider Start(HeldPort port) {
+        ArgumentNullException.ThrowIfNull(port);
+        var listener = port.Bind();
+        listener.Listen();
+        return new(port, listener);
+    }
 
     /// <summary>
     /// The RPC method names received so far, in order. Returns a fresh array snapshot on
@@ -80,6 +89,22 @@ public sealed class FakeGuider : IAsyncDisposable {
     public IReadOnlyList<string> ReceivedMethods {
         get { lock (_gate) { return _receivedMethods.ToArray(); } }
     }
+
+    /// <summary>
+    /// Registers a listener that is told of every RPC request, in arrival order, before its reply is
+    /// worked out and sent. It gets its own copy of the request (method, params, id), so a test can keep
+    /// one ordered record of everything a client asked, whether or not the method has a scripted reply.
+    /// It runs on the connection's thread: a slow listener holds that reply back, and a throwing one is
+    /// ignored.
+    /// </summary>
+    public void OnAnyRequest(Action<JsonObject> listener) {
+        ArgumentNullException.ThrowIfNull(listener);
+        lock (_gate) {
+            _requestListeners.Add(listener);
+        }
+    }
+
+    private readonly List<Action<JsonObject>> _requestListeners = [];
 
     /// <summary>
     /// Overrides the result returned for an RPC <paramref name="method"/>. The factory
@@ -166,13 +191,15 @@ public sealed class FakeGuider : IAsyncDisposable {
 
     private async Task AcceptLoopAsync() {
         while (!_cts.IsCancellationRequested) {
-            TcpClient client;
+            Socket client;
             try {
-                client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                client = await _listener.AcceptAsync(_cts.Token).ConfigureAwait(false);
             } catch (OperationCanceledException) {
                 return;
             } catch (SocketException) {
                 return; // listener stopped during disposal
+            } catch (ObjectDisposedException) {
+                return; // likewise
             }
             // Gate the handler on `started` so the body (and thus its completion +
             // the removing continuation) can't run before _inFlight[task] is set —
@@ -190,10 +217,9 @@ public sealed class FakeGuider : IAsyncDisposable {
         }
     }
 
-    private async Task HandleConnectionAsync(TcpClient client) {
+    private async Task HandleConnectionAsync(Socket client) {
         client.NoDelay = true;
-        using var owned = client;
-        var stream = client.GetStream();
+        using var stream = new NetworkStream(client, ownsSocket: true);
         var conn = new Connection { Stream = stream };
         _connections[conn] = 0;
         try {
@@ -257,6 +283,7 @@ public sealed class FakeGuider : IAsyncDisposable {
             _rpcResults.TryGetValue(method, out factory);
             _rawRpcLines.TryGetValue(method, out raw);
         }
+        NotifyRequestReceived(request);
         if (raw is not null) {
             var rawLine = raw(id?.ToJsonString() ?? "null");
             await WriteAsync(conn, Encoding.ASCII.GetBytes(rawLine + Environment.NewLine), _cts.Token).ConfigureAwait(false);
@@ -267,10 +294,12 @@ public sealed class FakeGuider : IAsyncDisposable {
         // get_app_state defaults to "Stopped" — the state the on-connect AppState event announces —
         // so the client's StopCapture/WaitForAppState(STOPPED) returns at once instead of polling a
         // "0" answer until its 10 s deadline (#1265: every profile push paid that twice).
+        // get_camera_binning defaults to 1: no guider with a camera answers 0, and a dark build needs an answer (#2321).
         JsonObject response;
         try {
             JsonNode? result = factory is not null ? factory(request)
                 : method == "get_app_state" ? "Stopped"
+                : method == "get_camera_binning" ? 1
                 : 0;
             response = new JsonObject {
                 ["jsonrpc"] = "2.0",
@@ -290,6 +319,22 @@ public sealed class FakeGuider : IAsyncDisposable {
             };
         }
         await WriteAsync(conn, Frame(response), _cts.Token).ConfigureAwait(false);
+    }
+
+    private void NotifyRequestReceived(JsonObject request) {
+        Action<JsonObject>[] listeners;
+        lock (_gate) {
+            listeners = [.. _requestListeners];
+        }
+        foreach (var listener in listeners) {
+            try {
+                listener((JsonObject)request.DeepClone());
+            }
+#pragma warning disable CA1031 // a test's listener may throw anything; the client still gets its reply
+            catch (Exception) {
+#pragma warning restore CA1031
+            }
+        }
     }
 
     private static async Task WriteAsync(Connection conn, byte[] line, CancellationToken cancellationToken) {
@@ -319,10 +364,14 @@ public sealed class FakeGuider : IAsyncDisposable {
     private static byte[] Frame(JsonObject message) =>
         Encoding.ASCII.GetBytes(message.ToJsonString() + Environment.NewLine);
 
-    /// <inheritdoc />
-    public async ValueTask DisposeAsync() {
+    /// <summary>
+    /// The guider is gone for good: its connections end and a new one is refused. The port stays this fake's until it is
+    /// disposed, so a client that goes on dialing it meets nobody. After <see cref="DisposeAsync"/> it could reach another
+    /// fixture that was given the port.
+    /// </summary>
+    public async Task GoAwayAsync() {
+        HeldPort.Close(_listener); // first: a client that sees its connection end and dials at once is refused already
         await _cts.CancelAsync().ConfigureAwait(false);
-        _listener.Stop();
         try {
             await _acceptLoop.ConfigureAwait(false);
         } catch (OperationCanceledException) {
@@ -337,7 +386,12 @@ public sealed class FakeGuider : IAsyncDisposable {
         } catch (TimeoutException) {
             System.Diagnostics.Trace.TraceWarning("FakeGuider dispose: in-flight handler drain timed out after 10s.");
         }
-        _listener.Dispose();
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync() {
+        await GoAwayAsync().ConfigureAwait(false);
+        _port.Dispose();
         _cts.Dispose();
     }
 }

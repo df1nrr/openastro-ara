@@ -1,95 +1,35 @@
 import '../../support/storage_fixture.dart';
+import '../../support/fake_guide_darks.dart';
+import '../../support/wizard_sections.dart';
 
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/profile_meta.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/screens/wizard/wizard_shell.dart';
 import 'package:openastroara/services/guider_calibration_api.dart';
 import 'package:openastroara/models/guider_equipment_choices.dart';
 import 'package:openastroara/services/guider_equipment_api.dart';
-import 'package:openastroara/services/profile_api.dart';
+import 'package:openastroara/state/guider/guide_darks_state.dart';
 import 'package:openastroara/state/guider/guider_calibration_state.dart';
 import 'package:openastroara/state/guider/guider_equipment_state.dart';
 import 'package:openastroara/state/saved_server_state.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
-import 'package:openastroara/state/settings/autofocus_settings_state.dart';
-import 'package:openastroara/state/settings/camera_electronics_state.dart';
-import 'package:openastroara/state/settings/filter_set_state.dart';
-import 'package:openastroara/state/settings/imaging_defaults_state.dart';
-import 'package:openastroara/state/settings/optics_settings_state.dart';
-import 'package:openastroara/state/settings/phd2_settings_state.dart';
-import 'package:openastroara/state/settings/plate_solve_settings_state.dart';
-import 'package:openastroara/state/settings/safety_policies_state.dart';
-import 'package:openastroara/state/settings/site_settings_state.dart';
-import 'package:openastroara/state/settings/storage_settings_state.dart';
 import 'package:openastroara/state/wizard_state.dart';
 
 /// Instant in-memory ProfileApi double (no gate — the finish flow is what's
 /// under test, not the spinner).
-class _FastProfileApi extends ProfileApi {
-  _FastProfileApi() : super(const AraServer(hostname: 'test', port: 1));
-  Phd2Settings? lastPhd2Put;
-
+class _FastProfileApi extends FakeStorageApi with WizardSectionsInMemory {
   @override
   Future<ProfileMeta> createProfile(String name) async =>
       ProfileMeta(id: 'profile-1', name: name);
-  @override
-  Future<SiteSettings> getSiteSettings() async => const SiteSettings();
-  @override
-  Future<SiteSettings> putSiteSettings(SiteSettings v) async => v;
-  @override
-  Future<OpticsSettings> getOptics() async => const OpticsSettings();
-  @override
-  Future<OpticsSettings> putOptics(OpticsSettings v) async => v;
-  @override
-  Future<ImagingDefaults> getImagingDefaults() async => const ImagingDefaults();
-  @override
-  Future<ImagingDefaults> putImagingDefaults(ImagingDefaults v) async => v;
-  @override
-  Future<Phd2Settings> getPhd2Settings() async => const Phd2Settings();
-  @override
-  Future<Phd2Settings> putPhd2Settings(Phd2Settings v) async {
-    lastPhd2Put = v;
-    return v;
-  }
-
-  @override
-  Future<PlateSolveSettings> getPlateSolveSettings() async =>
-      const PlateSolveSettings();
-  @override
-  Future<PlateSolveSettings> putPlateSolveSettings(
-    PlateSolveSettings v,
-  ) async => v;
-  @override
-  Future<AutofocusSettings> getAutofocusSettings() async =>
-      const AutofocusSettings();
-  @override
-  Future<AutofocusSettings> putAutofocusSettings(AutofocusSettings v) async =>
-      v;
-  @override
-  Future<CameraElectronics> getCameraElectronics() async =>
-      const CameraElectronics();
-  @override
-  Future<CameraElectronics> putCameraElectronics(CameraElectronics v) async =>
-      v;
-  @override
-  Future<FilterSetSettings> getFilterSet() async => const FilterSetSettings();
-  @override
-  Future<FilterSetSettings> putFilterSet(FilterSetSettings v) async => v;
-  @override
-  Future<StorageSettings> getStorageSettings() async => kTestStorage;
-  @override
-  Future<StorageSettings> putStorageSettings(StorageSettings v) async => v;
-  @override
-  Future<SafetyPolicies> getSafetyPolicies() async => const SafetyPolicies();
-  @override
-  Future<SafetyPolicies> putSafetyPolicies(SafetyPolicies v) async => v;
 }
 
 class _FakeGuiderEquipment implements GuiderEquipmentClient {
@@ -148,7 +88,10 @@ Future<ProviderContainer> _pump(
   required _FastProfileApi api,
   required _FakeGuiderEquipment guider,
   required _FakeCalibration calibration,
+  FakeGuideDarks? darks,
+  VoidCallback? onComplete,
   AraServer server = const AraServer(hostname: 'daemon', port: 5555),
+  Locale? locale,
 }) async {
   // Tall surface: the Done view stacks notes under the progress line.
   tester.view.physicalSize = const Size(800, 1600);
@@ -159,6 +102,9 @@ Future<ProviderContainer> _pump(
       activeServerProvider.overrideWithValue(server),
       guiderEquipmentApiProvider.overrideWithValue(guider),
       guiderCalibrationApiFactoryProvider.overrideWithValue((_) => calibration),
+      guideDarksApiFactoryProvider.overrideWithValue(
+        (_) => darks ?? FakeGuideDarks(),
+      ),
       // The Done view watches guiderBuildActivityProvider, which would open a
       // real WS to 'daemon' and leave reconnect timers pending at teardown —
       // inert it (null stream = empty activity map, the pre-first-tick state).
@@ -175,7 +121,13 @@ Future<ProviderContainer> _pump(
     UncontrolledProviderScope(
       container: container,
       child: MaterialApp(
-        home: WizardShell(createApi: (_) => api, onComplete: (_) {}),
+        locale: locale,
+        localizationsDelegates: appLocalizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: WizardShell(
+          createApi: (_) => api,
+          onComplete: (_) => onComplete?.call(),
+        ),
       ),
     ),
   );
@@ -185,46 +137,64 @@ Future<ProviderContainer> _pump(
 
 void main() {
   testWidgets(
-    'final Save provisions the guider, kicks darks over the chosen range, '
-    'and lands on the Done view instead of popping',
+    'final Save provisions the guider, starts guide darks and lands on the '
+    'Done view with the cap ask',
     (tester) async {
       final api = _FastProfileApi();
       final guider = _FakeGuiderEquipment();
       final calibration = _FakeCalibration();
+      final darks = FakeGuideDarks();
       final container = await _pump(
         tester,
         api: api,
         guider: guider,
         calibration: calibration,
+        darks: darks,
       );
 
       final g = container.read(wizardControllerProvider).draft.guider;
       g.darkMinExposureMs = 500;
       g.darkMaxExposureMs = 2000;
-      g.darkFrameCount = 8;
 
       await tester.tap(find.text('Save Profile'));
-      // Bounded pumps: the Done view's indeterminate darks bar animates
-      // forever, so pumpAndSettle would never settle.
       for (var i = 0; i < 8; i++) {
         await tester.pump(const Duration(milliseconds: 50));
       }
 
       expect(guider.pushes, 1, reason: 'guider twin gets the final config');
-      expect(calibration.builds, 1);
-      expect(calibration.lastMinMs, 500);
-      expect(calibration.lastMaxMs, 2000);
-      expect(calibration.lastFrames, 8);
-      // The persisted phd2 section carries the same range (one choice, two
-      // consumers).
+      expect(darks.calls, ['build'], reason: 'guide darks, not a free range');
+      expect(calibration.builds, 0);
+      // The persisted phd2 section carries the guide exposure range.
       expect(api.lastPhd2Put?.guideExposureMinMs, 500);
       expect(api.lastPhd2Put?.guideExposureMaxMs, 2000);
-      // Done view with live darks progress, not an exit.
+      // Done view with the cap ask, not an exit.
       expect(find.text('You\'re all set'), findsOneWidget);
-      expect(find.textContaining('dark library'), findsWidgets);
-      expect(find.widgetWithText(FilledButton, 'Finish'), findsOneWidget);
+      expect(find.byKey(const Key('guide-darks-cap-ask')), findsOneWidget);
+      expect(find.byKey(const Key('guide-darks-later')), findsOneWidget);
     },
   );
+
+  testWidgets('the guide darks step is skippable: Later leaves without '
+      'building', (tester) async {
+    final darks = FakeGuideDarks();
+    var completed = false;
+    await _pump(
+      tester,
+      api: _FastProfileApi(),
+      guider: _FakeGuiderEquipment(),
+      calibration: _FakeCalibration(),
+      darks: darks,
+      onComplete: () => completed = true,
+    );
+    await tester.tap(find.text('Save Profile'));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.tap(find.byKey(const Key('guide-darks-later')));
+    await tester.pump();
+    expect(completed, isTrue, reason: 'Later finishes the wizard');
+    expect(darks.calls, ['build'], reason: 'no Continue: nothing was taken');
+  });
 
   testWidgets('darks toggle off: no build, wizard exits as before', (
     tester,
@@ -252,8 +222,15 @@ void main() {
       'never fails the wizard', (tester) async {
     final api = _FastProfileApi();
     final guider = _FakeGuiderEquipment();
-    final calibration = _FakeCalibration()..buildThrows = true;
-    await _pump(tester, api: api, guider: guider, calibration: calibration);
+    final calibration = _FakeCalibration();
+    final darks = FakeGuideDarks(buildThrows: true);
+    await _pump(
+      tester,
+      api: api,
+      guider: guider,
+      calibration: calibration,
+      darks: darks,
+    );
 
     await tester.tap(find.text('Save Profile'));
     for (var i = 0; i < 8; i++) {
@@ -266,7 +243,7 @@ void main() {
       reason: 'no Done view when the build never started',
     );
     expect(
-      find.textContaining('couldn\'t start'),
+      find.textContaining('Guide darks were not built'),
       findsOneWidget,
       reason: 'the degrade is surfaced in the exit snackbar',
     );
@@ -366,8 +343,42 @@ void main() {
     expect(calibration.builds, 0);
   });
 
-  testWidgets('a Main Camera connect refused with 409 shows the server\'s '
-      'reason, not the Dio exception text', (tester) async {
+  for (final (what, error, note) in [
+    (
+      'gave no answer',
+      DioException.connectionError(
+        requestOptions: RequestOptions(path: '/x'),
+        reason: 'refused',
+      ),
+      'O perfil não foi enviado ao guia. Quando ele responder, envie-o em Configurações → OpenAstro Guider (o botão do guia na barra superior).',
+    ),
+    // The server's reason has the server's words.
+    ('refused', refusal(422, 'No guide camera.'), 'Guia: No guide camera.'),
+  ]) {
+    testWidgets('a guider that $what is said after Save in Brazilian '
+        'Portuguese', (tester) async {
+      const pt = Locale('pt', 'BR');
+      await _pump(
+        tester,
+        api: _FastProfileApi(),
+        guider: _FakeGuiderEquipment()..pushError = error,
+        calibration: _FakeCalibration(),
+        locale: pt,
+      );
+      await tester.tap(find.text(lookupAppLocalizations(pt).wizardSaveProfile));
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(find.textContaining('Perfil salvo. $note'), findsOneWidget);
+    });
+  }
+
+  /// Finishes the wizard on a rig that answers the main camera's connect with a 409 and [problem].
+  Future<void> finishWithRefusedCamera(
+    WidgetTester tester,
+    Map<String, Object?> problem, {
+    Locale? locale,
+  }) async {
     late HttpServer http;
     // The test binding swaps in a client that answers every request with 400.
     final overrides = HttpOverrides.current;
@@ -399,10 +410,7 @@ void main() {
             'problem+json',
           );
           req.response.write(
-            jsonEncode({
-              'title': 'guide_camera_in_use',
-              'detail': 'The guider is using this camera.',
-            }),
+            jsonEncode(problem),
           );
         } else {
           req.response.write('{}');
@@ -417,26 +425,51 @@ void main() {
       guider: _FakeGuiderEquipment(),
       calibration: _FakeCalibration(),
       server: AraServer(hostname: '127.0.0.1', port: http.port),
+      locale: locale,
     );
     container.read(wizardControllerProvider).draft.equipment.cameraDeviceId =
         'cam-1';
 
-    await tester.tap(find.text('Save Profile'));
+    await tester.tap(find.text(lookupAppLocalizations(locale ?? const Locale('en')).wizardSaveProfile));
     for (var i = 0; i < 40; i++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump(const Duration(milliseconds: 50));
     }
+  }
 
+  /// Elapses the Dio request timeouts armed inside the fake-async zone.
+  Future<void> closeWizard(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(minutes: 1));
+  }
+
+  testWidgets('a Main Camera connect refused with 409 shows the server\'s '
+      'reason, not the Dio exception text', (tester) async {
+    await finishWithRefusedCamera(tester, {
+      'title': 'guide_camera_in_use',
+      'detail': 'The guider is using this camera.',
+    });
     expect(
       find.textContaining('Camera: The guider is using this camera.'),
       findsOneWidget,
     );
     expect(find.textContaining('RequestOptions'), findsNothing);
     expect(find.textContaining('DioException'), findsNothing);
-    // Elapse the Dio request timeouts armed inside the fake-async zone.
-    await tester.pumpWidget(const SizedBox());
-    await tester.pump(const Duration(minutes: 1));
+    await closeWizard(tester);
+  });
+
+  // #1847
+  testWidgets("a Main Camera refused as the guide camera is worded in the app's language", (tester) async {
+    const locale = Locale('pt', 'BR');
+    await finishWithRefusedCamera(tester, {
+      'reason': 'guide-camera-in-use',
+      'title': 'The guider is using that camera',
+      'detail': "The rig's English sentence.",
+    }, locale: locale);
+    expect(find.textContaining(lookupAppLocalizations(locale).refusalGuideCameraInUse), findsOneWidget);
+    expect(find.textContaining("The rig's English sentence."), findsNothing);
+    await closeWizard(tester);
   });
 }

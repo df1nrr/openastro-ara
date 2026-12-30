@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
@@ -8,11 +8,12 @@ import '../../state/polar_align/polar_align_state.dart';
 import '../../state/polar_align/polar_aligner_state.dart';
 import '../../state/settings/polar_align_settings_state.dart';
 import '../../state/settings/site_settings_state.dart';
+import '../../state/simple_mode_state.dart';
 import '../../theme/ara_colors.dart';
 import '../../theme/ara_metrics.dart';
 import '../../util/friendly_error.dart';
 import '../status_indicator.dart';
-import 'polar_align_readout.dart' show formatArcmin;
+import 'polar_align_readout.dart' show formatArcmin, formatSigmaArcmin, polarUnconfirmed;
 
 /// #1971 the Polar Aligner's state and controls, the one module both
 /// presentations render (ADR 0013): Simple Mode's Polar align panel between
@@ -20,11 +21,11 @@ import 'polar_align_readout.dart' show formatArcmin;
 /// Polar Aligner on the rig. Mock: `design/preview/simple-polar-aligner-mock.html`.
 
 /// "2" for a 2.0 tolerance, "1.5" for 1.5.
-String polarToleranceText(double v) =>
-    v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+String polarToleranceText(AppLocalizations l, double v) =>
+    l.decimal(v, v == v.roundToDouble() ? 0 : 1);
 
 /// The motors are working in a running routine: the hand-turn arrows dim and
-/// Verify and Done step aside.
+/// Done steps aside.
 bool polarAlignerMotorsBusy(PolarAlignLive live) =>
     live.isActive && (live.correction?.motorsBusy ?? false);
 
@@ -45,7 +46,7 @@ String polarAlignerDirection(AppLocalizations l, String? axis, double arcmin, {r
 String? polarAlignerWorkLine(AppLocalizations l, PolarAlignerRun run, {required bool southern}) {
   String move(String Function(String, String, String) words) {
     final a = run.arcmin ?? 0;
-    return words(_axisWord(l, run.axis), a.abs().toStringAsFixed(1),
+    return words(_axisWord(l, run.axis), l.decimal(a.abs(), 1),
         polarAlignerDirection(l, run.axis, a, southern: southern));
   }
 
@@ -53,7 +54,7 @@ String? polarAlignerWorkLine(AppLocalizations l, PolarAlignerRun run, {required 
     PolarAlignerStates.probing => move(l.polarAlignerTestMove),
     PolarAlignerStates.moving => move(l.polarAlignerMoving),
     PolarAlignerStates.settling =>
-      l.polarAlignerSettling(polarToleranceText(run.seconds ?? 0)),
+      l.polarAlignerSettling(polarToleranceText(l, run.seconds ?? 0)),
     PolarAlignerStates.measuring => l.polarAlignerMeasuring,
     _ => null,
   };
@@ -78,6 +79,11 @@ String polarAlignerStopText(AppLocalizations l, PolarAlignerRun run) {
     PolarAlignerCauses.mountTracking => l.polarAlignerStopMountTracking,
     PolarAlignerCauses.mountSlewing => l.polarAlignerStopMountSlewing,
     PolarAlignerCauses.stoppedByUser => l.polarAlignerStopByUser,
+    PolarAlignerCauses.stopNotConfirmed => l.polarAlignerStopNotConfirmed,
+    PolarAlignerCauses.stopConfirmed => l.polarAlignerStopConfirmed,
+    PolarAlignerCauses.travelLimit => l.polarAlignerStopTravelLimit,
+    PolarAlignerCauses.moveLimit => l.polarAlignerStopMoveLimit,
+    PolarAlignerCauses.mountShifted => l.polarAlignerStopMountShifted,
     _ => unknown,
   };
 }
@@ -95,7 +101,11 @@ bool polarAlignerShown(AsyncValue<PolarAligner?> read) =>
     switch (read) { AsyncData(value: PolarAligner(present: true)) => true, _ => false };
 
 class PolarAlignerBlock extends ConsumerWidget {
-  const PolarAlignerBlock({super.key});
+  const PolarAlignerBlock({super.key, this.stopFirst = false});
+
+  /// Stop motors over the words, where the height may not show both; while its
+  /// stop is not confirmed, no title either: the words name the device.
+  final bool stopFirst;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -111,6 +121,8 @@ class PolarAlignerBlock extends ConsumerWidget {
     final settings = ref.watch(polarAlignSettingsProvider).value;
     final southern = (ref.watch(siteSettingsProvider).value?.latitudeDeg ?? 0) < 0;
     final busy = ref.watch(polarAlignActionProvider).busy;
+    final simple = ref.watch(simpleModeActiveProvider);
+    var titled = true;
     final aligner = ref.read(polarAlignerProvider.notifier);
 
     void command(String action, Future<void> Function() op) => ref
@@ -124,7 +136,7 @@ class PolarAlignerBlock extends ConsumerWidget {
     final position = Text(
       az == null && alt == null
           ? l10n.polarAlignerNoPosition
-          : l10n.polarAlignerPosition(formatArcmin(az), formatArcmin(alt)),
+          : l10n.polarAlignerPosition(formatArcmin(l10n, az), formatArcmin(l10n, alt)),
       key: const Key('polar-aligner-position'),
       style: AraText.caption,
     );
@@ -174,25 +186,28 @@ class PolarAlignerBlock extends ConsumerWidget {
       body = [line(l10n.polarAlignerByHand, color: AraColors.textSecondary), position];
     } else if (run?.state == PolarAlignerStates.stopped) {
       final lost = run!.cause == PolarAlignerCauses.linkLost;
-      body = [
-        // The one line that must be heard: the motors stopped, and why.
-        Semantics(
-          liveRegion: true,
-          child: line(polarAlignerStopText(l10n, run),
-              color: AraColors.accentBusy, key: const Key('polar-aligner-cause')),
-        ),
-        line(l10n.polarAlignerCarryOn),
-        if (!lost) position,
-        Row(
-          spacing: AraSpace.s8,
-          children: [
-            Expanded(child: home(enabled: !lost)),
+      // #2069: Home is a move, and the daemon refuses it while a Stop is owed.
+      final unconfirmed = run.cause == PolarAlignerCauses.stopNotConfirmed;
+      // The daemon refuses Resume on numbers that count no more, and the
+      // arrows mean nothing: Measure again starts the motors.
+      final shifted = run.cause == PolarAlignerCauses.mountShifted || live.shifted;
+      titled = !(unconfirmed && stopFirst);
+      final buttons = Row(
+        spacing: AraSpace.s8,
+        children: [
+          Expanded(child: home(enabled: !lost && !unconfirmed)),
+          // #2069: the daemon refuses Resume until a Stop is confirmed, so the
+          // person gets Stop to send again in its place.
+          if (unconfirmed && !stopFirst)
+            Expanded(child: stopMotors(aligner.stopInRoutine))
+          else if (!unconfirmed && !shifted)
             Expanded(
               child: FilledButton(
                 key: const Key('polar-aligner-resume'),
+                // In Simple the blue of its main buttons, from the theme.
                 style: FilledButton.styleFrom(
-                  backgroundColor: AraColors.accentConnected,
-                  foregroundColor: AraColors.bgPrimary,
+                  backgroundColor: simple ? null : AraColors.accentConnected,
+                  foregroundColor: simple ? null : AraColors.bgPrimary,
                   minimumSize: const Size(0, 44),
                 ),
                 // Offered after a lost link too: only the daemon can tell whether the device answers again.
@@ -200,14 +215,28 @@ class PolarAlignerBlock extends ConsumerWidget {
                 child: Text(l10n.polarAlignerResume),
               ),
             ),
-          ],
+        ],
+      );
+      body = [
+        if (unconfirmed && stopFirst) stopMotors(aligner.stopInRoutine),
+        // The one line that must be heard: the motors stopped, and why.
+        Semantics(
+          liveRegion: true,
+          child: line(polarAlignerStopText(l10n, run),
+              color: AraColors.accentBusy, key: const Key('polar-aligner-cause')),
         ),
+        // Right under why, where Stop motors was.
+        if (stopFirst) buttons,
+        if (!shifted) line(l10n.polarAlignerCarryOn),
+        if (!lost) position,
+        if (!stopFirst) buttons,
         if (lost) Text(l10n.polarAlignerLinkLostCaption, style: AraText.caption),
       ];
     } else if (run != null && run.motorsBusy) {
       final settling = run.state == PolarAlignerStates.settling;
       final measuring = run.state == PolarAlignerStates.measuring;
       body = [
+        if (stopFirst) stopMotors(aligner.stopInRoutine),
         status(
           polarAlignerWorkLine(l10n, run, southern: southern)!,
           settling ? AraColors.accentInfo : measuring ? AraColors.textSecondary : AraColors.accentConnected,
@@ -215,14 +244,22 @@ class PolarAlignerBlock extends ConsumerWidget {
           ring: settling,
         ),
         position,
-        stopMotors(aligner.stopInRoutine),
+        if (!stopFirst) stopMotors(aligner.stopInRoutine),
       ];
     } else if (run?.state == PolarAlignerStates.converged) {
+      // #2072 inside the tolerance, but not with twice its 1σ: the motors may
+      // stop, but the line must not claim the alignment (Joey, 2026-11-21).
+      // More moves cannot shrink the fit's uncertainty.
+      final unconfirmed = settings != null &&
+          polarUnconfirmed(live.totalErrorArcmin, live.totalSigmaArcmin, settings.targetToleranceArcmin);
       body = [
         line(
           settings == null
               ? l10n.polarAlignerConvergedPlain(run!.moves)
-              : l10n.polarAlignerConverged(run!.moves, polarToleranceText(settings.targetToleranceArcmin)),
+              : unconfirmed
+              ? l10n.polarAlignerConvergedUnconfirmed(
+                  polarToleranceText(l10n, settings.targetToleranceArcmin), formatSigmaArcmin(l10n, live.totalSigmaArcmin!))
+              : l10n.polarAlignerConverged(run!.moves, polarToleranceText(l10n, settings.targetToleranceArcmin)),
           color: AraColors.accentConnected,
           key: const Key('polar-aligner-converged'),
         ),
@@ -231,14 +268,15 @@ class PolarAlignerBlock extends ConsumerWidget {
     } else if (device.moving) {
       // Outside a correction only Home moves it (Ara has no jog pad).
       body = [
+        if (stopFirst) stopMotors(aligner.stop),
         status(l10n.polarAlignerHoming, AraColors.accentConnected, working: true),
         position,
-        stopMotors(aligner.stop),
+        if (!stopFirst) stopMotors(aligner.stop),
       ];
     } else if (!live.isActive) {
       body = [
         // Motors or by hand, and the tolerance, are the profile's: unsaid until it loads.
-        if (settings != null) line(l10n.polarAlignerIdle(polarToleranceText(settings.targetToleranceArcmin))),
+        if (settings != null) line(l10n.polarAlignerIdle(polarToleranceText(l10n, settings.targetToleranceArcmin))),
         position,
         Row(children: [Expanded(child: home(enabled: true))]),
       ];
@@ -253,7 +291,7 @@ class PolarAlignerBlock extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AraSpace.s8,
       children: [
-        Row(
+        if (titled) Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           spacing: AraSpace.s8,
           children: [

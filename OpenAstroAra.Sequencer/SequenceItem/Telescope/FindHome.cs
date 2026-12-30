@@ -16,6 +16,8 @@ using Newtonsoft.Json;
 using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
+using OpenAstroAra.Sequencer.Utility;
 using OpenAstroAra.Sequencer.Validations;
 using System;
 using System.Collections.Generic;
@@ -27,12 +29,12 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Telescope {
     [JsonObject(MemberSerialization.OptIn)]
     public class FindHome : SequenceItem, IValidatable {
 
-        public FindHome(ITelescopeMediator telescopeMediator, IGuiderMediator guiderMediator) {
+        public FindHome(ITelescopeMediator telescopeMediator, IGuiderRole guider) {
             this.telescopeMediator = telescopeMediator;
-            this.guiderMediator = guiderMediator;
+            this.guider = guider;
         }
 
-        private FindHome(FindHome cloneMe) : this(cloneMe.telescopeMediator, cloneMe.guiderMediator) {
+        private FindHome(FindHome cloneMe) : this(cloneMe.telescopeMediator, cloneMe.guider) {
             CopyMetaData(cloneMe);
         }
 
@@ -41,7 +43,7 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Telescope {
         }
 
         private ITelescopeMediator telescopeMediator;
-        private IGuiderMediator guiderMediator;
+        private IGuiderRole guider;
         private IList<string> issues = new List<string>();
 
         public IList<string> Issues {
@@ -53,8 +55,11 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Telescope {
         }
 
         public override async Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
-            await guiderMediator.StopGuiding(token);
-            await telescopeMediator.FindHome(progress, token);
+            OwedGuiding.Forget(Parent);
+            await Guider.StopGuiding.BeforeMountMoveAsync(guider, token);
+            if (!await telescopeMediator.FindHome(progress, MoveAsker.Session, token)) {
+                throw EquipmentRefusedException.NotDone("The mount did not go to its home position", "mount", telescopeMediator.GetInfo().Connected);
+            }
         }
 
         public bool Validate() {

@@ -13,6 +13,7 @@ import 'package:openastroara/state/profile_management_state.dart';
 import 'package:openastroara/state/saved_server_state.dart';
 import 'package:openastroara/state/settings/phd2_settings_state.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
+import '../../support/settings_values.dart';
 
 class _FakeSavedServerService implements SavedServerService {
   _FakeSavedServerService(this._stored);
@@ -97,7 +98,7 @@ class _Phd2ProfileApi extends ProfileApi {
   _Phd2ProfileApi() : super(const AraServer(hostname: 'test', port: 1));
   @override
   Future<({Phd2Settings value, String? etag})> getPhd2Section() async =>
-      (value: const Phd2Settings(host: 'sbc.local', port: 8080), etag: '"v1"');
+      (value: const TestPhd2Settings(host: 'sbc.local', port: 8080), etag: '"v1"');
 }
 
 ProviderContainer _container(List<AraServer> servers, GuiderClient api, {Stream<WsEvent>? ws}) {
@@ -156,6 +157,35 @@ void main() {
       final status = await c.read(guiderStatusProvider.future);
       expect(status!.isConnected, isTrue);
       expect(status.rmsTotal, 0.4);
+    });
+
+    test('what the rig says of the guide camera makes the app read the guider, and nothing else does (#1871)', () async {
+      GuiderStatus with_(String? lost) => GuiderStatus(
+            name: 'OpenAstro Guider',
+            connectionState: GuiderConnectionState.connected,
+            runtimeState: GuiderRuntimeState.stopped,
+            guideCameraLost: lost,
+          );
+      final api = _FakeGuiderApi()..status = with_(null);
+      final ws = StreamController<WsEvent>();
+      addTearDown(ws.close);
+      final c = _container(const [server], api, ws: ws.stream);
+      c.listen(guiderStatusProvider, (_, _) {});
+      await c.read(savedServersProvider.future);
+      await c.read(guiderStatusProvider.future);
+      Future<String?> after(String type, Map<String, dynamic> payload, String? lost) async {
+        api.status = with_(lost);
+        ws.add(WsEvent(type: type, ts: DateTime.utc(2026), seq: 1, payload: payload));
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        return c.read(guiderStatusProvider).value!.guideCameraLost;
+      }
+
+      expect(await after('equipment.fault', {'device_type': 'focuser'}, 'unknown'), isNull);
+      expect(await after('guider.event', {'kind': 'dithered'}, 'unknown'), isNull);
+      expect(await after('equipment.fault', {'device_type': 'guider'}, 'not_connected'), 'not_connected');
+      expect(await after('guider.event', {'kind': 'camera_reconnect_failed'}, 'keeps_dropping'), 'keeps_dropping');
+      expect(await after('equipment.fault_action_taken', {'device_type': 'guider'}, null), isNull);
     });
 
     test('connect() forwards host/port and refreshes to the new state', () async {
@@ -483,6 +513,16 @@ void main() {
       ws.add(complete('op-2', ok: false, error: 'new failure'));
       await settle();
       expect(c.read(guideStartLateFailureProvider)?.reason, 'new failure');
+    });
+
+    test('asking for a new start takes back the failure of the last one', () async {
+      final (c, _, ws) = await calibratingRig();
+      await c.read(guiderStatusProvider.notifier).startGuiding();
+      ws.add(complete('op-1', ok: false, error: 'star lost'));
+      await settle();
+      expect(c.read(guideStartLateFailureProvider), isNotNull);
+      await c.read(guiderStatusProvider.notifier).startGuiding();
+      expect(c.read(guideStartLateFailureProvider), isNull);
     });
 
     test('a late refused answer is a failure with no reason, as a quick one is', () async {

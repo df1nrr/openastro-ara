@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,6 +18,8 @@ import 'package:openastroara/services/center_api.dart';
 import 'package:openastroara/services/plate_solve_api.dart';
 import 'package:openastroara/services/refusal.dart';
 import 'package:openastroara/state/equipment/camera_state.dart';
+import 'package:openastroara/state/equipment/mount_home_state.dart';
+import 'package:openastroara/state/equipment/mount_hold_state.dart';
 import 'package:openastroara/state/equipment/mount_state.dart';
 import 'package:openastroara/state/plate_solve/plate_solve_api_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
@@ -204,6 +206,10 @@ Future<(ProviderContainer, _Mount, _Solver, _Centre)> _pump(
   double textScale = 1,
   bool withPill = false,
 }) async {
+  // Tall enough that the pad and Check sit on screen under the meridian rows.
+  tester.view.physicalSize = const Size(800, 1000);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
   await tester.pumpWidget(const SizedBox());
   final mount = _Mount(wire);
   final solver = _Solver();
@@ -284,30 +290,30 @@ void main() {
     test('the pad blocker: parked, then the plan, polar alignment, guiding, a GoTo', () {
       MountStatus m({bool parked = false, String runtime = 'tracking'}) =>
           MountStatus.fromJson(_wire(parked: parked, runtime: runtime));
-      expect(simplePadBlocker(l10n, m(parked: true), planImaging: true, polarAligning: true, guiding: true),
+      expect(mountHoldBlocker(l10n, m(parked: true), planImaging: true, polarAligning: true, guiding: true),
           'Unpark to move the mount');
-      expect(simplePadBlocker(l10n, m(), planImaging: true, polarAligning: true, guiding: true),
+      expect(mountHoldBlocker(l10n, m(), planImaging: true, polarAligning: true, guiding: true),
           'Pause the plan to move the mount');
-      expect(simplePadBlocker(l10n, m(), planImaging: false, polarAligning: true, guiding: true),
+      expect(mountHoldBlocker(l10n, m(), planImaging: false, polarAligning: true, guiding: true),
           'Polar alignment is running');
-      expect(simplePadBlocker(l10n, m(), planImaging: false, polarAligning: false, guiding: true),
+      expect(mountHoldBlocker(l10n, m(), planImaging: false, polarAligning: false, guiding: true),
           'Stop guiding to move the mount');
-      expect(simplePadBlocker(l10n, m(runtime: 'slewing'), planImaging: false, polarAligning: false, guiding: false),
+      expect(mountHoldBlocker(l10n, m(runtime: 'slewing'), planImaging: false, polarAligning: false, guiding: false),
           'Moving to a target: Stop ends it');
-      expect(simplePadBlocker(l10n, m(), planImaging: false, polarAligning: false, guiding: false), isNull);
+      expect(mountHoldBlocker(l10n, m(), planImaging: false, polarAligning: false, guiding: false), isNull);
       expect(
-          simplePadBlocker(l10n, m(runtime: 'slewing'),
+          mountHoldBlocker(l10n, m(runtime: 'slewing'),
               planImaging: false, polarAligning: false, guiding: false, padMoving: true),
           isNull,
           reason: 'the pad\'s own MoveAxis reads as slewing (ASCOM Slewing is true during MoveAxis)');
     });
 
     test('separations read in seconds, minutes or degrees, rounding at the edges', () {
-      expect(simpleSeparation(0.5), '30″');
-      expect(simpleSeparation(0.999), '1.0′', reason: '59.9″ rounds to a minute, never 60″');
-      expect(simpleSeparation(2.44), '2.4′');
-      expect(simpleSeparation(59.95), '1.0°');
-      expect(simpleSeparation(150), '2.5°');
+      expect(simpleSeparation(l10n, 0.5), '30″');
+      expect(simpleSeparation(l10n, 0.999), '1.0′', reason: '59.9″ rounds to a minute, never 60″');
+      expect(simpleSeparation(l10n, 2.44), '2.4′');
+      expect(simpleSeparation(l10n, 59.95), '1.0°');
+      expect(simpleSeparation(l10n, 150), '2.5°');
     });
 
     test('the Target is the queued one within 1′ of where the mount was sent', () {
@@ -419,10 +425,10 @@ void main() {
       final (c, _, _, _) = await _pump(tester, _wire());
       await tester.startGesture(tester.getCenter(find.byKey(const Key('simple-mount-pad-w'))));
       await tester.pump();
-      expect(c.read(simplePadMovingProvider), isTrue);
+      expect(c.read(mountPadMovingProvider), isTrue);
       await tester.pumpWidget(UncontrolledProviderScope(container: c, child: const SizedBox()));
       await tester.pump(const Duration(seconds: 4));
-      expect(c.read(simplePadMovingProvider), isFalse, reason: 'a later GoTo must still block the pad and show Stop');
+      expect(c.read(mountPadMovingProvider), isFalse, reason: 'a later GoTo must still block the pad and show Stop');
     });
 
     testWidgets('Escape during a held arrow lets the pad-moving flag settle', (tester) async {
@@ -431,13 +437,13 @@ void main() {
       await tester.pump();
       await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
       await tester.pump();
-      expect(c.read(simplePadMovingProvider), isTrue);
+      expect(c.read(mountPadMovingProvider), isTrue);
       await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
       await tester.pump();
       await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowUp);
       await tester.pump(const Duration(seconds: 4));
-      expect(c.read(simplePadMovingProvider), isFalse, reason: 'a later GoTo must still block the pad and show Stop');
+      expect(c.read(mountPadMovingProvider), isFalse, reason: 'a later GoTo must still block the pad and show Stop');
     });
 
     testWidgets('while the plan images the pad says why and sends nothing', (tester) async {
@@ -489,6 +495,20 @@ void main() {
       await tester.pump(const Duration(seconds: 4)); // the pad's "still moving" settle
     });
 
+    testWidgets('an arrow key held while the pad loses the keyboard stops the mount', (tester) async {
+      final (_, mount, _, _) = await _pump(tester, _wire(home: false));
+      await tester.tap(find.byKey(const Key('simple-mount-pad-stop')));
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      mount.calls.clear();
+      FocusManager.instance.primaryFocus!.unfocus();
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump(const Duration(seconds: 5));
+      expect(mount.calls, ['move 1 0.0']);
+    });
+
     testWidgets('screen readers hear each direction', (tester) async {
       final handle = tester.ensureSemantics();
       await _pump(tester, _wire());
@@ -500,16 +520,11 @@ void main() {
       handle.dispose();
     });
 
-    testWidgets('wide, the pad bottom is level with Check; narrow, it sits under the rows', (tester) async {
-      await _pump(tester, _wire());
+    testWidgets('the pad sits under the rows', (tester) async {
+      await _pump(tester, _wire(), width: 334); // in an upright phone's sheet
       final pad = tester.getRect(find.byKey(const Key('simple-mount-pad-s')));
-      final check = tester.getRect(find.byKey(const Key('simple-mount-check')));
-      expect(pad.bottom, closeTo(check.bottom, 1));
-      expect(pad.left, greaterThan(check.right));
-      await _pump(tester, _wire(), width: 300);
-      final narrowPad = tester.getRect(find.byKey(const Key('simple-mount-pad-s')));
       final flip = tester.getRect(find.byKey(const Key('simple-window-row-Meridian flip')));
-      expect(narrowPad.top, greaterThan(flip.bottom));
+      expect(pad.top, greaterThan(flip.bottom));
     });
   });
 
@@ -602,16 +617,23 @@ void main() {
       expect(find.text('Finding home…'), findsNothing);
       expect(find.text('Position · At home'), findsOneWidget);
       expect(find.byKey(const Key('simple-mount-park-home')), findsNothing, reason: 'Parked / Unparked only');
-      expect(c.read(simpleMountHomeProvider), isFalse);
+      expect(c.read(mountHomeProvider), isFalse);
     });
 
-    testWidgets('an unverified Home is no Home: the row says Position and the pad centre sends nothing (#2070)', (tester) async {
+    // #2173 — Home is the way out of an unverified position: the pad centre runs the mount's home search, and the
+    // row says At home once the rig trusts the position again.
+    testWidgets('an unverified Home is no Home on the row, and the pad centre runs the Home search that clears it (#2173)', (tester) async {
       final (_, mount, _, _) = await _pump(tester, _wire(atHome: true, runtime: 'idle', unverified: true));
       expect(find.text('Position · At home'), findsNothing, reason: 'the mount reports Home wherever it points');
       expect(find.text('Position'), findsOneWidget);
       await tester.tap(find.byKey(const Key('simple-mount-pad-home')));
       await tester.pump();
-      expect(mount.calls, isEmpty, reason: 'Home by the mount model is refused while unverified');
+      expect(mount.calls, ['home'], reason: 'Home stays on while the position is unverified');
+      mount.set(_wire(runtime: 'slewing', unverified: true));
+      await tester.pump();
+      mount.set(_wire(atHome: true, runtime: 'idle'));
+      await tester.pump();
+      expect(find.text('Position · At home'), findsOneWidget, reason: 'the search ended at Home: trusted again');
       await tester.pump(const Duration(seconds: 4));
     });
 
@@ -639,7 +661,10 @@ void main() {
 
     testWidgets('Home starts on letting go, not on touch, and a slide off cancels it', (tester) async {
       final (_, mount, _, _) = await _pump(tester, _wire());
-      expect(find.byTooltip('Home'), findsOneWidget, reason: 'the house has a name');
+      // Not find.byTooltip: under Flutter 3.50 it matches flutter/material's
+      // Tooltip type, and this excludeFromSemantics one is material_ui's.
+      expect(find.byWidgetPredicate((w) => w is Tooltip && w.message == 'Home'), findsOneWidget,
+          reason: 'the house has a name');
       final home = tester.getCenter(find.byKey(const Key('simple-mount-pad-home')));
       final brush = await tester.startGesture(home);
       await tester.pump();
@@ -691,7 +716,7 @@ void main() {
       await tester.tap(find.byKey(const Key('simple-mount-pad-home')));
       await tester.pump();
       await tester.pump(const Duration(seconds: 4));
-      expect(c.read(simpleMountHomeProvider), isFalse);
+      expect(c.read(mountHomeProvider), isFalse);
     });
 
     testWidgets('no Home without the capability; Home takes no tap while parked', (tester) async {

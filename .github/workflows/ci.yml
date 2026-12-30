@@ -127,7 +127,7 @@ jobs:
       # PATH and asserts they agree, so give it the engine production actually uses. Go is
       # preinstalled on the hosted runner; the version is pinned so the guard is reproducible.
       - name: Setup Go (for gojq)
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0 pinned per zizmor pattern
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0 pinned per zizmor pattern
         with:
           go-version: '1.24'
           cache: false
@@ -1144,9 +1144,9 @@ jobs:
         run: docker rm -f oara-e2e || true
 
       # === Phase 10.5: .deb packaging ===
-      # Assemble an arm64 .deb on every push so a tester can scp it to a Pi.
-      # Ara releases are source only (docs/RELEASES.md): this .deb is a run
-      # artifact and is never published to a Release or to apt.
+      # Assemble an arm64 .deb on every push to prove the packaging still works.
+      # This .deb is not kept and is never published. The package of a release is
+      # built from its tag by the apt repository (docs/RELEASES.md).
       - name: Compute .deb version
         id: deb-version
         env:
@@ -1196,6 +1196,15 @@ jobs:
           fi
           echo "version=$DEB_VERSION" >> "$GITHUB_OUTPUT"
 
+      # The sky catalogs that ride in the .deb. Downloading them on every run made this
+      # required check fail whenever the download site answered 503. build-deb.sh checks
+      # the checksum of each kept copy, and a changed manifest is a new cache entry.
+      - name: Cache sky catalogs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/ara-seed-catalogs
+          key: ara-seed-catalogs-${{ hashFiles('packaging/seed-manifest.tsv') }}
+
       - name: Build .deb (arm64)
         # Pass the version through the environment rather than interpolating
         # `${{ }}` directly into the shell, so a crafted tag can't inject code
@@ -1203,15 +1212,12 @@ jobs:
         env:
           DEB_VERSION: ${{ steps.deb-version.outputs.version }}
         run: |
+          export SEED_CACHE_DIR="$HOME/ara-seed-catalogs"
           packaging/build-deb.sh ./publish/arm64 "$DEB_VERSION" ./dist
-
-      - name: Upload .deb artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2 pinned per zizmor immutable-ref policy
-        with:
-          name: openastroara-server-${{ steps.deb-version.outputs.version }}-arm64-deb
-          path: ./dist/openastroara-server_*_arm64.deb
-          if-no-files-found: error
-          retention-days: 30
+          ls -l ./dist/openastroara-server_*_arm64.deb
+      # The .deb is built to prove it builds and is not uploaded: stored
+      # artifacts are billed, and a copy per push came to ~130 GB a month.
+      # Build one locally with packaging/build-deb.sh (or ara-sbc-vm build-pr).
 
   registry-gate:
     # §61.4 settings-registry gate + §69.4 help-registry gate (Layer 2 — CI).
@@ -1286,7 +1292,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.x pinned per zizmor immutable-ref policy
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc  # v2.24.0 pinned per zizmor immutable-ref policy
         with:
           flutter-version: ${{ steps.flutter-version.outputs.version }}
           channel: stable
@@ -1387,7 +1393,9 @@ jobs:
         os: [macos-latest, windows-latest]
         shard: [1, 2, 3]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # macOS shard 2 takes 18-29 minutes on a healthy runner. On 2026-12-25 slow
+    # runners cut it off at 30 twice, with no failed test.
+    timeout-minutes: 45
     defaults:
       run:
         # Use bash on both platforms so the version-reading + cd steps don't
@@ -1414,7 +1422,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.x pinned per zizmor immutable-ref policy
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc  # v2.24.0 pinned per zizmor immutable-ref policy
         with:
           flutter-version: ${{ steps.flutter-version.outputs.version }}
           channel: stable
@@ -1500,7 +1508,7 @@ jobs:
   client-build:
     # Matrix + job-level gate. Safe ONLY because these are not required
     # contexts: skipped at job level the matrix never expands, so this reports
-    # one check under the literal name below rather than three per-target ones.
+    # one check under the literal name below rather than one per target.
     # If it is ever added to the ruleset's required checks, it reproduces the
     # #1025 deadlock verbatim — report it through an always-running job like client-test instead.
     name: Client (native build) — ${{ matrix.target }}
@@ -1511,7 +1519,7 @@ jobs:
     # Native compile gate (desktop + Android + iOS). `client-test` only runs analyze + test —
     # it never compiles the platform Runner, which is how PR #599 shipped a
     # macOS client that didn't link through a green gate (see PORT_TODO
-    # "§36 CEF 149 helpers" / the #600 review). Building every target (three
+    # "§36 CEF 149 helpers" / the #600 review). Building every target (four
     # desktop + Android + iOS) catches native link/plugin regressions (webview_all platform
     # views, secure-storage backends, CMake/Xcode project drift) before
     # merge. Release mode matches what ships.
@@ -1527,6 +1535,9 @@ jobs:
             target: linux
           - os: windows-latest
             target: windows
+          # Flutter builds a Windows app only for the kind of computer it runs on (#2398).
+          - os: windows-11-arm
+            target: windows-arm64
           # #1129 — the two mobile platforms were never compiled in CI. The
           # Ubuntu image ships the Android SDK and a JDK, so no extra setup
           # actions; iOS builds unsigned (no certificates on the runner).
@@ -1550,21 +1561,17 @@ jobs:
 
       - name: Install Linux desktop build dependencies
         if: matrix.target == 'linux'
-        # clang/cmake/ninja/pkg-config: the Flutter Linux toolchain.
-        # libgtk-3-dev: the Flutter Linux embedder.
-        # libwebkit2gtk-4.1-dev: linux/runner/planetarium_overlay.cc (§36
-        #   native-webview planetarium, pkg_check_modules REQUIRED).
-        # libsecret-1-dev + libjsoncpp-dev: flutter_secure_storage_linux.
-        # libgstreamer1.0-dev + libgstreamer-plugins-base1.0-dev:
-        #   audioplayers_linux (§35.5 safety alarm, pkg_check_modules REQUIRED).
+        run: packaging/client/install-build-deps.sh
+
+      # The parts of linux/runner that need no Flutter, such as the alarm's look for a sound
+      # output with a sound server that hangs (#2357).
+      - name: Linux runner tests
+        if: matrix.target == 'linux'
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang cmake ninja-build pkg-config \
-            libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libsecret-1-dev libjsoncpp-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+          cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++ -S client/openastroara_client/linux/runner_test -B "$RUNNER_TEMP/runner-test"
+          cmake --build "$RUNNER_TEMP/runner-test"
+          ctest -j 4 --test-dir "$RUNNER_TEMP/runner-test" --output-on-failure
 
       - name: Read pinned Flutter version
         id: flutter-version
@@ -1578,11 +1585,18 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.x pinned per zizmor immutable-ref policy
+        if: matrix.target != 'windows-arm64'
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc  # v2.24.0 pinned per zizmor immutable-ref policy
         with:
           flutter-version: ${{ steps.flutter-version.outputs.version }}
           channel: stable
           cache: true
+
+      - name: Setup Flutter (Windows ARM64)
+        if: matrix.target == 'windows-arm64'
+        env:
+          VERSION: ${{ steps.flutter-version.outputs.version }}
+        run: packaging/client/windows/setup-flutter-arm64.sh "$VERSION" "$RUNNER_TEMP/flutter"
 
       # The runner image lacks the NDK that Flutter pins (flutter.ndkVersion) and the CMake a
       # plugin's native build asks for, so each Android build downloaded about 1 GB of them.
@@ -1628,6 +1642,7 @@ jobs:
           case "$TARGET" in
             android) args=(apk) ;;
             ios) args=(ios --no-codesign) ;;
+            windows*) args=(windows) ;;
             *) args=("$TARGET") ;;
           esac
           # Gradle fetches its distribution and Kotlin from GitHub, which answers 504 at times (#1706).
@@ -1642,40 +1657,13 @@ jobs:
           exit 1
 
       - name: Linux bundle needs no libjvm and glibc 2.39 or older
-        # #1202. jni (via path_provider_android) builds libdartjni.so linked to libjvm.so whenever
-        # the runner has a JDK, which GitHub runners do; nothing in the Linux client loads it, so
-        # prune it, then fail if any bundle file still needs libjvm.so or a GLIBC_ symbol version
-        # above 2.39 (RHEL 10's floor).
         if: matrix.target == 'linux'
-        working-directory: client/openastroara_client/build/linux/x64/release/bundle
-        run: |
-          set -euo pipefail
-          find . -name libdartjni.so -print -delete
-          max=2.39
-          bad=0
-          while IFS= read -r f; do
-            # No grep -q: it exits on the first match and readelf then dies of SIGPIPE, which pipefail turns into a miss.
-            if readelf -d "$f" | grep 'NEEDED.*libjvm\.so' >/dev/null; then
-              echo "::error::$f needs libjvm.so"
-              bad=1
-            fi
-            for v in $(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u | sed 's/^GLIBC_//'); do
-              if [ "$(printf '%s\n%s\n' "$v" "$max" | sort -V | tail -1)" != "$max" ]; then
-                echo "::error::$f needs GLIBC_$v, above $max"
-                bad=1
-              fi
-            done
-          done < <(find . -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) -exec sh -c 'for f; do head -c4 "$f" | grep -q ELF && echo "$f"; done' sh {} +)
-          exit "$bad"
+        run: packaging/client/check-bundle.sh client/openastroara_client/build/linux/x64/release/bundle
 
-      - name: Upload Linux bundle
+      - name: Linux release bundle has no smoke start
+        # #1202. --smoke-planning is for the smoke build below; the app people get must not know it.
         if: matrix.target == 'linux'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2 pinned per zizmor immutable-ref policy
-        with:
-          name: linux-x64-bundle
-          path: client/openastroara_client/build/linux/x64/release/bundle
-          if-no-files-found: error
-          retention-days: 7
+        run: python3 scripts/check-linux-smoke.py no-start client/openastroara_client/build/linux/x64/release/bundle
 
       - name: Launcher icons match icon_sources/
         # #1129 — the per-platform icons are generated, then committed. Re-run
@@ -1697,3 +1685,40 @@ jobs:
             echo "::error::Launcher icons are stale: run 'dart run flutter_launcher_icons' in client/openastroara_client and commit the result."
             exit 1
           fi
+
+      # #2398: made, tried on this runner and then gone with it, like the Linux packages below.
+      # Windows PowerShell, because each Windows has it and RUNNING.md uses it.
+      - name: Windows installer
+        if: startsWith(matrix.target, 'windows')
+        shell: powershell
+        run: packaging\client\windows\build.ps1 "client\openastroara_client\build\windows\*\runner\Release" "$env:RUNNER_TEMP\windows-installer"
+
+      - name: Windows installer installs, and the app stays up
+        if: startsWith(matrix.target, 'windows')
+        shell: pwsh
+        run: packaging\client\windows\try.ps1 "$env:RUNNER_TEMP\windows-installer"
+
+      # #1203: the packages hold the release bundle, so they are made before the smoke build
+      # replaces it. They are tried below and then gone with the runner: no artifact, no release.
+      - name: Linux packages and tarball
+        if: matrix.target == 'linux'
+        run: packaging/client/build.sh client/openastroara_client/build/linux/x64/release/bundle "$RUNNER_TEMP/linux-packages"
+
+      # #1202, #1203: install the app's package where nothing else is installed, start it with
+      # no GPU and no network, and look at its picture. Here and not in a job of its own: that
+      # would need the bundle as an artifact, and would wait for the macOS runners that this
+      # matrix waits for. The container is as clean either way. From here on the release bundle
+      # is gone: a step that needs it goes above.
+      - name: flutter build (Linux smoke bundle)
+        if: matrix.target == 'linux'
+        run: |
+          set -euo pipefail
+          (cd client/openastroara_client && flutter build linux --release --dart-define=ARA_SMOKE=true)
+          packaging/client/check-bundle.sh client/openastroara_client/build/linux/x64/release/bundle
+
+      - name: Linux packages install, and the app draws the sky, in a clean container
+        if: matrix.target == 'linux'
+        run: |
+          set -euo pipefail
+          echo "Commit ${GITHUB_SHA}"
+          scripts/linux-smoke-all.sh client/openastroara_client/build/linux/x64/release/bundle "$RUNNER_TEMP/linux-packages"

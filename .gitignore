@@ -35,6 +35,7 @@ client/openastroara_client/windows/flutter/ephemeral/
 
 # === ARA-specific runtime + dev paths ===
 /publish/
+/dist/
 /artifacts/
 /coverage/
 OpenAstroAra.Server/openapi.yaml.bak
@@ -82,9 +83,11 @@ WiX/
 **/nikoncswrapper/
 **/Setup/
 # The NINA-era **/Setup/ rule above (installer artifacts) also matches the
-# client's state/setup dirs on case-insensitive filesystems — un-ignore them.
+# client's setup dirs on case-insensitive filesystems — un-ignore them.
 !client/openastroara_client/lib/state/setup/
 !client/openastroara_client/test/state/setup/
+!client/openastroara_client/lib/screens/setup/
+!client/openastroara_client/test/screens/setup/
 
 # === Local-only reference docs (not tracked) ===
 design/AlpacaDeviceAPI_v1.yaml

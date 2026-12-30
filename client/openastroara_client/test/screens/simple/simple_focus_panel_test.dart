@@ -1,16 +1,19 @@
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart' show DioException, RequestOptions, Response;
 import 'package:fl_chart/fl_chart.dart' show LineChart;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/autofocus_run.dart';
 import 'package:openastroara/models/bahtinov_focus.dart';
 import 'package:openastroara/models/equipment_device_status.dart';
 import 'package:openastroara/models/camera_status.dart';
+import 'package:openastroara/models/collimation_verdict.dart';
 import 'package:openastroara/models/filter_offset_calibration.dart';
 import 'package:openastroara/models/filter_wheel_status.dart';
 import 'package:openastroara/models/focuser_status.dart';
@@ -20,6 +23,7 @@ import 'package:openastroara/state/equipment/camera_state.dart';
 import 'package:openastroara/state/equipment/filter_wheel_state.dart';
 import 'package:openastroara/state/focus/filter_offset_calibration_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
+import 'package:openastroara/screens/simple/phone_sheet.dart' show PhoneLook;
 import 'package:openastroara/screens/simple/simple_preflight.dart';
 import 'package:openastroara/state/setup/setup_readiness.dart';
 import 'package:openastroara/state/simple_preflight_state.dart'
@@ -35,11 +39,13 @@ import 'package:openastroara/state/equipment/focuser_state.dart';
 import 'package:openastroara/state/settings/autofocus_settings_state.dart';
 import 'package:openastroara/state/focus/autofocus_live_state.dart';
 import 'package:openastroara/state/focus/bahtinov_focus_state.dart';
+import 'package:openastroara/widgets/focus/collimation_dial.dart';
 import 'package:openastroara/widgets/focus/v_curve_chart.dart';
 
 import '../../support/fake_section_rig.dart';
 import '../../support/imaging_sections.dart';
 import '../../support/phd2_section.dart';
+import '../../support/settings_values.dart';
 
 FocuserStatus _focuser({int? position = 1000, bool absolute = true, int max = 1100, String runtime = 'idle'}) =>
     FocuserStatus(
@@ -139,11 +145,14 @@ Future<(_Focuser, _Live)> _pump(WidgetTester tester,
     {FocuserStatus? focuser,
     AutofocusRun run = AutofocusRun.idle,
     Uint8List? frame,
+    CollimationVerdict? collimation,
+    Widget Function(Widget panel)? around,
     List<Override> extra = const [],
+    Locale locale = const Locale('en'),
     bool afLoaded = true}) async {
   final f = _Focuser(focuser);
-  final l = _Live(AutofocusLive(run: run, frame: frame));
-  final af = _af = FakeAutofocusSection(initial: afLoaded ? const AutofocusSettings() : null);
+  final l = _Live(AutofocusLive(run: run, frame: frame, collimation: collimation));
+  final af = _af = FakeAutofocusSection(initial: afLoaded ? const TestAutofocusSettings() : null);
   _c = ProviderContainer(overrides: [
     profileApiProvider.overrideWithValue(FakeSectionRig({}).api()),
     autofocusSettingsProvider.overrideWith(() => af),
@@ -157,7 +166,12 @@ Future<(_Focuser, _Live)> _pump(WidgetTester tester,
   _tall(tester);
   await tester.pumpWidget(UncontrolledProviderScope(
     container: _c,
-    child: const MaterialApp(home: Scaffold(body: Center(child: SimpleFocusPanel()))),
+    child: MaterialApp(
+      locale: locale,
+      localizationsDelegates: appLocalizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(body: around?.call(const SimpleFocusPanel()) ?? const Center(child: SimpleFocusPanel())),
+    ),
   ));
   await tester.pump();
   // The profile's autofocus section loads itself (SelfLoadingSection).
@@ -239,16 +253,18 @@ void main() {
       child: const MaterialApp(home: Scaffold(body: Center(child: SimpleFocusPanel()))),
     ));
     await tester.pump();
-    expect(find.byKey(const Key('simple-bahtinov-finish')), findsOneWidget, reason: 'the Bahtinov panel');
+    expect(find.byKey(const Key('simple-focus-back')), findsOneWidget, reason: 'the Bahtinov panel, with its way back');
     expect(find.text('Autofocus'), findsNothing);
   });
 
-  testWidgets('a connected focuser: the HFR, no position or nudges (the Focuser window\'s dial moves it)',
+  testWidgets('a connected focuser: the HFR, its position and its temperature, no nudges (the Focuser window\'s dial moves it)',
       (tester) async {
     await _pump(tester, focuser: _focuser());
-    expect(find.text('HFR —'), findsOneWidget);
-    expect(find.textContaining('Position'), findsNothing);
-    for (final icon in [Icons.chevron_left, Icons.chevron_right, Icons.keyboard_double_arrow_left]) {
+    expect(find.text('HFR'), findsOneWidget);
+    expect(find.text('Focuser'), findsOneWidget);
+    expect(find.text('1000'), findsOneWidget);
+    expect(find.text('Temperature'), findsOneWidget);
+    for (final icon in [Icons.chevron_left, Icons.keyboard_double_arrow_left, Icons.keyboard_double_arrow_right]) {
       expect(find.byIcon(icon), findsNothing);
     }
   });
@@ -263,7 +279,8 @@ void main() {
       probes: [_probe(0, 3.1), _probe(1, 2.4)],
     );
     await _pump(tester, focuser: _focuser(), run: run);
-    expect(find.text('HFR 2.40'), findsOneWidget);
+    expect(find.text('2.40'), findsOneWidget);
+    expect(find.text('HFR'), findsOneWidget);
     expect(find.textContaining('Sweeping'), findsOneWidget);
     expect(find.text('Cancel'), findsNothing);
   });
@@ -291,6 +308,100 @@ void main() {
     fit: const AutofocusFit(
         algorithm: 'hyperbolic', rSquared: 0.554, bestPosition: 29463, predictedHfr: 1.7, withinSampledRange: true, curve: []),
   );
+
+  // A phone upright and sideways, and Preflight's two columns.
+  for (final (shape, size, sideways, columns) in [
+    ('upright', const Size(430, 932), false, 1),
+    ('sideways', const Size(780, 360), true, 1),
+    ('sideways in two columns', const Size(900, 420), true, 2),
+  ]) {
+    testWidgets('#1134 the collimation verdict of a finished run shows $shape, in both languages', (tester) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      Future<void> show(CollimationVerdict? verdict, {Locale locale = const Locale('en'), AutofocusRun? run}) async {
+        await tester.pumpWidget(const SizedBox());
+        await _pump(
+          tester,
+          focuser: _focuser(),
+          run: run ?? weak,
+          collimation: verdict,
+          locale: locale,
+          around: (panel) => sideways
+              ? PhoneLook(sideways: true, columns: columns, child: panel)
+              : SingleChildScrollView(child: PhoneLook(child: panel)),
+        );
+      }
+
+      final verdict = CollimationVerdict(
+        severity: CollimationSeverity.slight,
+        offsetPercent: 9.4,
+        directionDegrees: 180,
+        starsUsed: 14,
+        focuserPosition: 29800,
+        atUtc: DateTime.utc(2026, 12, 20),
+      );
+      await show(verdict);
+      expect(find.byType(CollimationCard, skipOffstage: false), findsOneWidget);
+      expect(find.text('Slight miscollimation detected', skipOffstage: false), findsOneWidget);
+      expect(find.textContaining("9.4 % of the star's width off center, toward 9 o'clock in the picture (14 stars)", skipOffstage: false), findsOneWidget);
+      expect(find.textContaining('focuser position 29800', skipOffstage: false), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await show(verdict, locale: const Locale('pt', 'BR'));
+      expect(find.textContaining('O meio escuro das estrelas fora de foco está deslocado 9,4 %', skipOffstage: false), findsOneWidget);
+      expect(find.textContaining('na posição 29800 do focalizador', skipOffstage: false), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // #2363 a size that is a lower limit, with the longest words of the card.
+      final least = CollimationVerdict(
+        severity: CollimationSeverity.slight,
+        offsetPercent: 9.4,
+        directionDegrees: 180,
+        starsUsed: 14,
+        focuserPosition: 29800,
+        atLeast: true,
+        atUtc: DateTime.utc(2026, 12, 30),
+      );
+      for (final (locale, words) in [
+        (const Locale('en'), ['Miscollimation detected, slight or more', 'is at least 9.4 % of', 'It can be more than slight: check the collimation']),
+        (const Locale('pt', 'BR'), ['Descolimação detectada, leve ou maior', 'deslocado pelo menos 9,4 %', 'Pode ser mais do que leve: confira a colimação']),
+      ]) {
+        await show(least, locale: locale);
+        for (final text in words) {
+          expect(find.textContaining(text, skipOffstage: false), findsOneWidget);
+        }
+        expect(tester.takeException(), isNull);
+      }
+
+      await show(null);
+      expect(find.byType(CollimationCard, skipOffstage: false), findsNothing);
+      await show(
+        verdict,
+        run: const AutofocusRun(state: AutofocusRunStates.running, phase: 'sweep', totalSteps: 7, stepSize: 80),
+      );
+      expect(find.byType(CollimationCard, skipOffstage: false), findsNothing, reason: 'it belongs to the run before');
+    });
+  }
+
+  testWidgets('#2363 Simple on a large screen: a size that is a lower limit says "at least"', (tester) async {
+    await _pump(
+      tester,
+      focuser: _focuser(),
+      run: weak,
+      collimation: CollimationVerdict(
+        severity: CollimationSeverity.slight,
+        offsetPercent: 9.4,
+        directionDegrees: 180,
+        starsUsed: 14,
+        atLeast: true,
+        atUtc: DateTime.utc(2026, 12, 30),
+      ),
+    );
+    expect(find.text('Miscollimation detected, slight or more', skipOffstage: false), findsOneWidget);
+    expect(find.textContaining('is at least 9.4 % of', skipOffstage: false), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('every run state keeps the Tools heading, pills and buttons, without the one-line descriptions', (tester) async {
     // Measured 2026-11-16 at 1024x768: with the descriptions an iPad scrolled
@@ -342,11 +453,10 @@ void main() {
       await tester.pump();
       expect(height(), start, reason: '${run.state} ${run.probes.length} probes');
     }
-    // Board ruling (#1875 slice 4): a finished run's chart and note are
-    // smaller still, so an iPad needs no scroll.
+    // Board ruling (#1875 slice 4): a finished run's chart is smaller still.
     live.state = AutofocusLive(run: weak);
     await tester.pump();
-    expect(height(), lessThan(start), reason: 'finished');
+    expect(tester.getSize(find.byType(VCurveChart)).height, 72, reason: 'finished');
   });
 
   // #1898: the plot resized between steps (axes appearing, the banner and the error taking its room).
@@ -408,7 +518,7 @@ void main() {
     final pt = lookupAppLocalizations(locale);
     Future<void> show(AutofocusRun run) => tester.pumpWidget(MaterialApp(
           locale: locale,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: appLocalizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(body: SizedBox(width: 400, height: 200, child: VCurveChart(run: run))),
         ));
@@ -420,17 +530,26 @@ void main() {
     expect(find.text(pt.focusChartPosition), findsOneWidget);
   });
 
+  testWidgets('Focus writes its numbers with a decimal comma in pt-BR', (tester) async {
+    const pt = Locale('pt', 'BR');
+    const fit = AutofocusFit(algorithm: 'parabolic', rSquared: 0.97, bestPosition: 950, predictedHfr: 1.5, withinSampledRange: true, curve: []);
+    final done = AutofocusRun(
+        state: AutofocusRunStates.complete, finalPosition: 950, finalHfr: 1.42, finalStars: 41, fit: fit, probes: [_probe(0, 3.1), _probe(1, 1.4)]);
+    await _pump(tester, focuser: _focuser(), run: done, locale: pt);
+    expect(find.text('Em foco · HFR 1,42'), findsOneWidget);
+    expect(find.text('0,97'), findsOneWidget);
+    expect(find.textContaining(RegExp(r'\d\.\d')), findsNothing);
+  });
+
   group('a long focus error', () {
     final long = List.filled(60, 'the star field drifted').join(' ');
 
-    testWidgets('is never cut, and the panel keeps its height', (tester) async {
+    testWidgets('is never cut, and the chart stays', (tester) async {
       final (_, live) = await _pump(tester, focuser: _focuser());
-      final start = tester.getSize(find.byType(SimpleFocusPanel)).height;
       live.state = AutofocusLive(run: AutofocusRun.idle, error: StateError(long));
       await tester.pump();
       expect(tester.renderObject<RenderParagraph>(find.text(long)).didExceedMaxLines, isFalse);
       expect(tester.takeException(), isNull);
-      expect(tester.getSize(find.byType(SimpleFocusPanel)).height, start);
       expect(find.byType(VCurveChart), findsOneWidget);
     });
 
@@ -459,9 +578,15 @@ void main() {
     expect(text.style?.color, AraColors.accentWarning);
   });
 
-  testWidgets('the focuser line: where it is and which (before a result; then Best position says it)', (tester) async {
-    await _pump(tester, focuser: _focuser());
-    expect(find.text('Focuser at 1000 · Focuser'), findsOneWidget);
+  testWidgets('where the focuser is, before a result; then Best position says it', (tester) async {
+    final (_, live) = await _pump(tester, focuser: _focuser());
+    expect(find.text('Focuser'), findsOneWidget);
+    expect(find.text('1000'), findsOneWidget);
+    live.state = AutofocusLive(run: weak);
+    await tester.pump();
+    expect(find.text('Focuser'), findsNothing);
+    expect(find.text('Best position'), findsOneWidget);
+    expect(find.text('29463'), findsOneWidget);
   });
 
   testWidgets('the measured stars on the frame: off to start, a tap shows them', (tester) async {
@@ -494,8 +619,11 @@ void main() {
   testWidgets('the Tools rows are locked while autofocus runs', (tester) async {
     await _pump(tester,
         focuser: _focuser(), run: AutofocusRun(state: AutofocusRunStates.running, probes: [_probe(0, 3.1)]));
-    expect(tester.widget<OutlinedButton>(find.byKey(const Key('simple-focus-tool-manual'))).onPressed, isNull);
-    expect(tester.widget<OutlinedButton>(find.byKey(const Key('simple-focus-tool-offsets'))).onPressed, isNull);
+    for (final tool in ['manual', 'offsets']) {
+      await tester.tap(find.byKey(Key('simple-focus-tool-$tool')), warnIfMissed: false);
+      await tester.pump();
+      expect(find.byKey(const Key('simple-focus-back')), findsNothing, reason: '$tool stays shut');
+    }
   });
 
   group('Autofocus exposure in Simple Mode', () {
@@ -572,7 +700,7 @@ void main() {
 
     testWidgets('after a failed load a pick loads once more, then saves (ADR 0015)', (tester) async {
       await _pump(tester, focuser: _focuser(), afLoaded: false);
-      _af.initial = const AutofocusSettings();
+      _af.initial = const TestAutofocusSettings();
       await tester.tap(find.byKey(const Key('simple-focus-af-exposure-10')));
       await tester.pump();
       expect(_af.puts.map((v) => v.exposureSeconds), [10]);
@@ -585,7 +713,7 @@ void main() {
       ]);
       _af
         ..refuse = staleSave()
-        ..initial = const AutofocusSettings().copyWith(exposureSeconds: 15);
+        ..initial = const TestAutofocusSettings().copyWith(exposureSeconds: 15);
       await tester.tap(find.byKey(const Key('simple-focus-af-exposure-10')));
       await tester.pump();
       expect(_af.puts, isEmpty);
@@ -636,47 +764,6 @@ void main() {
       expect(pilot.nexts, 1);
     },
   );
-
-  for (final method in MainFocusMethod.values) {
-    testWidgets(
-      'Preflight with focus last: ${method.name} keeps one height when focus finishes',
-      (tester) async {
-        Future<double> height(SetupStepState focus) async {
-          final c = ProviderContainer(
-            overrides: [
-              focuserProvider.overrideWith(() => _Focuser(_focuser())),
-              mainFocusMethodProvider.overrideWith(() => _Pick(method)),
-              nightFocusStateProvider.overrideWithValue(focus),
-              nightPolarAlignStateProvider.overrideWithValue(
-                SetupStepState.pending,
-              ),
-              simplePermanentPierPrefsProvider.overrideWithValue(_PierPrefs()),
-              simplePreflightProvider.overrideWith(_Pilot.new),
-            ],
-          );
-          addTearDown(c.dispose);
-          await c.read(simplePermanentPierProvider.future);
-          // Loaded first: a derived provider refreshed after the next pumpWidget
-          // drops this container's tree leaves Riverpod's refresh timer pending.
-          await c.read(focuserProvider.future);
-          _tall(tester);
-          await tester.pumpWidget(
-            UncontrolledProviderScope(
-              container: c,
-              child: const MaterialApp(
-                home: Scaffold(body: Center(child: SimpleFocusPanel())),
-              ),
-            ),
-          );
-          await tester.pump();
-          return tester.getSize(find.byType(SimpleFocusPanel)).height;
-        }
-
-        final running = await height(SetupStepState.pending);
-        expect(await height(SetupStepState.done), running);
-      },
-    );
-  }
 
   testWidgets(
     'Preflight on a permanent pier, focused by hand: Manual has the Done too',
@@ -829,8 +916,10 @@ void main() {
         bool measuredWheel = false,
         AutofocusRun run = AutofocusRun.idle,
         bool reading = false,
+        Object? error,
+        Locale? locale,
         Widget child = const SimpleFocusPanel()}) async {
-      final o = _Offsets(FilterOffsetLive(calibration: calibration, saved: saved));
+      final o = _Offsets(FilterOffsetLive(calibration: calibration, saved: saved, error: error));
       _c = ProviderContainer(overrides: [
         focuserProvider.overrideWith(() => _Focuser(_focuser())),
         autofocusLiveProvider.overrideWith(() => _Live(AutofocusLive(run: run))),
@@ -849,7 +938,12 @@ void main() {
       _c.read(simpleFocusOffsetsProvider.notifier).set(true);
       await tester.pumpWidget(UncontrolledProviderScope(
         container: _c,
-        child: MaterialApp(home: Scaffold(body: Center(child: SingleChildScrollView(child: child)))),
+        child: MaterialApp(
+          locale: locale,
+          localizationsDelegates: appLocalizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(body: Center(child: SingleChildScrollView(child: child))),
+        ),
       ));
       await tester.pump();
       await tester.pump();
@@ -893,6 +987,23 @@ void main() {
     testWidgets('Offsets names the missing device', (tester) async {
       await offsets(tester, camera: false);
       expect(find.text(en.focusOffsetsNeedsCamera), findsOneWidget);
+    });
+
+    testWidgets("a start that the rig refused says why in the app's language (#1847)", (tester) async {
+      const locale = Locale('pt', 'BR');
+      final request = RequestOptions();
+      await offsets(tester,
+          locale: locale,
+          error: DioException(
+            requestOptions: request,
+            response: Response(requestOptions: request, statusCode: 409, data: const {
+              'title': 'Another routine is running',
+              'reason': 'another-routine-running',
+              'routine': 'live_view',
+              'detail': 'THE DAEMON SENTENCE',
+            }),
+          ));
+      expect(find.text(lookupAppLocalizations(locale).refusalAnotherRoutineRunning('live_view')), findsOneWidget);
     });
 
     testWidgets('Offsets says it needs a motorised wheel', (tester) async {

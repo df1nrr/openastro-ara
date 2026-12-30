@@ -67,8 +67,8 @@ final tonightSkyAtProvider = FutureProvider.autoDispose
       (ref, atUtc) => _rankAt(ref, atUtc),
     );
 
-/// Plan's Tonight's Best: ranked for the rest of tonight (hours above 30°
-/// from now to dawn, framing as the tie-break) and re-ranked on every
+/// Tonight's Best, the one list both looks show: scored for the rest of
+/// tonight (the hours above 30° from now to dawn) and again on every
 /// [skyClockProvider] tick (5 min) while something shows it.
 final tonightsBestProvider = FutureProvider.autoDispose<List<TonightSkyObject>>(
   (ref) {
@@ -77,10 +77,26 @@ final tonightsBestProvider = FutureProvider.autoDispose<List<TonightSkyObject>>(
   },
 );
 
+/// [tonightsBestProvider]'s ranking before its cut, for [pick] to take its own
+/// list from: the same scores in the same order. [pick] goes to the ranking
+/// isolate: it may hold plain data only, no [Ref].
+Future<List<TonightSkyObject>> rankTonightsBest(
+  Ref ref,
+  DateTime atUtc, {
+  required List<TonightSkyObject> Function(List<TonightSkyObject>) pick,
+}) => _rankAt(ref, atUtc, restOfNight: true, pick: pick);
+
+/// The most targets a ranking lists. 30 (was the default 10): the panel
+/// scrolls, and a filter set that spans broadband + narrowband makes far more
+/// of the sky worth listing — a 10-row cap hid the variety the scoring
+/// surfaces.
+const kRankedTargets = 30;
+
 Future<List<TonightSkyObject>> _rankAt(
   Ref ref,
   DateTime atUtc, {
   bool restOfNight = false,
+  List<TonightSkyObject> Function(List<TonightSkyObject>)? pick,
 }) async {
   // The awaitable variant rather than collapsing a still-loading state to
   // null: that would resolve this provider to data([]) before the servers
@@ -90,23 +106,21 @@ Future<List<TonightSkyObject>> _rankAt(
   // Ensure the settings this ranker reads are actually loaded from the daemon
   // (fresh launch: nothing else hydrates them until an Options panel mounts).
   await ref.watch(planningSettingsBootstrapProvider.future);
-  // Planning reads what is loaded (the rig, or the offline cache); a site not
-  // loaded reads as unset (0/0, the empty state below), never saved from here.
-  final site = ref.watch(siteSettingsProvider).value ?? const SiteSettings();
-  // An unset site (the constructor's 0,0) would silently rank for a spot in
-  // the Gulf of Guinea — return empty instead; the panel's empty state
-  // explains how to get a site (Settings → Site, or a cached profile).
-  if (site.latitudeDeg == 0 && site.longitudeDeg == 0) {
+  // Planning reads what is loaded (the rig, or the offline cache); never
+  // saved from here. A site not loaded, or an unset one (0,0, which would
+  // silently rank for a spot in the Gulf of Guinea), ranks nothing: the
+  // panel's empty state explains how to get a site (Settings → Site, or a
+  // cached profile).
+  final site = ref.watch(siteSettingsProvider).value;
+  if (site == null || (site.latitudeDeg == 0 && site.longitudeDeg == 0)) {
     return const <TonightSkyObject>[];
   }
-  // Planning reads what is loaded (the rig, or the offline cache); a section
-  // not loaded plans with the unset values, and is never saved from here.
-  final optics =
-      ref.watch(opticsSettingsProvider).value ?? const OpticsSettings();
+  // ADR 0015: optics or electronics not loaded rank with no FOV and no sub
+  // advice (null), never with client defaults.
+  final optics = ref.watch(opticsSettingsProvider).value;
   final filterSet =
       ref.watch(filterSetProvider).value ?? const FilterSetSettings();
-  final electronics =
-      ref.watch(cameraElectronicsProvider).value ?? const CameraElectronics();
+  final electronics = ref.watch(cameraElectronicsProvider).value;
   // The bundled planning catalog (culled, plus any mirrored daemon rows the
   // bundle lacks) — never empty, so the ranker's starter-list fallback is
   // only reached by callers that pass no catalog at all.
@@ -138,8 +152,8 @@ Future<List<TonightSkyObject>> _rankAt(
       const <String, double>{};
   // Rank OFF the UI isolate: the mirrored catalog is thousands of rows × a
   // 289-sample window scan each — synchronous on the UI thread is jank.
-  return Isolate.run(
-    () => computeTonightSkyLocal(
+  return Isolate.run(() {
+    final ranked = computeTonightSkyLocal(
       site: site,
       optics: opticsFinal,
       filterSet: filterSet,
@@ -147,18 +161,17 @@ Future<List<TonightSkyObject>> _rankAt(
       catalog: catalog,
       customHorizon: horizonPoints,
       atUtc: atUtc,
-      // 30 (was the default 10): the panel scrolls, and a filter set that
-      // spans broadband + narrowband makes far more of the sky worth
-      // listing — a 10-row cap hid the variety the scoring surfaces.
-      limit: 30,
+      // 0 = no cut yet.
+      limit: pick == null ? kRankedTargets : 0,
       noiseTolerancePct: noiseTolerancePct,
       magnitudeFloor: magnitudeFloor,
       mosaicTilesX: mosaicTilesX,
       mosaicTilesY: mosaicTilesY,
       skyCalibrationK: skyCalibrationK,
       restOfNight: restOfNight,
-    ),
-  );
+    );
+    return pick == null ? ranked : pick(ranked);
+  });
 }
 
 /// The Tonight's Sky row the user last tapped (by [TonightSkyObject.id]), or
@@ -179,42 +192,6 @@ final selectedTonightObjectProvider =
       SelectedTonightObjectNotifier.new,
     );
 
-/// Tonight's Sky "Up now" filter: when on, the panel lists only objects
-/// whose dark window is open at this moment. The list is TONIGHT's sky by
-/// design (a plan made in the afternoon needs the targets that rise later),
-/// but at 22:40 with the scope out a user wants what they can point at right
-/// now — so until the user touches the chip it follows the sky: ON once the
-/// sun is below the site's twilight line (`twilightDefinition`, where the
-/// list's dark windows open), OFF before it. A tap pins the choice for the
-/// session.
-class TonightSkyUpNowNotifier extends Notifier<bool> {
-  bool _pinned = false;
-
-  @override
-  bool build() {
-    // Re-evaluate on the site AND on the clock: a session opened at dusk
-    // must flip on once it is actually dark (review #1105 — the first build
-    // used to be the only one).
-    ref.watch(skyClockProvider);
-    final site = ref.watch(siteSettingsProvider).value ?? const SiteSettings();
-    if (_pinned) return state;
-    // The site's own twilight line: the list's dark windows open there, so a
-    // nautical -12 turned it on with nothing yet open (NM, 18:17 MST).
-    return isDarkNow(site, nowUtc: ref.read(clockProvider)(),
-        belowDeg: twilightSunAltitudeDeg(site.twilightDefinition));
-  }
-
-  void toggle() {
-    _pinned = true;
-    state = !state;
-  }
-
-  void set(bool on) {
-    _pinned = true;
-    state = on;
-  }
-}
-
 /// The wall clock, as a provider so tests can pin it.
 final clockProvider = Provider<DateTime Function()>((_) => DateTime.now);
 
@@ -223,21 +200,4 @@ final clockProvider = Provider<DateTime Function()>((_) => DateTime.now);
 /// stream they drive.
 final skyClockProvider = StreamProvider<int>(
   (_) => Stream<int>.periodic(const Duration(minutes: 5), (i) => i),
-);
-
-/// True when the sun is below [belowDeg] (default −12°, nautical dark) at
-/// [site] right now; an unset site (0, 0) is never "dark" so the filter stays
-/// off there.
-bool isDarkNow(SiteSettings site, {DateTime? nowUtc, double belowDeg = -12}) {
-  if (site.latitudeDeg == 0 && site.longitudeDeg == 0) return false;
-  final sun = sunMoonAltitudeDeg(
-    (nowUtc ?? DateTime.now()).toUtc(),
-    site.latitudeDeg,
-    site.longitudeDeg,
-  ).sunAltDeg;
-  return sun < belowDeg;
-}
-
-final tonightSkyUpNowProvider = NotifierProvider<TonightSkyUpNowNotifier, bool>(
-  TonightSkyUpNowNotifier.new,
 );

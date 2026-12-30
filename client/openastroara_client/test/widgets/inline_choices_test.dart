@@ -1,11 +1,13 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/state/saved_server_state.dart';
 import 'package:openastroara/state/settings/equipment_connection_state.dart';
 import 'package:openastroara/theme/ara_colors.dart';
+import 'package:openastroara/theme/ara_theme.dart';
 import 'package:openastroara/widgets/equipment/alpaca_chooser_dialog.dart';
 import 'package:openastroara/widgets/inline_choices.dart';
 
@@ -80,13 +82,50 @@ void main() {
     expect(opener.hasFocus, isTrue);
   });
 
+  testWidgets('an inline confirm that deletes has a red confirm button, any other a blue one', (tester) async {
+    for (final (deletes, fill, label) in const [
+      (true, AraColors.emergencyStop, AraColors.onEmergencyStop),
+      (false, AraColors.buttonPrimary, AraColors.selectionFg),
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: araTheme,
+          home: Scaffold(
+            body: InlineConfirm(
+              key: ValueKey(deletes),
+              id: 'ask',
+              title: 'Sure?',
+              body: const Text('Really.'),
+              confirmLabel: 'Yes',
+              cancelLabel: 'No',
+              deletes: deletes,
+              onConfirm: () {},
+              onCancel: () {},
+            ),
+          ),
+        ),
+      );
+      final button = tester.widget<Material>(
+        find
+            .descendant(
+              of: find.byKey(const Key('ask-confirm')),
+              matching: find.byType(Material),
+            )
+            .first,
+      );
+      expect(button.color, fill, reason: 'deletes: $deletes');
+      expect(button.textStyle?.color, label, reason: 'deletes: $deletes');
+      expect(tester.getSize(find.byKey(const Key('ask-confirm'))).height, greaterThanOrEqualTo(44));
+    }
+  });
+
   Future<void> pumpChooser(WidgetTester tester, {Locale? locale, AraServer? server}) async {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [activeServerProvider.overrideWithValue(server)],
         child: MaterialApp(
           locale: locale,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: appLocalizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
             body: AlpacaDeviceChooser(

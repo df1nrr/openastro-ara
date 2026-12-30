@@ -153,12 +153,11 @@ namespace OpenAstroAra.Test {
         private const double Lon = 0.0;
 
         [Test]
-        public void An_axis_at_the_true_pole_reads_minus_refraction_in_altitude() {
-            // The TRUE pole (dec +90) appears BELOW the refracted target by exactly Bennett(lat):
-            // a mount aimed at the true pole still shows a small negative altitude error because
-            // the solved sky it was measured against is refraction-lifted.
+        public void A_mechanical_axis_at_the_true_pole_reads_no_error() {
+            // AxisError takes the mechanical axis (refraction already counted on the solves by the fit), so an axis on
+            // the true pole (dec +90) is aligned: no refraction is added to the target a second time.
             var (altErr, azErr) = PolarAlignGeometry.AxisError(0, 90, Lat, Lon, T);
-            Assert.That(altErr, Is.EqualTo(-PolarAlignGeometry.BennettRefractionArcmin(Lat)).Within(0.01));
+            Assert.That(altErr, Is.EqualTo(0).Within(0.01));
             Assert.That(azErr, Is.EqualTo(0).Within(0.01));
         }
 
@@ -166,10 +165,10 @@ namespace OpenAstroAra.Test {
         public void A_meridian_offset_axis_reads_the_closed_form_altitude_error() {
             // Axis on the local meridian (RA = LST → hour angle 0), 10′ below the pole in dec:
             // at upper culmination above the pole, alt = lat + (90 − dec), so the altitude error
-            // is +10′ − Bennett(lat). Closed form independent of the implementation's alt/az path.
+            // is +10′. Closed form independent of the implementation's alt/az path.
             var lst = SiteAstrometry.LocalSiderealTimeDeg(T, Lon);
             var (altErr, azErr) = PolarAlignGeometry.AxisError(lst, 90 - 10.0 / 60.0, Lat, Lon, T);
-            Assert.That(altErr, Is.EqualTo(10.0 - PolarAlignGeometry.BennettRefractionArcmin(Lat)).Within(0.02));
+            Assert.That(altErr, Is.EqualTo(10.0).Within(0.02));
             Assert.That(azErr, Is.EqualTo(0).Within(0.02));
         }
 
@@ -196,12 +195,11 @@ namespace OpenAstroAra.Test {
             return PolarAlignGeometry.AxisError(ra, dec, latDeg, Lon, T);
         }
 
-        private static double ApparentPoleAlt(double latDeg) =>
-            Math.Abs(latDeg) + PolarAlignGeometry.BennettRefractionArcmin(Math.Abs(latDeg)) / 60.0;
+        private static double PoleAlt(double latDeg) => Math.Abs(latDeg);
 
         [Test]
         public void Aligner_move_north_an_axis_one_degree_clockwise_of_the_pole_moves_minus_sixty() {
-            var (altErr, azErr) = ErrorOfAxisAt(ApparentPoleAlt(40), 1.0, 40);
+            var (altErr, azErr) = ErrorOfAxisAt(PoleAlt(40), 1.0, 40);
             Assert.That(azErr, Is.GreaterThan(40), "north: clockwise of the pole is east, east-positive");
             var (az, alt) = PolarAlignGeometry.AlignerMove(altErr, azErr, 40);
             Assert.That(az, Is.EqualTo(-60.0).Within(0.05), "decrease the azimuth coordinate by the full degree");
@@ -210,7 +208,7 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public void Aligner_move_south_an_axis_one_degree_clockwise_of_the_pole_moves_minus_sixty() {
-            var (altErr, azErr) = ErrorOfAxisAt(ApparentPoleAlt(-40), 181.0, -40);
+            var (altErr, azErr) = ErrorOfAxisAt(PoleAlt(-40), 181.0, -40);
             Assert.That(azErr, Is.LessThan(-40), "south: clockwise of the pole is west, so east-positive is negative");
             var (az, alt) = PolarAlignGeometry.AlignerMove(altErr, azErr, -40);
             Assert.That(az, Is.EqualTo(-60.0).Within(0.05), "the wire sign follows the azimuth coordinate, not east");
@@ -220,7 +218,7 @@ namespace OpenAstroAra.Test {
         [TestCase(40.0, 0.0)]
         [TestCase(-40.0, 180.0)]
         public void Aligner_move_an_axis_thirty_arcmin_below_the_pole_is_raised_by_thirty(double lat, double poleAz) {
-            var (altErr, azErr) = ErrorOfAxisAt(ApparentPoleAlt(lat) - 0.5, poleAz, lat);
+            var (altErr, azErr) = ErrorOfAxisAt(PoleAlt(lat) - 0.5, poleAz, lat);
             var (az, alt) = PolarAlignGeometry.AlignerMove(altErr, azErr, lat);
             Assert.That(alt, Is.EqualTo(30.0).Within(0.05), "positive altitude raises the polar axis");
             Assert.That(az, Is.EqualTo(0).Within(0.05));
@@ -237,7 +235,7 @@ namespace OpenAstroAra.Test {
         public void End_to_end_a_synthetic_misalignment_round_trips_through_fit_and_error() {
             // Generate pointings from a KNOWN slightly-misaligned axis, fit it, decompose the
             // error — the whole §45 measurement pipeline on a synthetic sky. The recovered total
-            // error must equal the constructed axis-to-apparent-pole separation.
+            // error must equal the constructed axis-to-pole separation.
             var lst = SiteAstrometry.LocalSiderealTimeDeg(T, Lon);
             const double offArcmin = 25.0;
             var axisDec = 90 - offArcmin / 60.0;         // 25′ from the true pole, on the meridian
@@ -250,7 +248,7 @@ namespace OpenAstroAra.Test {
             var fitted = PolarAlignGeometry.FitAxisTwoPoint(ra1, dec1, ra2, dec2, 60, true);
             var (altErr, azErr) = PolarAlignGeometry.AxisError(fitted.RaDeg, fitted.DecDeg, Lat, Lon, T);
 
-            Assert.That(altErr, Is.EqualTo(offArcmin - PolarAlignGeometry.BennettRefractionArcmin(Lat)).Within(0.05));
+            Assert.That(altErr, Is.EqualTo(offArcmin).Within(0.05));
             Assert.That(azErr, Is.EqualTo(0).Within(0.05));
         }
 
@@ -478,6 +476,53 @@ namespace OpenAstroAra.Test {
             Assert.That(worst, Is.LessThan(3.0), "arcmin");
         }
 
+        [Test]
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA5394:Do not use insecure randomness",
+            Justification = "Seeded System.Random makes the synthetic solve noise deterministic; test-only, nothing security related.")]
+        public void Three_point_fit_on_a_0_2_degree_circle_lands_within_the_error_a_few_arcseconds_of_noise_predict() {
+            // From Home the camera looks a fraction of a degree off the RA axis: three points 10° apart on a 0.2° circle,
+            // 125″ from one to the next. Without noise the fit is exact. With ±3″ of noise per axis (1.73″ rms) the centre
+            // of a circle through three points an angle θ apart is found to about σ·√1.5 / (1 − cos θ) along the middle
+            // point's radius, whatever the circle's size: 2.3′ at 10°. That is the floor: on so small a circle the arc's
+            // sagitta is only 11″, so the noise is no longer small beside it and the fit's error runs a little over it.
+            var axis = Unit(30, 89.5);
+            var exact = Rotate(axis, Unit(120, 0), 0.2);
+            var e2 = Rotate(exact, axis, 10);
+            var e3 = Rotate(e2, axis, 10);
+            var clean = PolarAlignGeometry.FitAxisThreePoint(RaDec(exact).RaDeg, RaDec(exact).DecDeg, RaDec(e2).RaDeg, RaDec(e2).DecDeg,
+                RaDec(e3).RaDeg, RaDec(e3).DecDeg, true);
+            Assert.That(SeparationDeg((clean.RaDeg, clean.DecDeg), axis) * 3600.0, Is.LessThan(0.01), "arcsec, no noise");
+            Assert.That(clean.ConeHalfAngleDeg, Is.EqualTo(0.2).Within(1e-6));
+
+            const double NoiseArcsec = 3.0;
+            var expectedArcmin = NoiseArcsec / Math.Sqrt(3.0) * Math.Sqrt(1.5) / (1.0 - Math.Cos(10.0 * Math.PI / 180.0)) / 60.0;
+            var rng = new Random(11);
+            var squares = 0.0;
+            var worst = 0.0;
+            const int Trials = 400;
+            for (var i = 0; i < Trials; i++) {
+                var p1 = Rotate(exact, axis, i * 0.9);
+                var p2 = Rotate(p1, axis, 10);
+                var p3 = Rotate(p2, axis, 10);
+                (double, double) Noisy((double X, double Y, double Z) p) {
+                    var (ra, dec) = RaDec(p);
+                    var noise = NoiseArcsec / 3600.0;
+                    return (ra + (rng.NextDouble() - 0.5) * 2 * noise / Math.Cos(dec * Math.PI / 180), dec + (rng.NextDouble() - 0.5) * 2 * noise);
+                }
+                var (ra1, dec1) = Noisy(p1);
+                var (ra2, dec2) = Noisy(p2);
+                var (ra3, dec3) = Noisy(p3);
+                var fitted = PolarAlignGeometry.FitAxisThreePoint(ra1, dec1, ra2, dec2, ra3, dec3, true);
+                var errorArcmin = SeparationDeg((fitted.RaDeg, fitted.DecDeg), axis) * 60.0;
+                squares += errorArcmin * errorArcmin;
+                worst = Math.Max(worst, errorArcmin);
+            }
+            var rms = Math.Sqrt(squares / Trials);
+            Assert.That(expectedArcmin, Is.EqualTo(2.33).Within(0.01), "the predicted 1σ, arcmin");
+            Assert.That(rms, Is.InRange(0.9 * expectedArcmin, 1.4 * expectedArcmin), "the fit's rms error, arcmin");
+            Assert.That(worst, Is.LessThan(10.0 * expectedArcmin), "no fit further off than ten times that");
+        }
+
         // ── §45.8 live readout: the camera's alt/az shift mapped back to the axis's shift ──────
 
         private static (double X, double Y, double Z) Add((double X, double Y, double Z) a, (double X, double Y, double Z) b) =>
@@ -528,9 +573,8 @@ namespace OpenAstroAra.Test {
                 foreach (var (altMove, azMove) in new[] { (moveDeg, 0.0), (0.0, moveDeg), (-moveDeg, 0.0), (0.0, -moveDeg) }) {
                     var moved = Rotate(Rotate(camera, raiseAxis, altMove), clockwiseAxis, azMove);
                     var after = AltAzOf(moved);
-                    var dAz = ((after.AzDeg - seed.AzDeg + 540.0) % 360.0) - 180.0;
-                    var (altShift, azShift) = PolarAlignGeometry.AxisShiftFromPointingShift(
-                        seed.AltDeg, seed.AzDeg, after.AltDeg - seed.AltDeg, dAz, latitudeDeg);
+                    // The axis on the pole itself.
+                    var (altShift, azShift) = PolarAlignGeometry.KnobTurns(Math.Abs(latitudeDeg), poleAz, seed, after);
                     var where = $"lat {latitudeDeg}, {distanceDeg}° from the pole, position angle {positionAngle}°, move alt {altMove} az {azMove}";
                     Assert.That(altShift, Is.EqualTo(altMove).Within(moveDeg * 0.02), where);
                     Assert.That(azShift, Is.EqualTo(azMove).Within(moveDeg * 0.02), where);
@@ -538,21 +582,22 @@ namespace OpenAstroAra.Test {
             }
         }
 
-        // #2072 — ψ is the camera's azimuth from the pole's: cos ψ is 1 facing the pole and 0 due east or west of it,
-        // in either hemisphere; the routine warns under PolarAlignService.WeakReadoutCosPsi.
-        [TestCase(45.0, 0.0, 1.0)]
-        [TestCase(45.0, 350.0, 0.985)]
-        [TestCase(45.0, 90.0, 0.0)]
-        [TestCase(45.0, 275.0, 0.087)]
-        [TestCase(-33.0, 180.0, 1.0)]
-        [TestCase(-33.0, 270.0, 0.0)]
-        [TestCase(-33.0, 95.0, 0.087)]
-        [TestCase(45.0, 120.0, -0.5)]
-        [TestCase(-33.0, 60.0, -0.5)]
+        // #2072 — ψ is the camera's azimuth from the mount axis's: cos ψ is 1 facing the way the axis does and 0 square
+        // to it, in either hemisphere; the routine warns under PolarAlignService.WeakReadoutCosPsi.
+        [TestCase(0.0, 0.0, 1.0)]
+        [TestCase(0.0, 350.0, 0.985)]
+        [TestCase(0.0, 90.0, 0.0)]
+        [TestCase(0.0, 275.0, 0.087)]
+        [TestCase(180.0, 180.0, 1.0)]
+        [TestCase(180.0, 270.0, 0.0)]
+        [TestCase(180.0, 95.0, 0.087)]
+        [TestCase(0.0, 120.0, -0.5)]
+        [TestCase(180.0, 60.0, -0.5)]
+        [TestCase(-4.0, 90.0, -0.070)]
         public void The_readout_cos_psi_is_one_facing_the_pole_and_zero_due_east_or_west_of_it(
-                double latitudeDeg, double seedAzDeg, double expected) {
+                double axisAzDeg, double seedAzDeg, double expected) {
             // Signed: past ψ = ±90° the altitude knob moves the camera the other way (#1983 keeps that sign).
-            Assert.That(PolarAlignGeometry.ReadoutCosPsi(seedAzDeg, latitudeDeg), Is.EqualTo(expected).Within(0.001));
+            Assert.That(PolarAlignGeometry.ReadoutCosPsi(seedAzDeg, axisAzDeg), Is.EqualTo(expected).Within(0.001));
         }
 
         // ── #2082: a point's frames averaged as unit vectors ─────────────────────────────────
@@ -571,6 +616,77 @@ namespace OpenAstroAra.Test {
             Assert.That(rms, Is.EqualTo(Math.Sqrt(8.0 / 3.0)).Within(1e-6));
             Assert.That(PolarAlignGeometry.MeanDirection(new[] { (12.5, 85.0) }), Is.EqualTo((12.5, 85.0, 0.0)), "one solve is itself");
             Assert.Throws<ArgumentException>(() => PolarAlignGeometry.MeanDirection(Array.Empty<(double, double)>()));
+        }
+
+        // ── #2072: each fit's uncertainty ────────────────────────────────────────────────────
+
+        [Test]
+        public void MeanStandardErrorArcsec_is_the_rms_over_root_two_n_minus_one_and_none_for_one_solve() {
+            // 2″, −2″, 0″: rms 1.633″ about the mean, per-axis σ² = n·rms²/(2(n−1)) = 2″², the mean's σ = √(2/3) = 0.816″.
+            Assert.That(PolarAlignGeometry.MeanStandardErrorArcsec(Math.Sqrt(8.0 / 3.0), 3), Is.EqualTo(Math.Sqrt(2.0 / 3.0)).Within(1e-12));
+            Assert.That(PolarAlignGeometry.MeanStandardErrorArcsec(1.0, 5), Is.EqualTo(1.0 / Math.Sqrt(8.0)).Within(1e-12));
+            Assert.That(PolarAlignGeometry.MeanStandardErrorArcsec(0.0, 1), Is.Null, "one solve has no scatter to measure");
+        }
+
+        [Test]
+        public void AxisErrorSigma_matches_a_seeded_Monte_Carlo_of_the_three_point_fit() {
+            // A known axis half a degree off the pole; three pointings 10° apart about it at Dec ≈ 80° (NINA's TPPA),
+            // each with its own 1σ per axis. The linear propagation must match the spread of the real fit under that
+            // noise (a fixed seed: the same draw every run).
+            var axis = Unit(30.0, 89.5);
+            var start = Unit(0.0, 80.0);
+            var sigmas = new[] { 0.5, 1.0, 2.0 };
+            var points = Enumerable.Range(0, 3).Select(i => RaDec(Rotate(start, axis, 10.0 * i))).ToArray();
+            const double lat = 48.0, lon = 11.0;
+            var at = new DateTimeOffset(2026, 11, 19, 5, 53, 48, TimeSpan.Zero);
+            (double Alt, double Az) ErrorOf((double RaDeg, double DecDeg)[] p) {
+                var fit = PolarAlignGeometry.FitAxisThreePoint(p[0].RaDeg, p[0].DecDeg, p[1].RaDeg, p[1].DecDeg, p[2].RaDeg, p[2].DecDeg, true);
+                return PolarAlignGeometry.AxisError(fit.RaDeg, fit.DecDeg, lat, lon, at);
+            }
+            var truth = ErrorOf(points);
+            // Box-Muller over a tiny LCG (System.Random trips CA5394): the same noise on every run.
+            var state = 2072u;
+            double Next() {
+                state = (state * 1664525u) + 1013904223u;
+                return (state >> 8) / (double)(1 << 24);
+            }
+            double Gauss() => Math.Sqrt(-2.0 * Math.Log(1.0 - Next())) * Math.Cos(2.0 * Math.PI * Next());
+            const int Trials = 4000;
+            double altSquares = 0, azSquares = 0;
+            for (var t = 0; t < Trials; t++) {
+                var noisy = new (double RaDeg, double DecDeg)[3];
+                for (var i = 0; i < 3; i++) {
+                    // East and north offsets on the sky, built here independently of the code under test.
+                    var p = Unit(points[i].RaDeg, points[i].DecDeg);
+                    var ra = points[i].RaDeg * Math.PI / 180.0;
+                    var east = (X: -Math.Sin(ra), Y: Math.Cos(ra), Z: 0.0);
+                    var north = (X: -p.Z * Math.Cos(ra), Y: -p.Z * Math.Sin(ra), Z: Math.Sqrt(p.X * p.X + p.Y * p.Y));
+                    var (de, dn) = (Gauss() * sigmas[i] / 206264.806, Gauss() * sigmas[i] / 206264.806);
+                    var v = (X: p.X + de * east.X + dn * north.X, Y: p.Y + de * east.Y + dn * north.Y, Z: p.Z + de * east.Z + dn * north.Z);
+                    var n = Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+                    noisy[i] = RaDec((v.X / n, v.Y / n, v.Z / n));
+                }
+                var e = ErrorOf(noisy);
+                altSquares += (e.Alt - truth.Alt) * (e.Alt - truth.Alt);
+                azSquares += (e.Az - truth.Az) * (e.Az - truth.Az);
+            }
+            var (mcAlt, mcAz) = (Math.Sqrt(altSquares / Trials), Math.Sqrt(azSquares / Trials));
+
+            var sigma = PolarAlignGeometry.AxisErrorSigma(
+                (points[0].RaDeg, points[0].DecDeg, sigmas[0]), (points[1].RaDeg, points[1].DecDeg, sigmas[1]),
+                (points[2].RaDeg, points[2].DecDeg, sigmas[2]), true, lat, lon, at);
+
+            Assert.That(sigma.AltSigmaArcmin, Is.EqualTo(mcAlt).Within(6).Percent);
+            Assert.That(sigma.AzSigmaArcmin, Is.EqualTo(mcAz).Within(6).Percent);
+            Assert.That(sigma.TotalSigmaArcmin, Is.EqualTo(Math.Sqrt(mcAlt * mcAlt + mcAz * mcAz)).Within(6).Percent);
+            // The size #2072 quotes: about 1.3′ of axis error per 1″ of solve noise at 10° steps.
+            var perArcsec = PolarAlignGeometry.AxisErrorSigma(
+                (points[0].RaDeg, points[0].DecDeg, 1.0), (points[1].RaDeg, points[1].DecDeg, 1.0),
+                (points[2].RaDeg, points[2].DecDeg, 1.0), true, lat, lon, at);
+            Assert.That(perArcsec.TotalSigmaArcmin, Is.InRange(1.1, 1.6));
+            Assert.That(PolarAlignGeometry.AxisErrorSigma(
+                (points[0].RaDeg, points[0].DecDeg, 0.0), (points[1].RaDeg, points[1].DecDeg, 0.0),
+                (points[2].RaDeg, points[2].DecDeg, 0.0), true, lat, lon, at).TotalSigmaArcmin, Is.Zero, "exact solves: no uncertainty");
         }
     }
 }

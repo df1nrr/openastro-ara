@@ -36,29 +36,79 @@ public sealed partial class GuiderService {
     // The in-flight recovery pass's CTS, or null when idle. All access is under _gate.
     private CancellationTokenSource? _recoveryPassCts;
     private bool _recovering; // true while a pass is running; guarded by _gate (single-flight)
-    // The most recent pass's task (#1123): the sequencer mediator's Connect() awaits it rather than
+    // The most recent pass's task (#1123): the sequencer's ConnectAsync awaits it rather than
     // starting a second pass. Only meaningful while _recovering; guarded by _gate.
     private Task _recoveryPassTask = Task.CompletedTask;
+    // #1185: the connection of a drop that came while a pass was running, or null. The running pass takes the
+    // drops it still sees (it tries again); one that comes after its last look starts the next pass when this
+    // one ends. All access is under _gate.
+    private RecoveryTarget? _droppedDuringPass;
+
+    // The post of "Guider (recovered but) not reconnected" while that notice stands. Guarded by _gate.
+    private Task? _notReconnectedNotice;
+
+    // The post of "Guider connection lost" for a guider on another machine, while that notice stands. Guarded by _gate.
+    private Task? _remoteLostNotice;
+
+    // The guider is connected: a notice that it is lost, not reconnected, or did not recover, is over. The newer notice on
+    // the same condition takes its place in the app. An attempt that outlived the retry window comes here, and so does a
+    // connect by hand, also one that ends a running recovery.
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "A notice whose post failed or was cancelled needs no taking back; the connect itself went well and must not end in Error over it.")]
+    private async Task TakeLinkFailureBackAsync() {
+        Task? standing;
+        lock (_gate) {
+            (standing, _notReconnectedNotice) = (_notReconnectedNotice, null);
+            // A recovery that goes on takes its own notice back when its attempt connects.
+            if (_recoveryPassCts is not { IsCancellationRequested: false }) {
+                standing ??= _remoteLostNotice;
+                _remoteLostNotice = null;
+            }
+        }
+        if ((standing ?? _recovery.TakeStandingNotice()) is not { } notice) {
+            return;
+        }
+        _ = _recovery.TakeStandingNotice();
+        try {
+            await notice.ConfigureAwait(false); // never before the notice it takes back
+        } catch (Exception) {
+            // not posted, or cancelled by this connect after it was
+        }
+        lock (_gate) {
+            if (_state != EquipmentConnectionState.Connected) {
+                return; // lost again meanwhile: that loss has its own notice
+            }
+        }
+        await NotifyQuietlyAsync(NotificationSeverity.Info, "Guider connected again", "Ara is connected to the guider again.",
+            NotificationConditions.GuiderLink).ConfigureAwait(false);
+    }
 
     // Begin a recovery pass for an unexpected drop. Called from OnConnectionLost while holding _gate;
     // the work runs off-thread so we never block the lock or the listener.
     private void BeginRecoveryLocked() {
-        if (_disposed || _recovering) {
+        if (_recovering) {
+            _droppedDuringPass = CaptureRecoveryTargetLocked();
+        } else {
+            StartRecoveryPassLocked(CaptureRecoveryTargetLocked());
+        }
+    }
+
+    private void StartRecoveryPassLocked(RecoveryTarget target) {
+        if (_disposed) {
             return;
         }
         _recovering = true;
         _recoveryPassCts = new CancellationTokenSource();
         var token = _recoveryPassCts.Token;
-        // #1192: pin the pass to the connection that dropped. A profile switch during the pass
-        // (POST /profiles/{id}/select swaps the live store without touching the guider) must not
-        // turn "recover profile A's guider" into a connect to profile B's.
-        var target = CaptureRecoveryTargetLocked();
         // Assigned under _gate before the pass's finally can take the gate, so a reader that sees
         // _recovering == true always gets this pass's task.
         _recoveryPassTask = Task.Run(() => RunRecoveryAsync(target, token), CancellationToken.None);
     }
 
-    // The active profile's guider target + identity, read under _gate.
+    // The active profile's guider target + identity, read under _gate at the drop.
+    // #1192: this pins the pass to the connection that dropped. A profile switch during the pass
+    // (POST /profiles/{id}/select swaps the live store without touching the guider) must not
+    // turn "recover profile A's guider" into a connect to profile B's.
     private RecoveryTarget CaptureRecoveryTargetLocked() {
         var settings = _profileService.ActiveProfile.GuiderSettings;
         return new RecoveryTarget(settings.PHD2ServerHost ?? string.Empty, settings.PHD2ServerPort, _activeProfileIdResolver?.Invoke());
@@ -97,6 +147,7 @@ public sealed partial class GuiderService {
     // under it (the user reconnected, disconnected, or disposed the service) so the pass unwinds
     // quietly instead of acting on a crash that's no longer current.
     private void CancelRecoveryLocked() {
+        _droppedDuringPass = null;
         _recoveryPassCts?.Cancel();
     }
 
@@ -110,6 +161,7 @@ public sealed partial class GuiderService {
         Justification = "Background recovery boundary: the §63.3 tree shells out to systemctl and emits notifications; any escape must be contained so a recovery failure can't crash the daemon. Log-and-recover.")]
     private async Task RunRecoveryAsync(RecoveryTarget target, CancellationToken token) {
         try {
+            await _recovery.HoldWhileGoingDownAsync(token).ConfigureAwait(false);
             // #1192: the coordinator supervises the LOCAL openastro-guider unit. A guider on another
             // machine has nothing here to poll or restart — its own host supervises it — so skip the
             // systemd tree and just retry the connection within the grace window.
@@ -123,9 +175,13 @@ public sealed partial class GuiderService {
                 // expects that — so a dropped remote guider must announce itself, or the user
                 // hears nothing until the grace window expires. Same severity as the coordinator's
                 // identically titled notification (Warning; #1234): the loss is being handled.
-                await NotifyQuietlyAsync(NotificationSeverity.Warning, "Guider connection lost",
+                var lost = NotifyQuietlyAsync(NotificationSeverity.Warning, "Guider connection lost",
                     $"Lost the link to the guider at {target.Host}:{target.Port}. It runs on another machine, so ARA cannot restart it; "
-                    + "retrying the connection within the guider retry window…").ConfigureAwait(false);
+                    + "retrying the connection within the guider retry window…", NotificationConditions.GuiderLink);
+                lock (_gate) {
+                    _remoteLostNotice = lost;
+                }
+                await lost.ConfigureAwait(false);
                 await TryAutoReconnectAsync(target, localUnitRestarted: false, token).ConfigureAwait(false);
                 return;
             }
@@ -150,6 +206,13 @@ public sealed partial class GuiderService {
                 _recoveryPassCts?.Dispose();
                 _recoveryPassCts = null;
                 _recovering = false;
+                var again = _droppedDuringPass;
+                _droppedDuringPass = null;
+                // Error only: the link can be back by itself, or the user can have disconnected since.
+                if (again is not null && _state == EquipmentConnectionState.Error) {
+                    LogRecoveryAgain(again.Host, again.Port);
+                    StartRecoveryPassLocked(again);
+                }
             }
         }
     }
@@ -193,23 +256,8 @@ public sealed partial class GuiderService {
                 // The connect runs 202-style in the background; poll its outcome
                 // until it settles (Connected or back to Error) or the grace expires.
                 while (DateTimeOffset.UtcNow < deadline && !token.IsCancellationRequested) {
-                    EquipmentConnectionState state;
-                    bool starStillLost;
-                    lock (_gate) {
-                        state = _state;
-                        starStillLost = _starLostFault is not null;
-                    }
+                    var state = await LookAtReconnectAsync(target, localUnitRestarted).ConfigureAwait(false);
                     if (state == EquipmentConnectionState.Connected) {
-                        LogReconnectSucceeded();
-                        await NotifyFaultQuietlyAsync("Guider reconnected automatically",
-                            (localUnitRestarted
-                                ? "The guider process was recovered and ARA reconnected to it. "
-                                : $"The guider at {host}:{port} is reachable again and ARA reconnected to it. ")
-                            + "Guiding settings were re-pushed on connect. "
-                            // An open star-lost episode outlives the reconnect: its runs wait for the star.
-                            + (starStillLost
-                                ? "Runs the lost guide star paused resume once the star is back, or when you Resume them."
-                                : "Runs the guider loss paused resume on their own.")).ConfigureAwait(false);
                         return;
                     }
                     if (state is EquipmentConnectionState.Error or EquipmentConnectionState.Disconnected) {
@@ -221,12 +269,34 @@ public sealed partial class GuiderService {
             }
 
             token.ThrowIfCancellationRequested();
+            await _recovery.HoldWhileGoingDownAsync(token).ConfigureAwait(false);
+            var posted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gaveUp = false;
+            while (!gaveUp) {
+                // The last attempt can have connected after the loop's last look at it: nothing to give up on then.
+                if (await LookAtReconnectAsync(target, localUnitRestarted).ConfigureAwait(false) == EquipmentConnectionState.Connected) {
+                    return;
+                }
+                lock (_gate) {
+                    // Decided in one step with the state: an attempt that connects after this finds the notice and takes it
+                    // back. One that connected since the look is looked at again, as it can be lost again by then.
+                    gaveUp = _state != EquipmentConnectionState.Connected;
+                    if (gaveUp) {
+                        _notReconnectedNotice = posted.Task;
+                        _remoteLostNotice = null; // this one takes its place
+                    }
+                }
+            }
             LogReconnectGaveUp(graceSeconds);
-            await NotifyFaultQuietlyAsync(localUnitRestarted ? "Guider recovered but not reconnected" : "Guider not reconnected",
-                (localUnitRestarted
-                    ? "The guider process was restarted, but ARA could not re-establish its connection within the retry window. "
-                    : $"The guider at {host}:{port} runs on another machine (ARA cannot restart it) and did not come back within the retry window. ")
-                + "Reconnect it manually (Equipment → Guider), then Resume any paused run.").ConfigureAwait(false);
+            try {
+                await NotifyFaultQuietlyAsync(localUnitRestarted ? "Guider recovered but not reconnected" : "Guider not reconnected",
+                    (localUnitRestarted
+                        ? "The guider process was restarted, but ARA could not re-establish its connection within the retry window. "
+                        : $"The guider at {host}:{port} runs on another machine (ARA cannot restart it) and did not come back within the retry window. ")
+                    + "Reconnect it manually (Equipment → Guider), then Resume any paused run.").ConfigureAwait(false);
+            } finally {
+                posted.TrySetResult();
+            }
             if (!localUnitRestarted) {
                 // #1234: a local failure leaves a guider.process.failed diagnostic through the coordinator;
                 // a remote guider that never returned gets the same §29 record here.
@@ -237,6 +307,34 @@ public sealed partial class GuiderService {
         } catch (Exception ex) {
             LogReconnectFailed(ex);
         }
+    }
+
+    // One look at what became of the reconnect. When the guider is back, the user is told so.
+    private async Task<EquipmentConnectionState> LookAtReconnectAsync(RecoveryTarget target, bool localUnitRestarted) {
+        EquipmentConnectionState state;
+        bool starStillLost;
+        lock (_gate) {
+            state = _state;
+            starStillLost = _starLostFault is not null;
+            _droppedDuringPass = null; // a drop up to here is this look's: up again, tried again, or given up on
+            if (state == EquipmentConnectionState.Connected) {
+                _remoteLostNotice = null; // taken back below
+            }
+        }
+        if (state == EquipmentConnectionState.Connected) {
+            LogReconnectSucceeded();
+            // Info, as every other "recovered": it takes the loss back, nothing is left to act on.
+            await NotifyQuietlyAsync(NotificationSeverity.Info, "Guider reconnected automatically",
+                (localUnitRestarted
+                    ? "The guider process was recovered and ARA reconnected to it. "
+                    : $"The guider at {target.Host}:{target.Port} is reachable again and ARA reconnected to it. ")
+                + "Guiding settings were re-pushed on connect. "
+                // An open star-lost episode outlives the reconnect: its runs wait for the star.
+                + (starStillLost
+                    ? "Runs the lost guide star paused resume once the star is back, or when you Resume them."
+                    : "Runs the guider loss paused resume on their own."), NotificationConditions.GuiderLink).ConfigureAwait(false);
+        }
+        return state;
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
@@ -268,7 +366,7 @@ public sealed partial class GuiderService {
     private partial void LogDiagnosticRecordFailed(Exception exception);
 
     // The profile's guider_retry_timeout_sec and the grace window it maps to. Shared by the §63.3
-    // auto-reconnect and the sequencer mediator's Connect() (#1123) so both honour the same bound.
+    // auto-reconnect and the sequencer's ConnectAsync (#1123) so both honour the same bound.
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "A profile-store read failure must not break a reconnect; fall back to the 60 s default and log.")]
     private (int Seconds, TimeSpan Window) ReconnectGraceWindow() {
@@ -284,6 +382,9 @@ public sealed partial class GuiderService {
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Guider crash-recovery pass threw")]
     partial void LogRecoveryError(Exception ex);
+
+    [LoggerMessage(EventId = 6375, Level = LogLevel.Warning, Message = "The guider link at {Host}:{Port} dropped again while its recovery was finishing; starting another recovery")]
+    private partial void LogRecoveryAgain(string host, int port);
 
     [LoggerMessage(EventId = 6334, Level = LogLevel.Information, Message = "§63.3 auto-reconnect started: {Host}:{Port}, grace {GraceSeconds}s")]
     private partial void LogReconnectStarted(string host, int port, int graceSeconds);

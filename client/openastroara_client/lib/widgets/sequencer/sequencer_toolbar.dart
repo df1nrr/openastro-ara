@@ -1,5 +1,6 @@
+import 'package:collection/collection.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 
@@ -7,6 +8,7 @@ import '../../models/sequence/draft_sequence.dart';
 import '../../models/sequence/nina_dom.dart';
 import '../../models/sequence/node_display.dart' show nodeLabel;
 import '../../models/sequence/sequence_summary.dart';
+import '../../services/refusal.dart';
 import '../../services/sequence_api.dart';
 import '../../state/sequencer/draft_sequences_state.dart';
 import '../../state/sequencer/sequence_editor_state.dart';
@@ -15,22 +17,26 @@ import '../../state/app_shell_state.dart';
 import '../../state/settings/settings_nav.dart'
     show kOptionsTabIndex, kSetupTabIndex, selectedSettingsPanelProvider;
 import '../../state/setup/setup_readiness.dart';
+import '../../state/sky_atlas/tonight_sky_state.dart' show clockProvider;
 import '../../state/time_sync_state.dart';
 import '../../l10n/l10n.dart';
 import '../../theme/ara_colors.dart';
+import '../../util/friendly_error.dart';
+import 'run_start_dialog.dart';
 import 'sequence_delete.dart';
 import 'sequence_export.dart';
 import 'sequence_import.dart';
 import 'sequence_load_dialog.dart';
 import 'sequence_new_dialog.dart';
+import '../equipment/mount_home_question.dart';
 
 /// §25.5.3 sequencer toolbar. New opens the §38.7 template picker; Load opens
 /// the §38 sequence picker; Run / Pause / Resume / Skip / Abort drive the
 /// lifecycle endpoints on the selected sequence, gated by its live run state;
 /// Save / Validate / Export / Import act on the loaded body. Pause is real
-/// since the daemon grew its instruction-boundary pause gate (§38): the run
-/// suspends between instructions (the in-flight instruction finishes first),
-/// reports Paused, and Run relabels to Resume.
+/// since the daemon grew its pause gate (§38): Pause stops the frame in
+/// progress (taken again on Resume, #2172), "Pause after this frame" lets it
+/// finish first; the run reports Paused, and Run relabels to Resume.
 class SequencerToolbar extends ConsumerWidget {
   const SequencerToolbar({super.key});
 
@@ -226,16 +232,35 @@ class SequencerToolbar extends ConsumerWidget {
                 context, ref.read, (api, id) => api.pause(id))
             : null,
       ),
+      // #2172 — Pause stops the frame in progress (it is taken again on
+      // Resume); this one lets that frame finish and be saved first.
+      _ToolAction(
+        icon: Icons.pause_circle_outline,
+        label: context.l10n.planPauseAfterFrame,
+        onPressed: canPause
+            ? () => runSequenceLifecycle(
+                context, ref.read, (api, id) => api.pauseAfterFrame(id))
+            : null,
+      ),
       _ToolAction(
         icon: Icons.skip_next,
         label: 'Skip',
-        // Skip the current target/item (e.g. one that's dropped below the
-        // horizon) so the run advances to the next without aborting.
+        // Skip the step in hand (a frame, a wait, an autofocus); a loop then
+        // takes its next frame.
         onPressed: canSkip
             ? () => runSequenceLifecycle(
                 context, ref.read, (api, id) => api.skipCurrent(id))
             : null,
       ),
+      // The whole target (e.g. one behind a cloud or a tree): the run goes on
+      // with the next. Here only while a target is in hand, so the row keeps
+      // its room for the other buttons.
+      if (canSkip && runInfo?.currentBlockName != null)
+        _ToolAction(
+          icon: Icons.next_plan_outlined,
+          label: context.l10n.planSkipTarget,
+          onPressed: () => _confirmSkipTarget(context, ref),
+        ),
       _ToolAction(
         icon: Icons.stop,
         label: 'Abort',
@@ -244,6 +269,8 @@ class SequencerToolbar extends ConsumerWidget {
       ),
     ];
 
+    final (status, statusIsError) =
+        sequencerStatusLine(connected, selectedId, selectedName, runInfo);
     return Container(
       height: 44,
       padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -256,7 +283,8 @@ class SequencerToolbar extends ConsumerWidget {
           width: constraints.maxWidth,
           utilities: utilities,
           lifecycle: lifecycle,
-          status: _statusLine(connected, selectedId, selectedName, runInfo),
+          status: status,
+          statusIsError: statusIsError,
         ),
       ),
     );
@@ -283,7 +311,7 @@ class _ToolAction {
 /// whatever didn't fit — on a phone or a half-width window Delete, Validate
 /// and Export simply weren't there, with no hint that the row scrolled. Now:
 ///
-/// * the lifecycle cluster (Run / Pause / Skip / Abort) is ALWAYS on screen —
+/// * the lifecycle cluster (Run / Pause / Pause after this frame / Skip / Skip this target / Abort) is ALWAYS on screen —
 ///   labelled when there's room, icon-only with tooltips when not;
 /// * utility buttons fill from the left in their usual order, and whichever
 ///   don't fit fold into a trailing "More" (⋯) menu, so every action stays
@@ -299,11 +327,16 @@ class _ToolbarLayout extends StatelessWidget {
   final List<_ToolAction> utilities;
   final List<_ToolAction> lifecycle;
   final String status;
+
+  /// The run did not end cleanly: the status line is red, its whole text in
+  /// a tooltip (the line is cut to one).
+  final bool statusIsError;
   const _ToolbarLayout({
     required this.width,
     required this.utilities,
     required this.lifecycle,
     required this.status,
+    this.statusIsError = false,
   });
 
   /// Nominal width of the "More" (⋯) overflow button.
@@ -399,21 +432,24 @@ class _ToolbarLayout extends StatelessWidget {
             _CompactToolButton(
                 icon: a.icon, label: a.label, onPressed: a.onPressed),
         if (showStatus)
-          Expanded(
-            child: Text(
-              status,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: AraColors.textDisabled,
-                  ),
-              overflow: TextOverflow.ellipsis,
-              maxLines: 1,
-              textAlign: TextAlign.right,
-            ),
-          )
+          Expanded(child: _status(context))
         else
           const Spacer(),
       ],
     );
+  }
+
+  Widget _status(BuildContext context) {
+    final text = Text(
+      status,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: statusIsError ? AraColors.errorText : AraColors.textDisabled,
+          ),
+      overflow: TextOverflow.ellipsis,
+      maxLines: 1,
+      textAlign: TextAlign.right,
+    );
+    return statusIsError ? Tooltip(message: status, child: text) : text;
   }
 
   static double _estimateWidth(
@@ -517,7 +553,8 @@ bool lifecycleArmed(ProviderReader read) {
 /// redesign): when polar alignment hasn't reached the green zone this
 /// session, confirm before starting — the gate SUGGESTS, it never blocks
 /// (planning-only rigs, permanent piers and daytime tests all run fine
-/// unaligned). "Go to Checklist" jumps to the checklist instead. Public: the
+/// unaligned). "Go to Checklist" jumps to the checklist instead. Then
+/// [RunStartDialog] asks when to start and how to end. Public: the
 /// tab's keyboard shortcuts drive the same path as the Run button.
 Future<void> preflightAndRunSequence(BuildContext context, ProviderReader read) async {
   final aligned =
@@ -559,17 +596,77 @@ Future<void> preflightAndRunSequence(BuildContext context, ProviderReader read) 
     }
     if (!context.mounted) return;
   }
+  final id = read(selectedSequenceIdProvider);
+  final api = read(sequenceApiProvider);
+  if (id == null || api == null || read(sequenceCommandBusyProvider)) return;
+  final messenger = ScaffoldMessenger.of(context);
+  final l = context.l10n;
+  void refuse(String why) => messenger.showSnackBar(SnackBar(
+        content: Text(why),
+        backgroundColor: AraColors.accentError,
+      ));
+  // What the questions below need from the rig. Busy meanwhile, so a second
+  // press of Run does not ask them twice.
+  final TimeSyncClockError? clockErr;
+  final Map<String, dynamic> body;
+  int? utcOffset;
+  Object? noOffset;
+  final busy = read(sequenceCommandBusyProvider.notifier)..setBusy(true);
+  try {
+    clockErr = await read(timeSyncClockErrorProvider.future);
+    // Nothing tells this device of a plan that another one changed while it does
+    // not run: start from the rig's copy, never from an older one.
+    var stored = await api.getSequenceDetail(id);
+    // Asked again when it changes once more before the answer.
+    while (_changedElsewhere(_editorFor(read, id), stored)) {
+      if (!context.mounted) return;
+      final mine = await _askWhichVersion(context);
+      if (mine == null) return;
+      final asked = stored.modifiedUtc;
+      stored = await api.getSequenceDetail(id);
+      if (!mine) {
+        read(sequenceEditorProvider.notifier).load(stored);
+      } else if (stored.modifiedUtc == asked) {
+        final edited = _editorFor(read, id)?.body;
+        if (edited == null ||
+            !context.mounted ||
+            !await _saveBeforeRun(context, read, id, from: edited, to: edited)) {
+          return;
+        }
+        stored = await api.getSequenceDetail(id);
+      }
+    }
+    final editor = _editorFor(read, id);
+    if (editor != null && editor.isDirty) {
+      body = editor.body;
+    } else {
+      body = stored.body;
+      if (editor != null &&
+          !const DeepCollectionEquality().equals(editor.body, body)) {
+        read(sequenceEditorProvider.notifier).load(stored);
+      }
+    }
+    try {
+      utcOffset = (await read(timeSyncApiProvider)?.getState())?.utcOffsetMinutes;
+    } catch (e) {
+      noOffset = e;
+    }
+  } catch (e) {
+    debugPrint('[sequencer] run: reading the sequence failed: $e');
+    refuse(l.runStartReadFailed);
+    return;
+  } finally {
+    busy.setBusy(false);
+  }
   // #1945: a rig clock that could not be set. Ask before the run starts.
-  final clockErr = await read(timeSyncClockErrorProvider.future);
   if (clockErr != null) {
     if (!context.mounted) return;
-    final l = context.l10n;
     final go = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: AraColors.bgPanel,
         title: Text(l.clockWrongTitle),
-        content: Text(clockWrongText(l, clockErr)),
+        content: Text(clockWrongText(l, clockErr!)),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -585,35 +682,155 @@ Future<void> preflightAndRunSequence(BuildContext context, ProviderReader read) 
     if (go != true) return;
   }
   if (!context.mounted) return;
-  await runSequenceLifecycle(context, read, (api, id) => api.start(id));
+  // When it starts, and how it ends. A body that is no container has nowhere to
+  // put the answers.
+  var run = body;
+  if (isContainer(body)) {
+    final start = await RunStartDialog.show(context,
+        body: body, daemonUtcOffsetMinutes: utcOffset);
+    if (start == null || !context.mounted) return;
+    if (start.at != null && noOffset != null) {
+      // The wait is written in the rig's own hours.
+      refuse(l.runStartClockFailed);
+      return;
+    }
+    run = start.applyTo(body,
+        now: read(clockProvider)(), daemonUtcOffsetMinutes: utcOffset);
+  }
+  // #2168 — Run starts what the editor shows: unsaved edits are saved first.
+  // Started from the stored copy, they could never join the run (a running
+  // plan can't take them), and Resume would be stuck behind them.
+  if (!await _saveBeforeRun(context, read, id, from: body, to: run) ||
+      !context.mounted) {
+    return;
+  }
+  // Item L — a plan that moves an unverified mount asks "Is the mount at
+  // Home?" here, then starts once more after a yes.
+  await runSequenceLifecycle(
+    context,
+    read,
+    (api, id) async {
+      try {
+        return await retryAfterHomeQuestion(
+          context,
+          MountHomeAction.plan,
+          () => api.start(id),
+        );
+      } on DioException catch (e) {
+        final other = read(selectedSequenceIdProvider.notifier).openPlanInTheWay(e);
+        if (other == null) rethrow;
+        refuse(friendlyError(l, other));
+        return ''; // no operation: nothing started
+      }
+    },
+  );
+}
+
+/// The editor's copy of the plan [id], or null when it holds another one.
+SequenceEditorState? _editorFor(ProviderReader read, String id) {
+  final editor = read(sequenceEditorProvider);
+  return editor?.id == id ? editor : null;
+}
+
+/// [editor] has unsaved edits, and the rig's copy is newer than the one they
+/// were made on.
+bool _changedElsewhere(SequenceEditorState? editor, SequenceDetail stored) =>
+    editor != null &&
+    editor.isDirty &&
+    editor.baseModified != null &&
+    stored.modifiedUtc != null &&
+    editor.baseModified != stored.modifiedUtc;
+
+/// Two versions of the open sequence, and only one can stay: true for the one
+/// in the editor, false for the rig's, null for neither (nothing happens).
+Future<bool?> _askWhichVersion(BuildContext context) => showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        final l = dialogContext.l10n;
+        return AlertDialog(
+          backgroundColor: AraColors.bgPanel,
+          title: Text(l.runStartWhichVersion),
+          content: Text(l.runStartChangedElsewhere),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: Text(l.planCancel),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: Text(l.runStartKeepMine),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(l.runStartTakeTheirs),
+            ),
+          ],
+        );
+      },
+    );
+
+/// Save [to] as the sequence about to run: the editor's unsaved edits and the
+/// start dialog's answers. [from] is the body the dialog was shown for. True
+/// when there was nothing to save or it saved; false (with the reason) when
+/// the daemon refused, so the run doesn't start on the old copy.
+Future<bool> _saveBeforeRun(BuildContext context, ProviderReader read, String id,
+    {required Map<String, dynamic> from, required Map<String, dynamic> to}) async {
+  final editor = _editorFor(read, id);
+  final api = read(sequenceApiProvider);
+  final answered = !const DeepCollectionEquality().equals(from, to);
+  if (api == null || !(answered || (editor?.isDirty ?? false))) return true;
+  final messenger = ScaffoldMessenger.of(context);
+  final l = context.l10n;
+  try {
+    final saved = await api.updateSequence(id, body: to);
+    final editing = read(sequenceEditorProvider.notifier);
+    if (editor != null) {
+      answered
+          // The editor shows the steps the answers put in.
+          ? editing.load(SequenceDetail(
+              id: id, name: saved.name, body: to, modifiedUtc: saved.modifiedUtc))
+          : editing.markSaved(to, modifiedUtc: saved.modifiedUtc);
+    }
+    return true;
+  } on DioException catch (e) {
+    messenger.showSnackBar(SnackBar(
+      content: Text(e.response?.statusCode == 422
+          ? l.sequencerRunSaveRefused(
+              _validationMessage(e) ?? l.sequencerRunSaveInvalid)
+          : l.sequencerRunSaveFailed),
+      backgroundColor: AraColors.accentError,
+    ));
+    return false;
+  }
 }
 
 enum _PreflightChoice { cancel, goToSetup, runAnyway }
 
-/// The daemon refused to start: there is no storage disk for the frames.
+/// The daemon refused to start: there is nowhere to save the frames, and [why]
+/// says if the disk is missing or full (the title fits both).
 /// "Open Storage" jumps to Options → Storage, where the drive is set up.
-Future<void> _showNoStorageDisk(
-    BuildContext context, ProviderReader read, String detail) async {
+Future<void> _showNowhereToSave(
+    BuildContext context, ProviderReader read, String why) async {
   final openStorage = await showDialog<bool>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      backgroundColor: AraColors.bgPanel,
-      title: const Text('No storage disk'),
-      content: Text(detail.isNotEmpty
-          ? detail
-          : 'There is no disk to save frames to. Plug in the storage drive '
-              'before imaging.'),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('Open Storage'),
-        ),
-      ],
-    ),
+    builder: (dialogContext) {
+      final l = dialogContext.l10n;
+      return AlertDialog(
+        backgroundColor: AraColors.bgPanel,
+        title: Text(l.runNowhereToSaveTitle),
+        content: Text(why),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(l.planCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(l.planOpenStorage),
+          ),
+        ],
+      );
+    },
   );
   if (openStorage != true) return;
   read(selectedSettingsPanelProvider.notifier).select('session.storage');
@@ -636,6 +853,7 @@ Future<void> runSequenceLifecycle(
   if (id == null || api == null) return;
   // Capture refs/messenger before the await — usable even if the widget unmounts.
   final messenger = ScaffoldMessenger.of(context);
+  final l = context.l10n;
   final busy = read(sequenceCommandBusyProvider.notifier);
   final runState = read(sequenceRunStateProvider.notifier);
 
@@ -643,36 +861,21 @@ Future<void> runSequenceLifecycle(
   try {
     try {
       await op(api, id);
-    } on DioException catch (e) {
-      final code = e.response?.statusCode;
-      final data = e.response?.data;
-      final title = data is Map ? data['title'] : null;
-      final detail = data is Map && data['detail'] is String
-          ? (data['detail'] as String).trim()
-          : '';
-      if (title == 'store_unavailable' && context.mounted) {
+    } on Exception catch (e) {
+      // One helper words every failure: a refusal, a rig too old for the
+      // command, no answer, or an answer without an operation_id. An Error is
+      // a fault in the app and stays one.
+      final why = friendlyError(l, e, action: l.actionSequenceAction);
+      if ((Refusal.of(e)?.nowhereToSave ?? false) && context.mounted) {
         // No disk, no run: a dialog the user must answer, not a toast that
         // fades while they walk back to the rig (2026-10-16).
-        await _showNoStorageDisk(context, read, detail);
+        await _showNowhereToSave(context, read, why);
       } else {
-        // The daemon's own words when it sent them (the Bahtinov mask is on…);
-        // a bare 409 is the run having already moved past this action.
         messenger.showSnackBar(SnackBar(
-          content: Text(detail.isNotEmpty
-              ? detail
-              : code == 409
-                  ? "Command not valid in the sequence's current state."
-                  : 'Sequence command failed (${code ?? e.message ?? 'network error'}).'),
+          content: Text(why),
           backgroundColor: AraColors.accentError,
         ));
       }
-    } catch (e) {
-      // e.g. a FormatException if the 202 lacked an operation_id — still surface
-      // it rather than let it propagate as an unhandled exception.
-      messenger.showSnackBar(const SnackBar(
-        content: Text('Sequence command failed.'),
-        backgroundColor: AraColors.accentError,
-      ));
     }
     // Re-read run state BEFORE re-enabling the controls (the busy flag drops in
     // the finally below), so a fast re-click can't act on the stale pre-command
@@ -727,10 +930,22 @@ Future<void> _save(BuildContext context, WidgetRef ref) async {
   // api.updateSequence below (canSave already implies a non-null api when Save
   // is tappable on a daemon sequence).
   if (api == null) return;
+  // #2168 — while the run is going (running or paused) the daemon owns the
+  // file: send the changed settings to the live plan instead of a PATCH (which
+  // it refuses, and which would roll back the run's own frame counts).
+  if (editorNotifier.liveRunActive) {
+    busy.setBusy(true);
+    try {
+      await editorNotifier.applyLiveEdits();
+    } finally {
+      busy.setBusy(false);
+    }
+    return;
+  }
   busy.setBusy(true);
   try {
-    await api.updateSequence(editor.id, body: sentBody);
-    editorNotifier.markSaved(sentBody);
+    final saved = await api.updateSequence(editor.id, body: sentBody);
+    editorNotifier.markSaved(sentBody, modifiedUtc: saved.modifiedUtc);
     messenger.showSnackBar(const SnackBar(content: Text('Sequence saved.')));
   } on DioException catch (e) {
     final code = e.response?.statusCode;
@@ -791,13 +1006,20 @@ Future<void> _validate(BuildContext context, WidgetRef ref) async {
 void _deleteSelectedItem(
     BuildContext context, WidgetRef ref, NodePath path, String label) {
   final notifier = ref.read(sequenceEditorProvider.notifier);
+  // A live delete goes to the running plan: nothing to undo locally.
+  final live = notifier.liveRunActive;
   notifier.removeNode(path);
-  if (!notifier.canUndo) return;
+  if (live || !notifier.canUndo) return;
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-    content: Text('Deleted $label'),
+    // It ends by itself, as every other message: one with a button would stay.
+    persist: false,
+    content: Text(context.l10n.sequencerDeleted(label)),
     // The default action colour is near-white on the light snackbar.
     action: SnackBarAction(
-        label: 'Undo', textColor: AraColors.accentInfo, onPressed: notifier.undo),
+        label: context.l10n.stepUndo,
+        backgroundColor: AraColors.buttonPrimary,
+        textColor: AraColors.selectionFg,
+        onPressed: notifier.undo),
   ));
 }
 
@@ -868,6 +1090,25 @@ String? _validationMessage(DioException e) {
   return msg.length > 200 ? '${msg.substring(0, 200)}…' : msg;
 }
 
+/// The toolbar's status line, and whether it reports a run that did not end
+/// cleanly (drawn in red). 2026-12-03: a run whose go-to was refused read a
+/// clean "Completed" here once its run sheet was closed.
+@visibleForTesting
+(String, bool) sequencerStatusLine(bool connected, String? selectedId,
+    String? selectedName, SequenceRunStateInfo? runInfo) {
+  final line = _statusLine(connected, selectedId, selectedName, runInfo);
+  final bad = connected &&
+      selectedId != null &&
+      !isDraftSequenceId(selectedId) &&
+      (runInfo?.state == SequenceRunState.failed || _hadFailedStep(runInfo));
+  return (line, bad);
+}
+
+/// A run that completed past a failed step (its error behaviour went on).
+bool _hadFailedStep(SequenceRunStateInfo? runInfo) =>
+    runInfo?.state == SequenceRunState.completed &&
+    runInfo?.reasonCode == 'instruction_failed';
+
 String _statusLine(bool connected, String? selectedId, String? selectedName,
     SequenceRunStateInfo? runInfo) {
   if (selectedId != null && isDraftSequenceId(selectedId)) {
@@ -888,7 +1129,14 @@ String _statusLine(bool connected, String? selectedId, String? selectedName,
   final progress = runInfo!.instructionsTotal > 0
       ? ' — ${runInfo.instructionsCompleted}/${runInfo.instructionsTotal} instructions'
       : '';
-  return '$name — ${_runStateLabel(state)}$progress';
+  // The rig's reason after a failed step or a failed run: what went wrong.
+  final failedStep = _hadFailedStep(runInfo);
+  final why = (failedStep || state == SequenceRunState.failed) &&
+          (runInfo.reasonText?.trim().isNotEmpty ?? false)
+      ? ': ${runInfo.reasonText!.trim()}'
+      : '';
+  final label = failedStep ? 'Completed with errors' : _runStateLabel(state);
+  return '$name — $label$progress$why';
 }
 
 String _runStateLabel(SequenceRunState s) => switch (s) {
@@ -937,7 +1185,26 @@ class _ToolButton extends StatelessWidget {
 /// The daemon skips the refinement gracefully when the run moved past the
 /// paused target or no plate solver is configured, so offering it is always safe.
 Future<void> promptAndResumeSequence(BuildContext context, ProviderReader read) async {
-  final choice = await showDialog<(bool recenter, bool refocus)>(
+  final choice = await askResume(context);
+  if (choice == null || !context.mounted) return; // dismissed — user backed out
+  // #2168 — settings changed during the pause join the run first, so Resume
+  // without Save still uses them. A refusal keeps the run paused (with the
+  // daemon's reason) rather than resuming on the old values.
+  final editor = read(sequenceEditorProvider.notifier);
+  if ((read(sequenceEditorProvider)?.isDirty ?? false) && editor.liveRunActive) {
+    if (!await editor.applyLiveEdits() || !context.mounted) return;
+  }
+  await runSequenceLifecycle(
+      context,
+      read,
+      (api, id) =>
+          api.resume(id, recenter: choice.$1, refocus: choice.$2));
+}
+
+/// The question before a Resume: re-center the target first, refocus too, or
+/// just go on. Null when the user backed out.
+Future<(bool recenter, bool refocus)?> askResume(BuildContext context) =>
+    showDialog<(bool recenter, bool refocus)>(
     context: context,
     builder: (dialogContext) => AlertDialog(
       backgroundColor: AraColors.bgPanel,
@@ -961,13 +1228,6 @@ Future<void> promptAndResumeSequence(BuildContext context, ProviderReader read) 
       ],
     ),
   );
-  if (choice == null || !context.mounted) return; // dismissed — user backed out
-  await runSequenceLifecycle(
-      context,
-      read,
-      (api, id) =>
-          api.resume(id, recenter: choice.$1, refocus: choice.$2));
-}
 
 /// Aborting mid-run is destructive (the night's remaining plan dies with it)
 /// — confirm before dispatching, per the S2 design.
@@ -995,6 +1255,44 @@ Future<void> _confirmAbort(BuildContext context, WidgetRef ref) async {
   );
   if (confirmed != true || !context.mounted) return;
   await runSequenceLifecycle(context, ref.read, (api, id) => api.abort(id));
+}
+
+/// Asks before the target goes, with Simple Mode's words: every frame left of
+/// it is gone and the mount moves on. The question names the target in hand
+/// now, also when the run moved on while it was open.
+Future<void> _confirmSkipTarget(BuildContext context, WidgetRef ref) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (_) => Consumer(
+      builder: (dialogContext, ref, _) {
+        final name = ref.watch(
+          sequenceRunStateProvider.select((s) => s.value?.currentBlockName),
+        );
+        final l = dialogContext.l10n;
+        return AlertDialog(
+          backgroundColor: AraColors.bgPanel,
+          title: Text(l.planSkipTarget),
+          content: name == null ? null : Text(l.planSkipTargetAsk(name)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(l.planKeepImaging),
+            ),
+            FilledButton(
+              key: const Key('skip-target-confirm'),
+              onPressed: name == null
+                  ? null
+                  : () => Navigator.of(dialogContext).pop(true),
+              child: Text(l.planSkipTargetConfirm),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  if (confirmed != true || !context.mounted) return;
+  await runSequenceLifecycle(
+      context, ref.read, (api, id) => api.skipTarget(id));
 }
 
 enum _LifecycleKind { primary, caution, destructive }

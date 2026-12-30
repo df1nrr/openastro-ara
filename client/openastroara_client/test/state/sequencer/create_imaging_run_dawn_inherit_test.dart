@@ -1,9 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/sequence/condition_catalog.dart';
 import 'package:openastroara/models/sequence/imaging_run_body.dart';
 import 'package:openastroara/models/sequence/nina_dom.dart';
+import 'package:openastroara/models/sequence/rig_capabilities.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
 import 'package:openastroara/services/sequence_api.dart';
 import 'package:openastroara/state/sequencer/create_imaging_run.dart';
@@ -12,7 +13,8 @@ import '../../support/imaging_sections.dart';
 
 /// #1560 — a target the Full UI adds to a Simple Mode queue (which stops at
 /// dawn) stops at that dawn too, whether the queue is idle (PATCH) or imaging
-/// (live add). A sequence without a dawn stop gets none.
+/// (live add). A sequence without a dawn stop gets none. The live add also asks
+/// for the place before the blocks that close the night (#1185).
 
 class _SeqClient implements SequenceClient {
   _SeqClient(this.existingBody, {this.running = false});
@@ -20,6 +22,7 @@ class _SeqClient implements SequenceClient {
   final bool running;
   Map<String, dynamic>? patched;
   final liveItems = <Map<String, dynamic>>[];
+  final liveIndexes = <int?>[];
 
   @override
   Future<SequenceRunStateInfo?> getRunState(String id) async =>
@@ -51,6 +54,7 @@ class _SeqClient implements SequenceClient {
     required Map<String, dynamic> item,
   }) async {
     liveItems.add(item);
+    liveIndexes.add(index);
     return SequenceDetail(id: id, name: 'Queue', body: existingBody);
   }
 
@@ -71,11 +75,12 @@ Map<String, dynamic> _queue({String? dawn}) => buildImagingRunBody(
   parkAtEnd: dawn != null,
 );
 
-// The dawn providers on a block and on each of its imaging loops.
-List<Object?> _dawns(Map<String, dynamic> block) => [
-  for (final n in [block, ...childrenOf(block).where(isContainer)])
-    for (final c in conditionsOf(n))
-      if (c[r'$type'] == timeConditionType) c['SelectedProvider'],
+// The dawn providers anywhere in a block: on the block itself and on the
+// Imaging group that holds its filter loops (the loops inside have none).
+List<Object?> _dawns(Map<String, dynamic> node) => [
+  for (final c in conditionsOf(node))
+    if (c[r'$type'] == timeConditionType) c['SelectedProvider'],
+  for (final child in childrenOf(node)) ..._dawns(child),
 ];
 
 Future<void> _addM42(WidgetTester tester, _SeqClient seq) async {
@@ -125,13 +130,15 @@ void main() {
     final seq = _SeqClient(_queue(dawn: 'Nautical Dawn'));
     await _addM42(tester, seq);
     final m42 = childrenOf(seq.patched!).singleWhere((c) => c['Name'] == 'M42');
-    expect(_dawns(m42), [nautical, nautical, nautical], reason: 'the block and its two loops');
+    expect(_dawns(m42), [nautical, nautical], reason: 'the block and its Imaging group');
+    final group = childrenOf(m42).singleWhere((c) => c['Name'] == kImagingGroupName);
+    expect(_dawns(group), [nautical]);
   });
 
   testWidgets('added live to an imaging queue that stops at dawn: the new target stops at it too', (tester) async {
     final seq = _SeqClient(_queue(dawn: 'Nautical Dawn'), running: true);
     await _addM42(tester, seq);
-    expect(_dawns(seq.liveItems.single), [nautical, nautical, nautical]);
+    expect(_dawns(seq.liveItems.single), [nautical, nautical], reason: 'the block and its Imaging group');
   });
 
   testWidgets('added to a sequence without a dawn stop: none', (tester) async {
@@ -139,5 +146,14 @@ void main() {
     await _addM42(tester, seq);
     final m42 = childrenOf(seq.patched!).singleWhere((c) => c['Name'] == 'M42');
     expect(_dawns(m42), isEmpty);
+  });
+
+  testWidgets('added live to a queue with end-of-night flats: the new target goes in before them', (tester) async {
+    final queue = _queue(dawn: 'Nautical Dawn');
+    final flats = endFlatsBlock(['L'], RigCapabilities.everything);
+    final seq = _SeqClient(appendTargetToRunBody(queue, flats), running: true);
+    await _addM42(tester, seq);
+    final at = childrenOf(seq.existingBody).indexWhere((c) => c['Name'] == kEndFlatsBlockName);
+    expect(seq.liveIndexes, [at]);
   });
 }

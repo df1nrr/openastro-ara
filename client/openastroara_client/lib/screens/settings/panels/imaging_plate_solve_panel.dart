@@ -1,7 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../l10n/l10n.dart';
 import '../../../services/plate_solve_database_api.dart';
 import '../../../state/settings/panel_save_registry.dart';
 import '../../../state/settings/plate_solve_settings_state.dart';
@@ -106,7 +107,7 @@ class _ImagingPlateSolvePanelState extends ConsumerState<ImagingPlateSolvePanel>
               .searchRadiusDeg
               .toString(),
           parse: (str) {
-            final v = double.tryParse(str);
+            final v = context.l10n.readNumber(str);
             if (v != null) n.setSearchRadiusDeg(v);
           },
         ),
@@ -157,7 +158,7 @@ class _ImagingPlateSolvePanelState extends ConsumerState<ImagingPlateSolvePanel>
           onChanged: n.setSyncToCoordinates,
         ),
         EditableNumberRow(
-          label: 'Max iterations',
+          label: 'Solve tries',
           helpKey: 'img.platesolve.max_iterations',
           currentValue: s.maxIterations.toString(),
           getCanonical: () => ref
@@ -171,6 +172,20 @@ class _ImagingPlateSolvePanelState extends ConsumerState<ImagingPlateSolvePanel>
           },
         ),
         EditableNumberRow(
+          label: 'Wait between tries (s)',
+          helpKey: 'img.platesolve.retry_delay_sec',
+          currentValue: s.retryDelaySec.toString(),
+          getCanonical: () => ref
+              .read(plateSolveSettingsProvider)
+              .value!
+              .retryDelaySec
+              .toString(),
+          parse: (str) {
+            final v = int.tryParse(str);
+            if (v != null) n.setRetryDelaySec(v);
+          },
+        ),
+        EditableNumberRow(
           label: 'Convergence tolerance (″)',
           helpKey: 'img.platesolve.convergence_tolerance_arcsec',
           currentValue: s.convergenceToleranceArcsec.toString(),
@@ -180,7 +195,7 @@ class _ImagingPlateSolvePanelState extends ConsumerState<ImagingPlateSolvePanel>
               .convergenceToleranceArcsec
               .toString(),
           parse: (str) {
-            final v = double.tryParse(str);
+            final v = context.l10n.readNumber(str, thousands: true);
             if (v != null) n.setConvergenceToleranceArcsec(v);
           },
         ),

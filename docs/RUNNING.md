@@ -13,7 +13,7 @@ see [`DEPLOY.md`](DEPLOY.md) instead.
 
 | Tool | Version | Notes |
 |---|---|---|
-| .NET SDK | **11.0.100+** | Pinned in `global.json` (`rollForward: latestFeature`); the projects target net10.0, so running tests or the daemon also needs the .NET 10 runtime |
+| .NET SDK | **11.0.101+** | Pinned in `global.json` (`rollForward: latestFeature`); the projects target net10.0, so running tests or the daemon also needs the .NET 10 runtime |
 | Flutter | **exactly the version in `client/openastroara_client/.flutter-version`** | That file is the source of truth and moves weekly (see "How the pin gets updated"); `pubspec.yaml` constrains to that minor, so a newer Flutter fails `flutter pub get` |
 | CFITSIO | any recent | Native library the daemon loads at runtime to write FITS files — per-OS install below |
 
@@ -194,7 +194,8 @@ Install the desktop toolchain + the libraries the runner links against (same lis
 sudo apt-get install -y git curl unzip xz-utils \
   clang cmake ninja-build pkg-config \
   libgtk-3-dev libwebkit2gtk-4.1-dev \
-  libsecret-1-dev libjsoncpp-dev
+  libsecret-1-dev libjsoncpp-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 flutter config --enable-linux-desktop
 flutter run -d linux            # dev
 flutter build linux --release   # ships from build/linux/x64/release/bundle/
@@ -203,22 +204,77 @@ flutter build linux --release   # ships from build/linux/x64/release/bundle/
 - `libwebkit2gtk-4.1-dev` is the **WebKitGTK engine the §36 planetarium renders in**
   (the client uses each platform's native webview — there is no bundled Chromium/CEF).
 - `libsecret-1-dev` + `libjsoncpp-dev` are required by the `flutter_secure_storage_linux`
-  plugin — without them the build fails at CMake configure.
+  plugin — without them the build fails at CMake configure. The plugin is in the app
+  for the other platforms: on Linux Ara never asks the password store (Secret Service).
+- `libgstreamer1.0-dev` + `libgstreamer-plugins-base1.0-dev` are required by the
+  `audioplayers_linux` plugin (the safety alarm), at CMake configure too.
 - **Runtime packages** for running a built bundle on another machine, per
-  supported family (Ubuntu/Kubuntu 24.04, Fedora KDE, Arch; #1203):
+  supported family (Ubuntu/Kubuntu 24.04, Fedora KDE, Arch). Ara's own Linux
+  packages (next point) ask for exactly these: the rows marked "(optional)" as
+  recommended, the others as needed.
 
   | Need | Debian/Ubuntu | Fedora | Arch |
   |---|---|---|---|
   | WebKitGTK 4.1 (planetarium) | `libwebkit2gtk-4.1-0` | `webkit2gtk4.1` | `webkit2gtk-4.1` |
   | GTK3 | `libgtk-3-0t64` | `gtk3` | `gtk3` |
   | Safety-alarm audio | `gstreamer1.0-plugins-{base,good}`, `gstreamer1.0-pipewire` | `gstreamer1-plugins-{base,good}`, `pipewire-gstreamer` | `gst-plugins-{base,good}`, `gst-plugin-pipewire` |
-  | Secure storage | `libsecret-1-0` + a Secret Service (`gnome-keyring` or KWallet) | `libsecret` | `libsecret` |
-  | File picker | `xdg-desktop-portal` + `-gnome`/`-kde`/`-gtk` | same | same |
+  | Secret library (linked to; no Secret Service needed) | `libsecret-1-0` | `libsecret` | `libsecret` |
+  | File picker (optional) | `xdg-desktop-portal` + `-gnome`/`-kde`/`-gtk` | same | same |
   | GPS via GeoClue (optional) | `geoclue-2.0` | `geoclue2` | `geoclue` |
 
   Serial GPS needs the user in `dialout` (Debian, Fedora) or `uucp` (Arch).
-  Minimal wlroots desktops (sway, Hyprland) lack a Secret Service and a
-  FileChooser portal unless installed.
+  Minimal wlroots desktops (sway, Hyprland) lack a FileChooser portal unless
+  installed. They also lack a Secret Service (`gnome-keyring`, KWallet). Ara needs
+  none: it keeps no password and no server address, and looks for the server on
+  the network at each start.
+
+  CI reads this table (#1202, #1203). On each client pull request it makes the
+  packages, installs each one in a clean container of its family and starts the app
+  there: `ubuntu:24.04`, a Fedora release and a dated Arch image with the Arch
+  packages of that date. The images are named in `scripts/linux-smoke-all.sh`, with
+  how to raise them. Each container gets the needed packages of its column only, without
+  the optional rows and without what a package only recommends, and no Secret Service.
+  CI also checks that an error a plugin catches can't end the app:
+  `linux/runner/CMakeLists.txt` says why `libgcc_s` is linked first. A name that the
+  package manager does not know is a red check, and so is a missing package that the
+  app can't start without, or one of GStreamer that the safety alarm needs. The
+  optional ones are only looked up, so CI does not notice when one of them is missing
+  from the table, nor when another package in the table brings the missing one along
+  (GTK3).
+  How a cell is read is at the top of `scripts/linux-runtime-packages.py`. To
+  run the same on an x86-64 computer with Docker:
+
+  ```bash
+  bundle=client/openastroara_client/build/linux/x64/release/bundle
+  (cd client/openastroara_client && flutter build linux --release)
+  packaging/client/build.sh "$bundle" dist
+  (cd client/openastroara_client && flutter build linux --release --dart-define=ARA_SMOKE=true)
+  scripts/linux-smoke.sh debian ubuntu:24.04 "$bundle" dist
+  ```
+
+  `scripts/linux-smoke-all.sh "$bundle" dist` tries all three at the same time.
+
+  CI never draws with a graphics card: GitHub's ordinary runners have none, and
+  the ones it rents out have an NVIDIA card, which takes the separate path
+  described below. Check a change to that path on a real desktop (#1204).
+
+  The second build knows one more argument, `--smoke-planning`, which opens Planning
+  over a made-up site with no rig. With `--smoke-alarm` too, the safety alarm comes up
+  at once and rings after its delay: CI does that with GStreamer's plugins hidden, and
+  the app has to stay up. An ordinary build contains neither.
+- **Packages** (#1203): `packaging/client/build.sh <release bundle> <folder>` packs
+  your release build as a tarball, a `.deb`, a `.rpm` and an Arch package. Ara
+  publishes only the tarball ([INSTALL_APP.md](INSTALL_APP.md)). To install a package
+  that you made, with what it needs:
+
+  ```bash
+  sudo apt install ./dist/openastroara-client_*.deb          # Ubuntu, Kubuntu
+  sudo dnf install ./dist/openastroara-client-*.rpm          # Fedora
+  sudo pacman -U dist/openastroara-client-*.pkg.tar.zst      # Arch
+  ```
+
+  The app goes to `/opt/openastroara-client`, with an entry in the menu and the
+  command `openastroara`. Pacman does not install the optional packages by itself.
 - **Wayland only** (#1201, #1204): the runner restricts GDK to the Wayland
   backend and exits with "OpenAstro Ara needs a Wayland session" when
   `WAYLAND_DISPLAY` is unset. Run the bundle as is; do not set
@@ -226,10 +282,11 @@ flutter build linux --release   # ships from build/linux/x64/release/bundle/
   are on X11. The runner prints one `planetarium_overlay:` line per
   decision it makes **on stderr** (GLib messages never go to stdout; under
   systemd they land in the journal), so a blank Planning tab is diagnosable
-  from the terminal:
-  - `planetarium_overlay: Wayland display, using client-side overlay` — the
-    expected line on Wayland (#1200). It appears when the Planning tab first
-    opens, not at launch.
+  from the terminal. CI looks for the first two, and for two of the
+  reasons (`scripts/check-linux-smoke.py`):
+  - `planetarium_overlay: Wayland display, using a subsurface` — the
+    expected line on Wayland. It appears at launch: the sky page loads under
+    the launch screens.
   - `planetarium_overlay: <reason>, setting WEBKIT_DISABLE_DMABUF_RENDERER=1` —
     WebKit's DMABUF renderer would fail, so it uses the shared-memory renderer
     instead. Harmless. `<reason>` is one of: `no DRM render node is present`
@@ -238,7 +295,9 @@ flutter build linux --release   # ships from build/linux/x64/release/bundle/
     GBM buffer` (VMware/virtio without 3D), `libgbm.so.1 is not loadable`
     (minimal install), or `the GBM probe did not complete` (the driver crashed
     or hung while probing, or the probe could not be forked). Setting
-    `WEBKIT_DISABLE_DMABUF_RENDERER` yourself skips the probe either way.
+    `WEBKIT_DISABLE_DMABUF_RENDERER` yourself skips the probe either way. CI
+    tries an empty `/dev/dri`, a card that refuses the buffer, and that card with
+    the variable set by hand.
   - `planetarium_overlay: the proprietary NVIDIA driver is in use, setting
     __NV_DISABLE_EXPLICIT_SYNC=1 (DMABUF renderer kept, compositing forced)` —
     NVIDIA's EGL arms Wayland explicit sync on GTK's surface, GTK3 commits
@@ -253,24 +312,55 @@ flutter build linux --release   # ships from build/linux/x64/release/bundle/
     runner reloads the page once and, if the DMABUF renderer was active, writes
     `~/.config/openastroara/webkit-no-dmabuf` so every later launch starts on
     the shm renderer. Delete that file to retry DMABUF after a driver update.
-  - **NVIDIA proprietary driver, known limits (2026-10-05):** even on the GPU
-    path, each planetarium frame makes GTK3 read Flutter's GL frame back
-    through the driver on the UI thread, about 55 ms per frame at 6144x3348
-    (4K at 125 % scale), so a maximised 4K Planning tab redraws at roughly
-    15-30 fps while interacting; the same box is smooth at 1600x900. (The two
-    software fills GTK3 and the embedder used to add are already skipped.)
-    This is GTK3's mixed cairo/GL repaint and is fixed only by a Wayland
-    subsurface for the overlay (#1204). Should a driver update bring the crash back, the
-    runner falls to the shm renderer on the next launch (marker above), where
-    4K manages only a few frames per second. Fractional
-    desktop scaling (e.g. KDE at 125 %) makes it worse: GTK3 only scales by
-    integers, so the app renders at 2x and a 4K display costs 7680x4320 pixels
-    per frame. On such a system use 100 % scaling, or keep the Ara window at
-    roughly 1600x900 physical pixels while on Planning. And at exit,
-    WebKitWebProcess segfaults inside `libnvidia-eglcore` during its own EGL
-    teardown (after the app has already quit), which leaves a harmless
-    coredump. Both are driver/WebKitGTK behaviour outside the app; the
-    structural fix is a Wayland subsurface for the overlay (tracked in #1204).
+  - `planetarium_overlay: ARA_SKY_LIMITS=0, the sky draws at full detail` —
+    you set that variable: see the next point.
+  - **The sky on an NVIDIA card at 4K:** a sky of more than 4.5 million pixels
+    is drawn with about 4 million and at 30 frames a second at the most, and
+    then scaled up, so its stars are a little soft. The same limits hold for
+    the shared-memory renderer. They come from a time when every sky frame made
+    GTK3 read Flutter's frame back on the UI thread (2026-10-05: about 55 ms at
+    6144x3348). The sky has a Wayland subsurface of its own now, which ends
+    that, so on NVIDIA the limits may no longer be needed. Nobody has measured
+    it on a card yet (#1204). To compare, start the app twice, open
+    Planning with the window maximised and drag the sky for ten seconds:
+
+    ```bash
+    ARA_OVERLAY_DEBUG=1 openastroara                    # as it is
+    ARA_OVERLAY_DEBUG=1 ARA_SKY_LIMITS=0 openastroara   # without the limits
+    ```
+
+    Once a second it prints `planetarium_overlay: sky 29.8 frames/s, paint
+    3.1 ms average, 5.0 ms longest`: how many sky frames GTK put on the screen
+    and how long each held up the rest of the app. If the second start is as
+    smooth and its paint time is about the same, the limits can go. Report both
+    with the card, the driver, the screen's size and its scale. `ARA_SKY_LIMITS`
+    knows only `0`; it is for this comparison and no setting to keep.
+  - **NVIDIA, other known limits:** should a driver update bring the crash back,
+    the runner falls to the shm renderer on the next launch (marker above), where
+    4K manages only a few frames per second. With fractional desktop scaling
+    (e.g. KDE at 125 %) GTK3 only scales by integers, so the app renders at 2x
+    and a 4K display costs 7680x4320 pixels per frame. If Planning is slow on
+    such a system, use 100 % scaling or a smaller Ara window. Both are
+    driver/WebKitGTK behaviour outside the app (tracked in #1204).
+  - **Closing the app on an NVIDIA card:** a WebKitWebProcess that exits by
+    itself segfaults inside `libnvidia-eglcore` during its EGL teardown, and the
+    desktop shows a crash report. So Ara ends that process outright when it
+    closes: by the window, a quit, SIGTERM or SIGINT. If the app itself is
+    killed (`kill -9`) or loses its screen, the report can still come; it is
+    harmless.
+- **A silent alarm** (#1204): before the first sound Ara asks GStreamer for what an
+  alarm needs. If something is missing, the alarm still comes up and says why it
+  makes no sound; so does Settings → Notifications, under the alarm tone. On stderr:
+  - `alarm_sound: GStreamer can't make <element>, so alarms are silent. Install its
+    "<base or good>" plugins.` — see the packages above. Ara looks again at the next
+    alarm, so it needs no restart.
+  - `alarm_sound: no sound output found, so alarms are silent.` — there is no sound
+    card, or no PipeWire or PulseAudio runs.
+  - `alarm_sound: the sound server does not answer, so alarms are silent until it
+    does.` — Ara waits 3 s for PipeWire or PulseAudio and then shows the same text as
+    without a sound output. It keeps asking while the alarm stands, so a slow sound
+    server still gives the sound. If the message comes back at each alarm, restart
+    the sound server.
 - **Taskbar icon on Wayland:** compositors resolve the icon from the app id via
   an installed `org.openastro.openastroara.desktop`, not from the window, so an
   unpacked bundle shows a generic icon until you register it once per user:
@@ -294,10 +384,10 @@ flutter build linux --release   # ships from build/linux/x64/release/bundle/
 - **Framing photographs:** DSS2 target imagery is fetched through the local
   Stellarium server and cached under the platform application-support directory
   (`stellarium-dss2`; on Linux
-  `~/.local/share/org.openastro.openastroara/stellarium-dss2`, unless the older
-  executable-name directory `~/.local/share/openastroara` already exists, e.g.
-  beside a dev daemon profile: `path_provider_linux` then keeps using that one,
-  so the cache lands at `~/.local/share/openastroara/stellarium-dss2`). Open Planning,
+  `~/.local/share/org.openastro.openastroara/stellarium-dss2`, unless that app
+  directory does not exist yet and the older executable-name directory
+  `~/.local/share/openastroara` does, e.g. beside a dev daemon profile:
+  `path_provider_linux` then uses that one, so the cache lands at `~/.local/share/openastroara/stellarium-dss2`). Open Planning,
   select a target, and zoom while online; those requested HiPS tiles then remain
   available when the computer joins the SBC-only hotspot. The frame outline,
   coordinates, and vector objects always work offline. A tile never viewed
@@ -354,10 +444,28 @@ flutter run -d windows            # dev
 flutter build windows --release   # ships from build/windows/x64/runner/Release/
 ```
 
+On a Windows computer with an ARM64 processor the build is for ARM64 and ships from
+`build/windows/arm64/runner/Release/`. It also needs the Visual Studio component **C++ ATL for
+latest build tools (ARM64/ARM64EC)**.
+
 The planetarium renders through the **Edge WebView2** runtime, preinstalled on
 Windows 11. If a run complains it's missing (some Windows 10 / stripped images),
 install the "Evergreen Standalone Installer" from
-<https://developer.microsoft.com/microsoft-edge/webview2/>.
+<https://developer.microsoft.com/microsoft-edge/webview2/>. The installer below does that by itself.
+
+**Installer** (#2398): `packaging/client/windows/build.ps1` makes one from a release build, for the
+same kind of processor. It needs Python and [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+(`winget install JRSoftware.InnoSetup`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\client\windows\build.ps1 client\openastroara_client\build\windows\x64\runner\Release dist
+```
+
+It installs for one person in `%LOCALAPPDATA%\Programs\OpenAstro Ara`, without admin rights. It
+brings the Visual C++ runtime, and gets WebView2 from Microsoft when the computer has none (that
+needs the internet). The uninstaller keeps the settings. CI makes the x64 and the ARM64 installer
+on each client pull request, installs each on a runner of its kind, sees that the app stays up
+(`try.ps1` in the same folder) and throws them away.
 
 ---
 
@@ -396,11 +504,66 @@ the [ASCOM Alpaca OmniSim](https://github.com/ASCOMInitiative/ASCOM.Alpaca.Simul
 simulators — the same devices the integration tests use
 (`scripts/get-alpaca-simulators.sh` fetches the pinned build CI runs against).
 
+### Running the live connect tests against a real rig
+
+The `*ConnectIntegrationTest` fixtures in `OpenAstroAra.Test` run against the OmniSim by
+default and skip when none answers. To run them against real gear through AlpacaBridge, set:
+
+| Variable | Meaning |
+|---|---|
+| `ARA_ALPACA_URL` | The Alpaca server, `http://host:port` (for example `http://openastro.lan:6800`); a path after the port is ignored. Unset: the OmniSim path, unchanged. |
+| `ARA_ALPACA_<TYPE>` | Optional device number per type: `CAMERA`, `TELESCOPE`, `FOCUSER`, `FILTERWHEEL`, `ROTATOR`, `SWITCH`, `DOME`, `COVERCALIBRATOR` (flat panel), `OBSERVINGCONDITIONS`, `SAFETYMONITOR`. Unset: the lowest-numbered device of that type. |
+| `ARA_ALPACA_ALLOW_MOTION` | `1` also runs the cases that move or switch gear. Off by default. |
+
+The device comes from the server's `configureddevices` list. A fixture whose type the server
+does not have skips with a message (a base rig without a rotator skips the rotator tests).
+
+**Motion rule.** Without `ARA_ALPACA_ALLOW_MOTION=1`, only connect, disconnect and read-only
+cases run on real gear. Every case that slews, unparks or tracks the mount, moves the focuser,
+rotator or filter wheel (a plain wheel connect homes it to slot 0), opens the dome or a cover,
+turns a flat light on, or writes a switch output skips and says so. The camera case takes one
+short exposure (0.5 s, or the camera's minimum if that is longer) and never touches the cooler.
+With the opt-in, stand at the rig: the moves stay small (the mount slews 2° in Dec at the same
+RA, the focuser 50 steps and back, the rotator 10° and back), and a switch write flips one port
+and puts it back, so unplug anything a switch port powers that must not lose power. The mount
+cases unpark the mount and turn tracking on, and leave it that way: park it yourself after the
+run. The mount's own slew limits still apply; the tests do not check the horizon.
+
+Base rig (camera, mount, focuser, switch), no motion:
+
+```bash
+ARA_ALPACA_URL=http://openastro.lan:6800 dotnet test OpenAstroAra.Test \
+  --filter "FullyQualifiedName~CameraConnectIntegrationTest|FullyQualifiedName~TelescopeConnectIntegrationTest|FullyQualifiedName~FocuserConnectIntegrationTest|FullyQualifiedName~SwitchConnectIntegrationTest"
+```
+
+`--filter TestCategory=Integration` runs every fixture; the ones the rig lacks skip.
+`AlpacaDiscoveryIntegrationTest` stays an OmniSim-only UDP check.
+
+### Running the tests against the real guider program
+
+`LiveGuiderContractTest` runs Ara against the real openastro-guider. It needs no gear and no
+OmniSim: its guide camera, mount and main camera are simulated inside the test. It skips unless
+`ARA_GUIDER_BIN` names the program: a built `phd2.bin`, or the one in an unpacked package.
+
+```bash
+# Debian 13 (trixie), arm64; the package is unpacked, not installed. Its libraries must be there.
+dpkg-deb -x openastro-guider_3.1.0_arm64.deb /tmp/guider
+ARA_GUIDER_BIN=/tmp/guider/usr/bin/openastro-guider dotnet test OpenAstroAra.Test \
+  --filter FullyQualifiedName~LiveGuiderContractTest
+```
+
+The test starts the program itself, in a temporary home folder and on free ports (JSON-RPC 4599
+to 4998), and always stops it. It never touches a guider that runs already. Nine cases, about 5
+minutes: connect, darks, calibrate and guide, dither, change the exposure, and a guided run whose
+guider is killed, stopped cleanly or stays away, or whose guide camera is unplugged. A case that
+fails prints the end of the guider's log. The test plays systemd's part (a killed guider starts
+again after 3 s), so the real service unit still needs a rig.
+
 ---
 
 ## 4. Troubleshooting (client builds)
 
-- **`flutter pub get` fails with a version error** → wrong Flutter. It must be 3.47.x
+- **`flutter pub get` fails with a version error** → wrong Flutter. It must be 3.50.x
   (`flutter --version`); reinstall via the version-exact git clone above.
 - **`flutter: command not found` / `not recognized`** → Flutter's `bin` isn't on PATH,
   or the terminal wasn't reopened after editing PATH.

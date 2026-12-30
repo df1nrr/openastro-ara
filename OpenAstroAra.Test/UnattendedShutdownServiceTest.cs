@@ -15,9 +15,9 @@
 using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Equipment.MyGuider;
 using OpenAstroAra.Equipment.Equipment.MyTelescope;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
 using System;
@@ -29,16 +29,16 @@ namespace OpenAstroAra.Test {
 
     /// <summary>
     /// §58.12 — <see cref="UnattendedShutdownService"/>: the awaiting-user
-    /// countdown, the "user came back" cancellation, the stale-state guard, and
+    /// countdown, its end when the user came back and the run goes on, the stale-state guard, and
     /// the graceful-shutdown ladder over fully mocked equipment. All waits are
     /// compressed to milliseconds through the internal knobs.
     /// </summary>
     [TestFixture]
-    public class UnattendedShutdownServiceTest {
+    public partial class UnattendedShutdownServiceTest {
 
         private Mock<IProfileStore> profiles = null!;
         private Mock<ISequencerService> sequencer = null!;
-        private Mock<IGuiderMediator> guider = null!;
+        private Mock<IGuiderRole> guider = null!;
         private Mock<ITelescopeMediator> telescope = null!;
         private Mock<ICameraService> camera = null!;
         private Mock<IFilterWheelService> filterWheel = null!;
@@ -80,25 +80,28 @@ namespace OpenAstroAra.Test {
             sequencer = new Mock<ISequencerService>();
             sequencer.Setup(s => s.GetRunStateAsync(SeqId, It.IsAny<CancellationToken>()))
                 .ReturnsAsync(RunState(SequenceRunState.PausedAwaitingUser));
+            stillWaits = () => true;
+            sequencer.Setup(s => s.WaitsBecauseOfFailure(SeqId, RunId)).Returns(() => stillWaits());
 
-            guider = new Mock<IGuiderMediator>();
-            guider.Setup(g => g.GetInfo()).Returns(new GuiderInfo { Connected = true });
-            guider.Setup(g => g.StopGuiding(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            guider = new Mock<IGuiderRole>();
+            guider.Setup(g => g.GetReading()).Returns(new GuiderReading(true));
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
 
             telescope = new Mock<ITelescopeMediator>();
             telescope.Setup(t => t.GetInfo()).Returns(new TelescopeInfo {
                 Connected = true, CanPark = true, AtPark = false, TrackingEnabled = true,
             });
-            telescope.Setup(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
+            telescope.Setup(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(true);
 
-            coolerCalls = new List<(bool, double?)>();
+            // The lists are the test's own: a shutdown that its test left behind is abandoned, and still says so later.
+            var calls = coolerCalls = new List<(bool, double?)>();
             camera = new Mock<ICameraService>();
             camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>()))
                 .ReturnsAsync(Camera(coolerOn: true, temperature: -10));
             camera.Setup(c => c.SetCoolerAsync(It.IsAny<bool>(), It.IsAny<double?>(), It.IsAny<CancellationToken>()))
                 .Callback<bool, double?, CancellationToken>((on, t, _) => {
-                    lock (coolerCalls) coolerCalls.Add((on, t));
+                    lock (calls) calls.Add((on, t));
                 })
                 .Returns(Task.CompletedTask);
             camera.Setup(c => c.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
@@ -121,15 +124,29 @@ namespace OpenAstroAra.Test {
             flatDevice.Setup(f => f.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new OperationAcceptedDto(Guid.NewGuid(), "flatpanel.disconnect", DateTimeOffset.UtcNow, null));
 
-            published = new List<NotificationDto>();
-            announced = new List<NotificationDto>();
+            var ended = published = new List<NotificationDto>();
+            var begun = announced = new List<NotificationDto>();
             notifications = new Mock<INotificationService>();
             notifications.Setup(n => n.CreateAsync(It.IsAny<NotificationDto>(), It.IsAny<CancellationToken>()))
                 .Callback<NotificationDto, CancellationToken>((n, _) => {
                     var scheduled = n.Title == "Unattended shutdown scheduled";
-                    lock (published) (scheduled ? announced : published).Add(n);
+                    lock (ended) (scheduled ? begun : ended).Add(n);
                 })
                 .Returns(Task.CompletedTask);
+        }
+
+        // #1185 — sky flats that pause start this countdown. Its park, half an hour later, is not a move of the flats.
+        [Test]
+        public async Task The_park_of_a_countdown_that_the_sky_flats_started_is_not_noted_as_theirs() {
+            var noted = new TaskCompletionSource<LeftMoves?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            telescope.Setup(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
+                .Callback(() => noted.TrySetResult(LeftMoves.Current)).ReturnsAsync(true);
+            using var sut = CreateSUT();
+            LeftMoves.Enter(new LeftMoves());
+
+            sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
+
+            Assert.That(await noted.Task.WaitAsync(TimeSpan.FromSeconds(10)), Is.Null);
         }
 
         private UnattendedShutdownService CreateSUT() =>
@@ -161,8 +178,8 @@ namespace OpenAstroAra.Test {
             await WaitUntilAsync(() => { lock (published) return published.Count > 0; },
                 "the summary notification marks the ladder's completion");
 
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Once);
-            telescope.Verify(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()), Times.Once);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Once);
+            telescope.Verify(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()), Times.Once);
             filterWheel.Verify(f => f.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
             focuser.Verify(f => f.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
             rotator.Verify(f => f.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
@@ -188,17 +205,18 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        public async Task User_activity_cancels_the_countdown_before_it_fires() {
+        public async Task User_activity_that_ends_the_wait_cancels_the_countdown_before_it_fires() {
             using var sut = CreateSUT();
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
             Assert.That(sut.IsCountingDown, Is.True);
 
+            stillWaits = () => false;
             sut.NotifyUserActivity("sequencer.resume");
             Assert.That(sut.IsCountingDown, Is.False);
 
             // Give the (cancelled) worker ample time to have fired if it were going to.
             await Task.Delay(300);
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Never);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Never);
             camera.Verify(c => c.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
             Assert.That(published, Is.Empty);
         }
@@ -210,7 +228,7 @@ namespace OpenAstroAra.Test {
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
             Assert.That(sut.IsCountingDown, Is.False);
             await Task.Delay(200);
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Never);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Never);
         }
 
         [Test]
@@ -225,7 +243,7 @@ namespace OpenAstroAra.Test {
 
             await WaitUntilAsync(() => !sut.IsCountingDown, "the window elapses");
             await Task.Delay(200);
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Never);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Never);
             camera.Verify(c => c.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
             Assert.That(published, Is.Empty);
         }
@@ -242,7 +260,7 @@ namespace OpenAstroAra.Test {
 
             await WaitUntilAsync(() => !sut.IsCountingDown, "the window elapses");
             await Task.Delay(200);
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Never);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Never);
             Assert.That(published, Is.Empty);
         }
 
@@ -305,6 +323,7 @@ namespace OpenAstroAra.Test {
             var clock = new FakeClock();
             using var sut = CreateSUTOnClock(clock);
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
+            stillWaits = () => false;
             sut.NotifyUserActivity("sequencer.resume");
             clock.Now += TimeSpan.FromMinutes(20);
 
@@ -365,7 +384,7 @@ namespace OpenAstroAra.Test {
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
             await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "ladder completes");
 
-            telescope.Verify(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()), Times.Never);
+            telescope.Verify(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()), Times.Never);
             telescope.Verify(t => t.SetTrackingEnabled(false), Times.Once);
             Assert.That(published[0].Message, Does.Contain("tracking stopped"));
         }
@@ -375,7 +394,7 @@ namespace OpenAstroAra.Test {
             // r1 — the 90 s park cap fires as an OperationCanceledException, not
             // a false return; the fallback must still run (a tracking,
             // unattended mount is the exact outcome this feature prevents).
-            telescope.Setup(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
+            telescope.Setup(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new OperationCanceledException("park timed out"));
             using var sut = CreateSUT();
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
@@ -395,7 +414,7 @@ namespace OpenAstroAra.Test {
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
             await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "ladder completes");
 
-            telescope.Verify(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()), Times.Never);
+            telescope.Verify(t => t.ParkTelescope(It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()), Times.Never);
             telescope.Verify(t => t.SetTrackingEnabled(false), Times.Once);
             Assert.That(published[0].Message, Does.Contain("tracking stop attempted"));
         }
@@ -404,12 +423,12 @@ namespace OpenAstroAra.Test {
         public async Task A_throwing_guider_GetInfo_still_attempts_the_guider_stop() {
             // r5 — same principle: unknown guider state → try the stop anyway;
             // an unknown guider quietly correcting a resting mount is the risk.
-            guider.Setup(g => g.GetInfo()).Throws(new InvalidOperationException("phd2 gone"));
+            guider.Setup(g => g.GetReading()).Throws(new InvalidOperationException("phd2 gone"));
             using var sut = CreateSUT();
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
             await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "ladder completes");
 
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Once);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Once);
             Assert.That(published[0].Message, Does.Contain("Guider stopped"));
         }
 
@@ -434,7 +453,7 @@ namespace OpenAstroAra.Test {
             gate.SetResult(Camera(coolerOn: false, temperature: 15)); // release
             await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "first ladder completes");
             await Task.Delay(200);
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Once);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Once);
             lock (published) Assert.That(published, Has.Count.EqualTo(1), "exactly one ladder ran");
         }
 
@@ -454,12 +473,13 @@ namespace OpenAstroAra.Test {
                 () => focuser.Invocations.Count > 0,
                 "the ladder is stalled at the focuser step");
 
+            stillWaits = () => false;
             sut.NotifyUserActivity("sequencer.resume"); // the user is back
             gate.SetResult(new OperationAcceptedDto(Guid.NewGuid(), "focuser.disconnect", DateTimeOffset.UtcNow, null));
             await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "the ladder wraps up");
 
             // Steps BEFORE the stall ran; steps AFTER it were skipped.
-            guider.Verify(g => g.StopGuiding(It.IsAny<CancellationToken>()), Times.Once);
+            guider.Verify(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()), Times.Once);
             rotator.Verify(f => f.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
             flatDevice.Verify(f => f.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
             camera.Verify(c => c.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -483,6 +503,7 @@ namespace OpenAstroAra.Test {
             await WaitUntilAsync(() => { lock (coolerCalls) return coolerCalls.Count > 0; },
                 "the ramp has started");
 
+            stillWaits = () => false;
             sut.NotifyUserActivity("equipment.POST");
             await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "the ladder wraps up");
 
@@ -492,6 +513,7 @@ namespace OpenAstroAra.Test {
                     "no cooler-OFF call — the user keeps their cooling");
             }
             Assert.That(published[0].Message, Does.Contain("cooler left ON"));
+            Assert.That(published[0].Title, Is.EqualTo("Unattended shutdown abandoned"), "the rig is not in bed: a run that still waits gets its countdown (#2409)");
         }
 
         [Test]
@@ -505,8 +527,8 @@ namespace OpenAstroAra.Test {
             using var sut = CreateSUT();
             sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
             await WaitUntilAsync(
-                () => guider.Invocations.Count > 0,
-                "the ladder is mid-flight (guider step reached)");
+                () => camera.Invocations.Count > 0, // a stop before this read ends the ladder with nothing to wait for
+                "the ladder is mid-flight (warm-up read reached)");
 
             var stop = ((Microsoft.Extensions.Hosting.IHostedService)sut).StopAsync(CancellationToken.None);
             await Task.Delay(150);
@@ -574,6 +596,77 @@ namespace OpenAstroAra.Test {
             Assert.That(published[0].Message, Does.Contain("warm-up step").And.Contain("FAILED"));
             camera.Verify(c => c.DisconnectAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once,
                 "the camera still disconnects after the early cut-off");
+        }
+
+        private static CameraDto Unreadable(double? setpoint, bool stateKnown = true) =>
+            new("cam-1", "Test Cam", EquipmentConnectionState.Connected, null,
+                new CameraStateDto("idle", null, null, stateKnown, null, CoolerSetpointC: setpoint, CoolerStateKnown: stateKnown));
+
+        private async Task<List<(bool on, double? target)>> CoolerCallsOfAShutdownAsync() {
+            using var sut = CreateSUT();
+            sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
+            await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "ladder completes");
+            lock (coolerCalls) return [.. coolerCalls];
+        }
+
+        [Test]
+        public async Task A_shutdown_with_no_readable_temperature_warms_from_the_set_point() {
+            camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Unreadable(setpoint: -10));
+
+            var calls = await CoolerCallsOfAShutdownAsync();
+
+            Assert.That(calls[0], Is.EqualTo((true, (double?)-5)), "a first small step, not a cut-off");
+            Assert.That(calls[^1].on, Is.False);
+            Assert.That(published[0].Message, Does.Contain("temperature could not be read"));
+        }
+
+        [Test]
+        public async Task A_shutdown_that_meets_one_failed_look_at_the_camera_still_warms_it() {
+            camera.Setup(c => c.CoolerCommandedOn).Returns(true);
+            camera.SetupSequence(c => c.GetAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(Unreadable(setpoint: null, stateKnown: false))
+                .ReturnsAsync(Camera(coolerOn: true, temperature: -10))
+                .ReturnsAsync(Camera(coolerOn: true, temperature: -5));
+
+            var calls = await CoolerCallsOfAShutdownAsync();
+
+            Assert.That(calls.Count(c => c.on), Is.GreaterThan(1), "warmed in steps");
+            Assert.That(calls[^1].on, Is.False);
+        }
+
+        [Test]
+        public async Task A_shutdown_that_loses_the_camera_while_it_looks_again_says_that_it_is_still_cold() {
+            camera.Setup(c => c.CoolerCommandedOn).Returns(true);
+            camera.SetupSequence(c => c.GetAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(Unreadable(setpoint: null, stateKnown: false))
+                .ReturnsAsync(Camera(coolerOn: false, temperature: null) with { State = EquipmentConnectionState.Error });
+
+            var calls = await CoolerCallsOfAShutdownAsync();
+
+            Assert.That(calls, Is.Empty);
+            Assert.That(published[0].Message, Does.Contain("may still be cold"));
+        }
+
+        [Test]
+        public async Task A_shutdown_that_never_gets_a_reading_still_switches_the_cooler_off() {
+            camera.Setup(c => c.CoolerCommandedOn).Returns(true);
+            camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Unreadable(setpoint: null, stateKnown: false));
+
+            var calls = await CoolerCallsOfAShutdownAsync();
+
+            Assert.That(calls, Is.EqualTo(new[] { (false, (double?)null) }));
+        }
+
+        [Test]
+        public async Task A_cooler_that_stopped_by_itself_is_switched_off_so_Ara_does_not_start_it_again() {
+            camera.Setup(c => c.GetAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(Camera(coolerOn: false, temperature: 2));
+            camera.Setup(c => c.CoolerCommandedOn).Returns(true);
+            using var sut = CreateSUT();
+            sut.NotifyRunPausedAwaitingUser(SeqId, RunId);
+            await WaitUntilAsync(() => { lock (published) return published.Count > 0; }, "ladder completes");
+
+            lock (coolerCalls) Assert.That(coolerCalls.Single(), Is.EqualTo((false, (double?)null)));
         }
 
         [Test]

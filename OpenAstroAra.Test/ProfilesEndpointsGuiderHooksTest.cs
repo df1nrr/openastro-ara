@@ -69,7 +69,7 @@ namespace OpenAstroAra.Test {
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             builder.Services.AddSingleton<IProfileRepository>(repo);
             builder.Services.AddSingleton(guider.Object);
-            builder.Services.AddSingleton<ActiveRunSessionRegistry>();
+            builder.Services.AddSingleton(new RigOccupancy());
             selections = new EquipmentSelectionStore(dir, Microsoft.Extensions.Logging.Abstractions.NullLogger<EquipmentSelectionStore>.Instance);
             builder.Services.AddSingleton(sp => new ProfileDeviceSwitch(sp, selections, new Mock<IEquipmentReconnector>().Object, store,
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<ProfileDeviceSwitch>.Instance));
@@ -281,6 +281,18 @@ namespace OpenAstroAra.Test {
             var resp = await http.DeleteAsync(new Uri($"/api/v1/profiles/{Guid.NewGuid()}?guider_profile=delete", UriKind.Relative));
             Assert.That(resp.StatusCode, Is.EqualTo(HttpStatusCode.NotFound));
             guider.Verify(g => g.DeleteAraGuiderProfileAsync(It.IsAny<string?>(), It.IsAny<Guid>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [Test]
+        public async Task Two_names_the_guider_stores_alike_share_a_twin() {
+            // The guider gets each character outside ASCII as "?".
+            var dot = repo.Create("Askar \u00B7 AM5", settings: null, makeActive: false);
+            _ = repo.Create("Askar \u2013 AM5", settings: null, makeActive: false);
+
+            var preview = await http.GetFromJsonAsync<GuiderTwinPreviewDto>($"/api/v1/profiles/{dot.Id}/guider-twin", Json);
+
+            Assert.That(preview!.TwinNames[0], Is.EqualTo("Askar ? AM5"));
+            Assert.That(preview.SharedWith, Is.EqualTo("Askar \u2013 AM5"), "deleting the twin would take the other profile's calibration");
         }
 
         [Test]

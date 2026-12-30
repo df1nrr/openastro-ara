@@ -105,6 +105,7 @@ namespace OpenAstroAra.Test {
         [TestCase("CalibrationComplete", "calibration_complete")]
         [TestCase("GuidingStopped", "guiding_stopped")]
         [TestCase("StartGuiding", "guiding_started")]
+        [TestCase("SettleBegin", "settle_begin")]
         [TestCase("LockPositionLost", "lock_position_lost")]
         public async Task A_session_transition_maps_to_its_kind_token(string phdEvent, string kind) {
             var marker = await PushAndReceive(Event(phdEvent)).ConfigureAwait(false);
@@ -113,6 +114,15 @@ namespace OpenAstroAra.Test {
             Assert.That(marker.Error, Is.Null);
             Assert.That(marker.Status, Is.Null);
             Assert.That(marker.Distance, Is.Null);
+        }
+
+        [TestCase("LoopingExposures", "LostLock")]
+        [TestCase("LoopingExposuresStopped", "Stopped")] // the order of a dropped guide camera (#1871)
+        public async Task A_lost_lock_position_after_the_capture_has_ended_still_reads_stopped(string before, string state) {
+            await _fake.BroadcastAsync(Event(before, e => e["Frame"] = 1)).ConfigureAwait(false);
+            await PushAndReceive(Event("LockPositionLost")).ConfigureAwait(false);
+
+            Assert.That(_guider.State, Is.EqualTo(state));
         }
 
         // ── Events that carry fields ──

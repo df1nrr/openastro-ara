@@ -16,8 +16,7 @@ using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Astrometry;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Equipment.MyRotator;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem;
 using OpenAstroAra.Sequencer.SequenceItem.Platesolving;
 using System;
@@ -40,9 +39,9 @@ namespace OpenAstroAra.Test {
         private static InputCoordinates SomeTarget() =>
             new InputCoordinates(new Coordinates(Angle.ByHours(5.5), Angle.ByDegree(-5.4), Epoch.J2000));
 
-        private static Mock<IRotatorMediator> Rotator(bool connected) {
-            var rotator = new Mock<IRotatorMediator>();
-            rotator.Setup(r => r.GetInfo()).Returns(new RotatorInfo { Connected = connected });
+        private static Mock<IRotatorRole> Rotator(bool connected) {
+            var rotator = new Mock<IRotatorRole>();
+            rotator.SetupGet(r => r.IsConnected).Returns(connected);
             return rotator;
         }
 
@@ -80,7 +79,7 @@ namespace OpenAstroAra.Test {
         }
 
         [TestCase(CenteringStep.Slew, "slew", "mount", "target altitude")]
-        [TestCase(CenteringStep.Centre, "centring", "plate solve", "centring threshold")]
+        [TestCase(CenteringStep.Centre, "matched to the sky", "plate solve", "focus")]
         public async Task Unconverged_centering_fails_the_instruction_naming_the_step_and_what_to_check(
                 CenteringStep step, string stepWord, string check1, string check2) {
             // An un-centred target would quietly ruin every subsequent frame; with no rotator the
@@ -89,7 +88,7 @@ namespace OpenAstroAra.Test {
             executor.Setup(e => e.CenterAsync(It.IsAny<Coordinates>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(CenteringResult.Failed(step));
             var item = new CenterAndRotate(executor.Object) { Coordinates = SomeTarget() };
-            var ex = await Assert.ThrowsAsync<SequenceEntityFailedException>(
+            var ex = await Assert.ThrowsAsync<CenteringFailedException>(
                 () => item.Execute(NoProgress, CancellationToken.None));
             Assert.That(ex!.Message, Does.Contain(stepWord).And.Contain(check1).And.Contain(check2));
         }
@@ -123,8 +122,8 @@ namespace OpenAstroAra.Test {
         // A mis-rotated or un-centred target would quietly ruin every subsequent frame, so each
         // failed step fails the instruction with text naming the step and what to check.
         [TestCase(CenteringStep.Slew, "slew", "mount", "target altitude")]
-        [TestCase(CenteringStep.Rotate, "rotation", "rotator", "rotation tolerance")]
-        [TestCase(CenteringStep.Centre, "centring", "plate solve", "centring threshold")]
+        [TestCase(CenteringStep.Rotate, "angle", "rotator", "rotation tolerance")]
+        [TestCase(CenteringStep.Centre, "matched to the sky", "plate solve", "focus")]
         public async Task A_failed_step_fails_the_instruction_naming_the_step_and_what_to_check(
                 CenteringStep step, string stepWord, string check1, string check2) {
             var executor = new Mock<ICenteringExecutor>();
@@ -132,7 +131,7 @@ namespace OpenAstroAra.Test {
                     It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(CenteringResult.Failed(step));
             var item = new CenterAndRotate(executor.Object, Rotator(connected: true).Object) { Coordinates = SomeTarget() };
-            var ex = await Assert.ThrowsAsync<SequenceEntityFailedException>(
+            var ex = await Assert.ThrowsAsync<CenteringFailedException>(
                 () => item.Execute(NoProgress, CancellationToken.None));
             Assert.That(ex!.Message, Does.Contain(stepWord).And.Contain(check1).And.Contain(check2));
         }

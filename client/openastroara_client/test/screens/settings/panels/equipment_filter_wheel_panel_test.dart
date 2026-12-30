@@ -1,6 +1,11 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:dio/dio.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/state/profile_management_state.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
 import 'package:openastroara/models/discovered_device.dart';
@@ -14,12 +19,14 @@ import 'package:openastroara/services/saved_server_service.dart';
 import 'package:openastroara/state/equipment/filter_wheel_state.dart';
 import 'package:openastroara/state/focus/filter_offset_calibration_state.dart';
 import 'package:openastroara/state/saved_server_state.dart';
+import 'package:openastroara/state/sequencer/sequence_list_state.dart';
 import 'package:openastroara/state/settings/filter_wheel_labels_state.dart';
 import 'package:openastroara/state/settings/filter_wheel_policy_state.dart';
 import 'package:openastroara/widgets/settings/section_load_state.dart';
 import 'package:openastroara/widgets/settings/editable_field.dart';
 
 import '../../../support/fake_section_rig.dart';
+import '../../../support/settings_values.dart';
 
 class _FakeSavedServerService implements SavedServerService {
   _FakeSavedServerService(this._stored);
@@ -39,6 +46,12 @@ class _FakeFwApi implements EquipmentDeviceClient<FilterWheelStatus> {
   }
   _FakeFwApi(this.status);
   FilterWheelStatus? status;
+
+  /// The rig refuses every command for this declared reason.
+  String? refuse;
+
+  /// A command stays open until this is done.
+  Future<void>? hold;
   final List<String> calls = [];
   @override
   Future<FilterWheelStatus?> getStatus() async => status;
@@ -48,8 +61,21 @@ class _FakeFwApi implements EquipmentDeviceClient<FilterWheelStatus> {
   @override
   Future<void> disconnect() async => calls.add('disconnect');
   @override
-  Future<void> command(String subpath, [Map<String, dynamic>? body]) async =>
-      calls.add('command:$subpath:${body?['position']}');
+  Future<void> command(String subpath, [Map<String, dynamic>? body]) async {
+    calls.add('command:$subpath:${body?['position']}');
+    await hold;
+    if (refuse == null) return;
+    final request = RequestOptions(path: '/filterwheel/$subpath');
+    throw DioException.badResponse(
+      statusCode: 409,
+      requestOptions: request,
+      response: Response(requestOptions: request, statusCode: 409, data: {
+        'reason': refuse,
+        'title': 'A human title',
+        'detail': "The rig's English sentence.",
+      }),
+    );
+  }
   @override
   void close() {}
 }
@@ -115,6 +141,7 @@ Future<_FakeFwApi> _pump(
   bool rig = true,
   bool policyLoadFails = false,
   FakeSectionRig? sectionRig,
+  Locale? locale,
 }) async {
   await _wideSurface(tester);
   final api = _FakeFwApi(status);
@@ -136,11 +163,15 @@ Future<_FakeFwApi> _pump(
           _FakeSavedServerService(const [AraServer(hostname: 'h', port: 5555)]),
         ),
         filterWheelApiFactoryProvider.overrideWithValue((_) => api),
+        sequenceApiProvider.overrideWithValue(null), // no plan on the rig
         if (offsets != null)
           filterOffsetCalibrationProvider.overrideWith(() => offsets),
       ],
-      child: const MaterialApp(
-        home: Scaffold(body: EquipmentFilterWheelPanel()),
+      child: MaterialApp(
+        locale: locale,
+        localizationsDelegates: appLocalizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: const Scaffold(body: EquipmentFilterWheelPanel()),
       ),
     ),
   );
@@ -222,6 +253,21 @@ void main() {
     await tester.tap(start);
     await tester.pump();
     expect(offsets.calls, ['start [0, 1]']);
+  });
+
+  testWidgets("a refused offset calibration says why in the app's language (#1847)", (tester) async {
+    const locale = Locale('pt', 'BR');
+    final request = RequestOptions();
+    final refused = DioException(
+      requestOptions: request,
+      response: Response(requestOptions: request, statusCode: 409, data: const {
+        'title': 'No focuser is connected',
+        'reason': 'focuser-not-connected',
+        'detail': 'THE DAEMON SENTENCE',
+      }),
+    );
+    await _pump(tester, _status(), offsets: _Offsets(FilterOffsetLive(error: refused)), locale: locale);
+    expect(find.text(lookupAppLocalizations(locale).refusalFocuserNotConnected), findsOneWidget);
   });
 
   testWidgets('a finished offset calibration lists each filter and offers Save and Discard', (tester) async {
@@ -319,7 +365,7 @@ void main() {
     c
         .read(filterWheelLabelsProvider.notifier)
         .seed(FilterWheelLabels(labels: const ['L', 'Hα']));
-    c.read(filterWheelPolicyProvider.notifier).seed(const FilterWheelPolicy());
+    c.read(filterWheelPolicyProvider.notifier).seed(const TestFilterWheelPolicy());
     await tester.pumpAndSettle();
     expect(find.byType(SectionNotLoaded), findsNWidgets(2));
     expect(find.text('Slot 1'), findsNothing);
@@ -412,6 +458,56 @@ void main() {
     await tester.pump();
   });
 
+  // #1847 — a change on a wheel that dropped off, and an answer to a swap that another device took away.
+  testWidgets("a change and a swap answer the rig refuses are worded in the app's language", (tester) async {
+    const locale = Locale('pt', 'BR');
+    final l = lookupAppLocalizations(locale);
+    final motor = await _pump(tester, _status(currentSlot: 0), locale: locale);
+    motor.refuse = 'filter-wheel-not-connected';
+    await tester.tap(find.text('Hα'));
+    await tester.pumpAndSettle();
+    expect(find.text('${l.deviceCouldntChangeFilter}: ${l.refusalFilterWheelNotConnected}'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    final byHand = await _pump(tester, _manual(currentSlot: 0, pendingSlot: 1), locale: locale);
+    byHand.refuse = 'not-manual-filter-wheel';
+    for (final (answer, failure) in [
+      (find.widgetWithText(FilledButton, l.filterSwapIsIn('Hα')), l.filterSwapCouldntConfirm),
+      (find.text(l.filterSwapCancel), l.filterSwapCouldntCancel),
+      (find.byKey(const ValueKey('manual-slot-1')), l.filterSwapCouldntConfirm),
+    ]) {
+      await tester.tap(answer);
+      await tester.pumpAndSettle();
+      expect(find.text('$failure: ${l.refusalNotManualFilterWheel}'), findsOneWidget);
+      ScaffoldMessenger.of(tester.element(answer)).removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets('an answer to a hand swap that was not sent, as the wheel is busy, says so', (tester) async {
+    final l = lookupAppLocalizations(const Locale('en'));
+    final api = await _pump(tester, _manual(currentSlot: 0, pendingSlot: 1));
+    final done = Completer<void>();
+    api.hold = done.future;
+    // The question over the page was answered at the same time.
+    final wheel = ProviderScope.containerOf(tester.element(find.byType(EquipmentFilterWheelPanel))).read(filterWheelProvider.notifier);
+    final other = wheel.reportInstalled(1);
+    for (final (answer, failure) in [
+      (find.widgetWithText(FilledButton, 'Hα is in'), l.filterSwapCouldntConfirm),
+      (find.text('Cancel swap'), l.filterSwapCouldntCancel),
+    ]) {
+      await tester.tap(answer);
+      await tester.pumpAndSettle();
+      expect(find.text('$failure: ${l.filterDropdownBusy}'), findsOneWidget);
+      ScaffoldMessenger.of(tester.element(answer)).removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+    }
+    expect(api.calls, ['command:installed:1'], reason: 'neither tap reached the rig');
+    done.complete();
+    await other;
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('selecting shows an instant spinner on the pending row',
       (tester) async {
     final api = await _pump(tester, _status(currentSlot: 0));
@@ -438,6 +534,10 @@ void main() {
     await tester.pump();
     expect(find.byType(CircularProgressIndicator), findsNothing,
         reason: 'the spinner must clear after a stalled command');
+    expect(find.textContaining("didn't start moving"), findsOneWidget,
+        reason: 'and it says so, as the Live tab does');
+    ScaffoldMessenger.of(tester.element(find.text('Hα'))).clearSnackBars();
+    await tester.pumpAndSettle();
     expect(api.calls, contains('command:change:1'));
 
     // The list is re-enabled: tapping again issues a fresh command.
@@ -489,6 +589,14 @@ void main() {
       await tester.pump();
       expect(api.calls, contains('command:installed:1'));
       expect(api.calls.where((c) => c.startsWith('command:change')), isEmpty);
+    });
+
+    // #1751: the help of this page names both buttons by these words.
+    testWidgets('a pending swap is asked in Brazilian Portuguese', (tester) async {
+      await _pump(tester, _manual(currentSlot: 0, pendingSlot: 1), locale: const Locale('pt', 'BR'));
+      expect(find.text('Coloque o filtro Hα'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Hα colocado'), findsOneWidget);
+      expect(find.widgetWithText(TextButton, 'Cancelar troca'), findsOneWidget);
     });
 
     testWidgets('a pending swap shows the call to action; confirm and cancel',

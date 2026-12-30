@@ -21,6 +21,7 @@ import 'optics_settings_state.dart';
 import 'phd2_settings_state.dart';
 import 'plate_solve_settings_state.dart';
 import 'polar_align_settings_state.dart';
+import 'rig_setup_state.dart';
 import 'safety_policies_state.dart';
 import 'site_settings_state.dart';
 import 'storage_settings_state.dart';
@@ -32,9 +33,10 @@ import 'unguided_settings_state.dart';
 /// migrated section to [migratedSections]; panels do not reset on their own.
 ///
 /// [read] is a `ref.read`, so a widget's `WidgetRef` can reset after a wizard
-/// save and a replay: they write sections from this device without a version
-/// and outside the section notifier, so a section loaded before would keep a
-/// stale tag until live sync lands (a false 412 on the next Save).
+/// save and a replay: they write sections from this device outside the section
+/// notifier (each with the tag of the copy it loaded itself), so a section
+/// loaded before would keep a stale tag until live sync lands (a false 412 on
+/// the next Save).
 void resetMigratedSections(T Function<T>(ProviderListenable<T>) read) {
   for (final section in migratedSections) {
     read(section.provider.notifier).reset();
@@ -68,6 +70,7 @@ final List<MigratedSection> migratedSections = [
   (route: 'phd2', provider: phd2SettingsProvider),
   (route: 'plate-solve', provider: plateSolveSettingsProvider),
   (route: 'polar-align', provider: polarAlignSettingsProvider),
+  (route: 'rig-setup', provider: rigSetupProvider),
   (route: 'safety', provider: safetyPoliciesProvider),
   (route: 'site', provider: siteSettingsProvider),
   (route: 'storage', provider: storageSettingsProvider),

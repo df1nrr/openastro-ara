@@ -33,6 +33,9 @@ namespace OpenAstroAra.Server.Services;
 /// on the Pi — every live-focus frame failed to decode there (2026-10-03).</summary>
 public interface IGuideFrameDecoder {
     (ushort[] Pixels, int Width, int Height) Decode(string path);
+
+    /// <summary>Does the guider say that the camera sends 0 to 255 (its CAMBPP header)?</summary>
+    bool IsEightBit(string path) => false;
 }
 
 public sealed class CfitsioGuideFrameDecoder : IGuideFrameDecoder {
@@ -42,6 +45,11 @@ public sealed class CfitsioGuideFrameDecoder : IGuideFrameDecoder {
         using var fits = OpenAstroAra.Fits.FitsImage.Open(path);
         var (width, height) = fits.GetDimensions();
         return (fits.ReadImageData16(), width, height);
+    }
+
+    public bool IsEightBit(string path) {
+        using var fits = OpenAstroAra.Fits.FitsImage.Open(path);
+        return fits.ReadHeaders().TryGetValue("CAMBPP", out var bits) && bits == "8";
     }
 }
 
@@ -68,8 +76,9 @@ public interface IGuideFocusService {
 ///
 /// One loop at a time; refused while the guider is guiding, calibrating, paused or has lost the star (the daemon
 /// owns the camera then). A newer polar alignment or live view takes the camera from it, and it takes the camera
-/// from them (ADR 0016: <see cref="GuideCameraCustody"/>). Repeated capture failures end the loop in <c>error</c> rather
-/// than spinning forever against a dropped camera.
+/// from them (ADR 0016: <see cref="GuideCameraCustody"/>). A camera the guider lost is waited for, and the loop goes on
+/// by itself once it is back (#1871); any other run of failed captures ends the loop in <c>error</c> rather than spinning
+/// forever.
 /// </summary>
 public sealed partial class GuideFocusService : IGuideFocusService, IDisposable {
 
@@ -130,9 +139,13 @@ public sealed partial class GuideFocusService : IGuideFocusService, IDisposable 
 
     /// <summary>Seeing FWHM assumed for the expected-HFR target; a typical backyard night.</summary>
     internal const double AssumedSeeingArcsec = 3.0;
-    /// <summary>What the §59 detector reads for a star smaller than a pixel: the HFR floor on an
-    /// undersampled guide camera (0.76 px measured on a 6.4"/px guide scope, 2026-10-03).</summary>
-    internal const double DetectorHfrFloorPx = 0.7;
+    /// <summary>What the §59 detector reads for a sharp star on an undersampled guide camera: the median HFR
+    /// of the <see cref="HfrStarCount"/> brightest stars. stellavita 6.45″/px guide scope, 2026-12-18: hand-focused
+    /// sharp 1.07–1.22 px (FWHM 1.7 px); 1.31 px (FWHM 2.1) was already soft — PHD2's assistant flagged its
+    /// focus — and 1.88 px was well out. Target = floor × <see cref="TargetTolerance"/> = 1.30 px: sharp passes,
+    /// soft does not. The 0.7 px floor measured on 2026-10-03 predates the brightest-twelve readout; its 0.91 px
+    /// target was never met, so the loop never ended.</summary>
+    internal const double DetectorHfrFloorPx = 1.0;
     /// <summary>Stars used for the per-frame HFR: the brightest few persist frame to frame, so the
     /// readout no longer jumps when faint stars flicker across the detection threshold.</summary>
     internal const int HfrStarCount = 12;
@@ -365,6 +378,12 @@ public sealed partial class GuideFocusService : IGuideFocusService, IDisposable 
                     throw;
                 } catch (Exception ex) {
                     LogFrameFailed(ex);
+                    if (guider is not null && await GuideCameraLoss.WaitOutAsync(_guider, guider, claim, whileWaiting: null, ct).ConfigureAwait(false)) {
+                        lock (_gate) {
+                            _consecutiveFailures = 0;
+                        }
+                        continue;
+                    }
                     if (RecordFailure(ex.Message) >= MaxConsecutiveFailures) {
                         lock (_gate) {
                             _state = "error";

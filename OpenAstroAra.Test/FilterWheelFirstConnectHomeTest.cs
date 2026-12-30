@@ -14,7 +14,7 @@
 
 using NUnit.Framework;
 using OpenAstroAra.Core.Model.Equipment;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
 using System;
@@ -90,12 +90,7 @@ namespace OpenAstroAra.Test {
 
             private async Task LoopAsync() {
                 while (!_cts.IsCancellationRequested) {
-                    HttpListenerContext ctx;
-                    try {
-                        ctx = await _listener.GetContextAsync().ConfigureAwait(false);
-                    } catch (HttpListenerException) {
-                        return;
-                    } catch (ObjectDisposedException) {
+                    if (await OpenAstroAra.TestHarness.Net.LoopbackListener.AcceptAsync(_listener, _cts.Token).ConfigureAwait(false) is not { } ctx) {
                         return;
                     }
                     var leaf = ctx.Request.Url!.AbsolutePath.TrimEnd('/');
@@ -150,7 +145,6 @@ namespace OpenAstroAra.Test {
 
             public async ValueTask DisposeAsync() {
                 await _cts.CancelAsync().ConfigureAwait(false);
-                try { _listener.Stop(); } catch (ObjectDisposedException) { }
                 OpenAstroAra.TestHarness.Net.LoopbackListener.Close(_listener);
                 try {
                     await _loop.ConfigureAwait(false);
@@ -303,8 +297,8 @@ namespace OpenAstroAra.Test {
             using var svc = new FilterWheelService() { RefreshPeriod = Tick, SlotsWaitBudget = Ticks(10) };
             await ConnectAsync(svc, stub);
             await WaitForSlotsAsync(svc);
-            var result = await ((IFilterWheelMediator)svc).ChangeFilter(new FilterInfo("G", 0, 2), progress: null, CancellationToken.None);
-            Assert.That(result.Position, Is.EqualTo(2), "the sequence's change is confirmed on the requested slot");
+            await svc.ChangeFilter(new FilterInfo("G", 0, 2), progress: null, CancellationToken.None);
+            Assert.That(svc.GetReading().Filter?.Position, Is.EqualTo(2), "the sequence's change is confirmed on the requested slot");
             Assert.That(stub.PositionWrites.TryDequeue(out var first) && first == 2, Is.True);
             await Task.Delay(Ticks(10));
             Assert.That(stub.PositionWrites, Is.Empty, "the first-connect home never lands on top of a sequence's filter");
@@ -342,8 +336,8 @@ namespace OpenAstroAra.Test {
             stub.NamesWithheldForReads = 3;
             using var svc = new FilterWheelService() { RefreshPeriod = Tick, SlotsWaitBudget = Ticks(200) };
             await ConnectAsync(svc, stub);
-            var result = await ((IFilterWheelMediator)svc).ChangeFilter(new FilterInfo("G", 0, 2), progress: null, CancellationToken.None);
-            Assert.That(result.Position, Is.EqualTo(2), "the change waited for the slot list and was honoured");
+            await svc.ChangeFilter(new FilterInfo("G", 0, 2), progress: null, CancellationToken.None);
+            Assert.That(svc.GetReading().Filter?.Position, Is.EqualTo(2), "the change waited for the slot list and was honoured");
             await Task.Delay(Ticks(10));
             var writes = stub.PositionWrites.ToArray();
             Assert.That(writes, Does.Contain(2));
@@ -354,10 +348,10 @@ namespace OpenAstroAra.Test {
 
         [Test]
         [Category("bench")]
-        public async Task A_sequence_SwitchFilter_retires_the_home_even_when_the_change_itself_is_skipped() {
+        public async Task A_sequence_SwitchFilter_retires_the_home_even_when_the_change_itself_is_refused() {
             // #1079 — the retire happens before the slot-list wait and whether or not the change
             // goes ahead: the wheel is mid-rotation at connect (home pending, undecided) and the
-            // slot list never arrives, so ChangeFilter waits out its budget and skips the change;
+            // slot list never arrives, so ChangeFilter waits out its budget and refuses the change;
             // once the wheel then reports a position, the pending home must NOT fire. Restore the
             // old post-validation retire and the wheel is pulled to 0 behind the sequence.
             await using var stub = StubWheel.Start(position: -1);
@@ -365,13 +359,13 @@ namespace OpenAstroAra.Test {
             using var svc = new FilterWheelService() { RefreshPeriod = Tick, SlotsWaitBudget = Ticks(10) };
             await ConnectAsync(svc, stub);
             var started = DateTime.UtcNow;
-            var result = await ((IFilterWheelMediator)svc).ChangeFilter(new FilterInfo("G", 0, 2), progress: null, CancellationToken.None);
-            Assert.That(result.Position, Is.EqualTo(2), "a skipped change hands back the requested filter");
+            await Assert.ThrowsAsync<OpenAstroAra.Sequencer.Connections.EquipmentRefusedException>(() =>
+                svc.ChangeFilter(new FilterInfo("G", 0, 2), progress: null, CancellationToken.None));
             Assert.That(DateTime.UtcNow - started, Is.GreaterThan(Ticks(8)).And.LessThan(Ticks(30)), "the slot wait is bounded by SlotsWaitBudget (the 6 s default would miss the ceiling)");
             Assert.That(stub.PositionWrites, Is.Empty, "no slot list → nothing is written to the wheel");
             // The wheel now reports a known, off-0 position: a still-pending home would fire here.
             stub.Position = 3;
-            Assert.That(await WaitForWriteAsync(stub, Ticks(10)), Is.False, "the sequence's SwitchFilter retired the home even though its own change was skipped");
+            Assert.That(await WaitForWriteAsync(stub, Ticks(10)), Is.False, "the sequence's SwitchFilter retired the home even though its own change was refused");
             await DisconnectAsync(svc);
         }
 

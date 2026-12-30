@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lat_lng_to_timezone/lat_lng_to_timezone.dart' as tz_map;
 
@@ -85,10 +85,7 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
       if (result.success) {
         if (!_siteUnchangedSince(before)) {
           if (mounted) {
-            setState(() => _gpsStatus =
-                'A location was found, but you edited the site fields while it '
-                'was being looked up — not overwritten. Press Fill from GPS '
-                'again to apply it.');
+            setState(() => _gpsStatus = context.l10n.wizardBasicsGpsEdited);
           }
           return;
         }
@@ -96,7 +93,8 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           result.lat,
           result.lng,
           result.alt,
-          'Filled from ${result.sourceLabel}. Press Save to persist.',
+          '${context.l10n.wizardBasicsGpsFilled(result.sourceLabel)} '
+          '${context.l10n.gpsFillSave}',
         );
       } else {
         setState(() => _gpsStatus = result.message);
@@ -165,10 +163,9 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
     final section = ref.watch(siteSettingsProvider);
     final s = section.canSave ? section.value : null;
     final n = ref.read(siteSettingsProvider.notifier);
-    // A field's canonical text only; a reset mid-edit reads the plain
-    // values, and no save can send them (the section is not loaded).
-    SiteSettings now() =>
-        ref.read(siteSettingsProvider).value ?? const SiteSettings();
+    // A field's canonical text only; a reset mid-edit reads the values this
+    // build showed, and no save can send them (the section is not loaded).
+    SiteSettings? now() => ref.read(siteSettingsProvider).value;
 
     return ListView(
       padding: const EdgeInsets.all(24),
@@ -198,7 +195,7 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
                         child: AdaptiveProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.gps_fixed, size: 18),
-                label: const Text('Fill from GPS'),
+                label: Text(context.l10n.wizardBasicsFillGps),
               ),
               if (_gpsStatus != null)
                 Padding(
@@ -215,7 +212,7 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           label: 'Site name',
           helpKey: 'safety.site.site_name',
           currentValue: s.siteName,
-          getCanonical: () => now().siteName,
+          getCanonical: () => (now() ?? s).siteName,
           parse: n.setSiteName,
         ),
         EditableNumberRow(
@@ -224,9 +221,9 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           key: ValueKey('site-gps-lat-$_gpsFill'),
           currentValue: s.latitudeDeg.toString(),
           getCanonical: () =>
-              now().latitudeDeg.toString(),
+              (now() ?? s).latitudeDeg.toString(),
           parse: (str) {
-            final v = double.tryParse(str);
+            final v = context.l10n.readNumber(str);
             if (v != null) {
               n.setLatitudeDeg(v);
               _deriveTimezoneFromCoords();
@@ -239,9 +236,9 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           key: ValueKey('site-gps-lng-$_gpsFill'),
           currentValue: s.longitudeDeg.toString(),
           getCanonical: () =>
-              now().longitudeDeg.toString(),
+              (now() ?? s).longitudeDeg.toString(),
           parse: (str) {
-            final v = double.tryParse(str);
+            final v = context.l10n.readNumber(str);
             if (v != null) {
               n.setLongitudeDeg(v);
               _deriveTimezoneFromCoords();
@@ -254,9 +251,9 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           key: ValueKey('site-gps-alt-$_gpsFill'),
           currentValue: s.elevationM.toString(),
           getCanonical: () =>
-              now().elevationM.toString(),
+              (now() ?? s).elevationM.toString(),
           parse: (str) {
-            final v = double.tryParse(str);
+            final v = context.l10n.readNumber(str, thousands: true);
             if (v != null) n.setElevationM(v);
           },
         ),
@@ -265,7 +262,7 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           helpKey: 'safety.site.time_zone',
           key: ValueKey('site-gps-tz-$_gpsFill'),
           currentValue: s.timeZone,
-          getCanonical: () => now().timeZone,
+          getCanonical: () => (now() ?? s).timeZone,
           parse: (v) {
             _tzUserEdited = true; // pin: lat/lng edits stop overwriting it
             n.setTimeZone(v);
@@ -319,10 +316,10 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
             label: 'Default horizon altitude (°)',
             helpKey: 'safety.site.default_horizon_altitude_deg',
             currentValue: s.defaultHorizonAltitudeDeg.toString(),
-            getCanonical: () => now().defaultHorizonAltitudeDeg
+            getCanonical: () => (now() ?? s).defaultHorizonAltitudeDeg
                 .toString(),
             parse: (str) {
-              final v = double.tryParse(str);
+              final v = context.l10n.readNumber(str);
               if (v != null) n.setDefaultHorizonAltitudeDeg(v);
             },
           ),
@@ -340,9 +337,9 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           helpKey: 'safety.site.typical_seeing_arcsec',
           currentValue: s.typicalSeeingArcsec.toString(),
           getCanonical: () =>
-              now().typicalSeeingArcsec.toString(),
+              (now() ?? s).typicalSeeingArcsec.toString(),
           parse: (str) {
-            final v = double.tryParse(str);
+            final v = context.l10n.readNumber(str);
             if (v != null) n.setTypicalSeeingArcsec(v);
           },
         ),
@@ -364,9 +361,9 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           helpKey: 'safety.site.soft_warning_altitude_deg',
           currentValue: s.softWarningAltitudeDeg.toString(),
           getCanonical: () =>
-              now().softWarningAltitudeDeg.toString(),
+              (now() ?? s).softWarningAltitudeDeg.toString(),
           parse: (str) {
-            final v = double.tryParse(str);
+            final v = context.l10n.readNumber(str);
             if (v != null) n.setSoftWarningAltitudeDeg(v);
           },
         ),
@@ -377,7 +374,7 @@ class _SafetySitePanelState extends ConsumerState<SafetySitePanel>
           helpKey: 'safety.site.max_sequence_runtime_min',
           currentValue: s.maxSequenceRuntimeMin.toString(),
           getCanonical: () =>
-              now().maxSequenceRuntimeMin.toString(),
+              (now() ?? s).maxSequenceRuntimeMin.toString(),
           parse: (str) {
             final v = int.tryParse(str);
             if (v != null) n.setMaxSequenceRuntimeMin(v);
@@ -449,7 +446,7 @@ class _CustomHorizonEditor extends ConsumerWidget {
                       .azimuthDeg
                       .toString(),
                   parse: (str) {
-                    final v = double.tryParse(str);
+                    final v = context.l10n.readNumber(str);
                     if (v != null) n.updateAt(i, azimuthDeg: v);
                   },
                 ),
@@ -465,7 +462,7 @@ class _CustomHorizonEditor extends ConsumerWidget {
                       .altitudeDeg
                       .toString(),
                   parse: (str) {
-                    final v = double.tryParse(str);
+                    final v = context.l10n.readNumber(str);
                     if (v != null) n.updateAt(i, altitudeDeg: v);
                   },
                 ),
@@ -540,7 +537,7 @@ class _SkyBrightnessRows extends ConsumerWidget {
             getCanonical: () =>
                 ref.read(siteSettingsProvider).value?.sqmMagPerArcsec2.toString() ?? '',
             parse: (str) {
-              final v = double.tryParse(str);
+              final v = context.l10n.readNumber(str);
               if (v != null) n.setSkySqm(v);
             },
           ),

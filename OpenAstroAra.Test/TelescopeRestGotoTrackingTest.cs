@@ -18,8 +18,8 @@ using NUnit.Framework;
 using OpenAstroAra.Astrometry;
 using OpenAstroAra.Core.Enums;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Equipment.MyGuider;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
 using OpenAstroAra.TestHarness.Alpaca;
@@ -55,6 +55,7 @@ namespace OpenAstroAra.Test {
             : path.EndsWith("/tracking", StringComparison.Ordinal) ? (tracking ? "true" : "false")
             : path.EndsWith("/atpark", StringComparison.Ordinal) ? "false"
             : path.EndsWith("/athome", StringComparison.Ordinal) ? "false"
+            : path.EndsWith("/equatorialsystem", StringComparison.Ordinal) ? "1" // JNOW: a GoTo to a mount that does not say is declined (#2367)
             : path.EndsWith("/rightascension", StringComparison.Ordinal) ? "6.0"
             : path.EndsWith("/declination", StringComparison.Ordinal) ? "6.0"
             : null;
@@ -82,7 +83,7 @@ namespace OpenAstroAra.Test {
 
         private static bool TrackingOn(string body) => body.Contains("Tracking=True", StringComparison.OrdinalIgnoreCase);
 
-        private static async Task<TelescopeService> ConnectedAsync(ScriptedAlpacaDevice box, WarningLog? log = null, Func<IGuiderMediator?>? guider = null) {
+        private static async Task<TelescopeService> ConnectedAsync(ScriptedAlpacaDevice box, WarningLog? log = null, Func<IGuiderPort?>? guider = null) {
             var svc = new TelescopeService(logger: log, guiderResolver: guider);
             await svc.ConnectAsync(new ConnectRequestDto(Device(box)), null, CancellationToken.None);
             await WaitForAsync(() => svc.GetAsync(CancellationToken.None).Result?.State == EquipmentConnectionState.Connected, "never connected");
@@ -147,9 +148,9 @@ namespace OpenAstroAra.Test {
             await using var box = ScriptedAlpacaDevice.Start(Mount(tracking: false));
             var stopAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var stopDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var guider = new Mock<IGuiderMediator>();
-            guider.Setup(g => g.GetInfo()).Returns(new GuiderInfo { Connected = true });
-            guider.Setup(g => g.StopGuiding(It.IsAny<CancellationToken>())).Returns(() => {
+            var guider = new Mock<IGuiderPort>();
+            guider.SetupStatus(() => new GuiderStatus(true));
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>())).Returns(() => {
                 stopAsked.TrySetResult();
                 return stopDone.Task;
             });
@@ -166,6 +167,37 @@ namespace OpenAstroAra.Test {
                 Assert.That(PutIndex(box, "abortslew"), Is.GreaterThanOrEqualTo(0), "the stop reached the mount");
                 Assert.That(PutIndex(box, GotoVerb), Is.EqualTo(-1), "the goto never reaches the mount after the stop");
                 Assert.That(PutIndex(box, "tracking"), Is.EqualTo(-1), "tracking is not turned back on after the stop");
+            });
+        }
+
+        // #1901 — such a GoTo is not read as a slew yet, so the shutdown sends no AbortSlew: it counts its stop all the same.
+        [Test]
+        public async Task A_goto_on_its_way_when_the_shutdown_stops_the_mount_is_dropped() {
+            var log = new WarningLog();
+            await using var box = ScriptedAlpacaDevice.Start(Mount(tracking: false));
+            var stopAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stopDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var guider = new Mock<IGuiderPort>();
+            guider.SetupStatus(() => new GuiderStatus(true));
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>())).Returns(() => {
+                stopAsked.TrySetResult();
+                return stopDone.Task;
+            });
+            using var svc = await ConnectedAsync(box, log, () => guider.Object);
+            svc.StopGuidingBeforeMoveTimeout = TimeSpan.FromSeconds(30); // the GoTo waits until the test lets it go
+            var ladder = new ShutdownLadder(telescope: svc) { TrackingOffTimeout = TimeSpan.FromMilliseconds(50) };
+
+            var slew = svc.SlewAsync(new SlewRequestDto(6.0, 6.0), idempotencyKey: null, CancellationToken.None);
+            await stopAsked.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await ladder.StopTrackingAsync(CancellationToken.None);
+            stopDone.SetResult(true);
+            await slew;
+
+            await WaitForAsync(() => PutIndex(box, GotoVerb) >= 0 || log.Messages.Any(m => m.Contains("dropped", StringComparison.Ordinal)), "the goto neither went out nor was dropped");
+            Assert.Multiple(() => {
+                Assert.That(PutIndex(box, GotoVerb), Is.EqualTo(-1), "the goto never reaches the mount after the stop");
+                Assert.That(PutIndex(box, "tracking", TrackingOn), Is.EqualTo(-1), "tracking is not turned back on after the stop");
+                Assert.That(PutIndex(box, "abortslew"), Is.EqualTo(-1), "the mount read as standing still");
             });
         }
 
@@ -211,9 +243,9 @@ namespace OpenAstroAra.Test {
             await using var box = ScriptedAlpacaDevice.Start(Mount(tracking: false));
             var stopAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var stopDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var guider = new Mock<IGuiderMediator>();
-            guider.Setup(g => g.GetInfo()).Returns(new GuiderInfo { Connected = true });
-            guider.Setup(g => g.StopGuiding(It.IsAny<CancellationToken>())).Returns(() => {
+            var guider = new Mock<IGuiderPort>();
+            guider.SetupStatus(() => new GuiderStatus(true));
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>())).Returns(() => {
                 stopAsked.TrySetResult();
                 return stopDone.Task;
             });
@@ -243,9 +275,9 @@ namespace OpenAstroAra.Test {
             var asked = 0;
             var bothAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var stopDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var guider = new Mock<IGuiderMediator>();
-            guider.Setup(g => g.GetInfo()).Returns(new GuiderInfo { Connected = true });
-            guider.Setup(g => g.StopGuiding(It.IsAny<CancellationToken>())).Returns(() => {
+            var guider = new Mock<IGuiderPort>();
+            guider.SetupStatus(() => new GuiderStatus(true));
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>())).Returns(() => {
                 if (Interlocked.Increment(ref asked) == 2) {
                     bothAsked.TrySetResult();
                 }
@@ -283,9 +315,9 @@ namespace OpenAstroAra.Test {
             await using var box = ScriptedAlpacaDevice.Start(Mount(tracking: false));
             var stopAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var stopDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var guider = new Mock<IGuiderMediator>();
-            guider.Setup(g => g.GetInfo()).Returns(new GuiderInfo { Connected = true });
-            guider.Setup(g => g.StopGuiding(It.IsAny<CancellationToken>())).Returns(() => {
+            var guider = new Mock<IGuiderPort>();
+            guider.SetupStatus(() => new GuiderStatus(true));
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>())).Returns(() => {
                 stopAsked.TrySetResult();
                 return stopDone.Task;
             });
@@ -334,14 +366,13 @@ namespace OpenAstroAra.Test {
 
         [TestCase("park")]
         [TestCase("findhome")]
-        public async Task A_park_or_find_home_after_a_raced_GoTo_is_not_aborted_by_it(string later) {
+        public async Task A_GoTo_that_only_a_park_or_find_home_overtook_is_not_aborted(string later) {
             var log = new WarningLog();
             TelescopeService? svc = null;
             await using var box = ScriptedAlpacaDevice.Start(Mount(tracking: true), putResponder: path => {
                 if (path.EndsWith("/" + GotoVerb, StringComparison.Ordinal)) {
                     Thread.Sleep(200); // the PUT on the wire
-                    svc!.FenceMotion("user_request"); // a Stop Mount, then a park or Find Home before the PUT returns
-                    svc.FenceMotion(later);
+                    svc!.FenceMotion(later); // nobody asked for a stop: the GoTo may run until the park takes over
                 }
                 return null;
             });
@@ -407,7 +438,7 @@ namespace OpenAstroAra.Test {
             await WaitForAsync(() => box.Puts.Count(p => p.Path.EndsWith("/" + GotoVerb, StringComparison.Ordinal)) >= 2, "GoTo B never reached the mount");
             Assert.Multiple(() => {
                 Assert.That(PutIndex(box, "abortslew"), Is.LessThan(0), "the raced GoTo's second abort would stop GoTo B");
-                Assert.That(log.Messages, Has.None.Contains("the mount was aborted again"));
+                Assert.That(log.Messages, Has.None.Contains("the mount is aborted again"));
             });
         }
 
@@ -451,9 +482,9 @@ namespace OpenAstroAra.Test {
             var gotos = 0;
             var guiderStops = 0;
             var stopDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var guider = new Mock<IGuiderMediator>();
-            guider.Setup(g => g.GetInfo()).Returns(new GuiderInfo { Connected = true });
-            guider.Setup(g => g.StopGuiding(It.IsAny<CancellationToken>()))
+            var guider = new Mock<IGuiderPort>();
+            guider.SetupStatus(() => new GuiderStatus(true));
+            guider.Setup(g => g.StopGuidingAsync(It.IsAny<CancellationToken>()))
                 .Returns(() => Interlocked.Increment(ref guiderStops) == 1 ? Task.FromResult(true) : stopDone.Task); // A's; B's waits
             await using var box = ScriptedAlpacaDevice.Start(Mount(tracking: true), putResponder: path => {
                 if (path.EndsWith("/" + GotoVerb, StringComparison.Ordinal) && Interlocked.Increment(ref gotos) == 1) {
@@ -493,7 +524,7 @@ namespace OpenAstroAra.Test {
                         svc!.FenceMotion("user_request"); // a Stop Mount
                         // The sequencer's slew goes out before A's PUT returns: everything it reads first is cached, so it
                         // reaches its send synchronously; its PUT follows A's.
-                        slewB = svc.SlewToCoordinatesAsync(new Coordinates(Angle.ByHours(6.0), Angle.ByDegree(6.0), Epoch.J2000), CancellationToken.None);
+                        slewB = svc.SlewToCoordinatesAsync(new Coordinates(Angle.ByHours(6.0), Angle.ByDegree(6.0), Epoch.J2000), MoveAsker.Session, CancellationToken.None);
                     }
                     return null;
                 });
@@ -508,7 +539,7 @@ namespace OpenAstroAra.Test {
             Assert.That(await slewB!.WaitAsync(TimeSpan.FromSeconds(15)), Is.True, "the sequencer slew arrives");
             Assert.Multiple(() => {
                 Assert.That(PutIndex(box, "abortslew"), Is.LessThan(0), "the raced GoTo's second abort would stop the sequencer slew");
-                Assert.That(log.Messages, Has.None.Contains("the mount was aborted again"));
+                Assert.That(log.Messages, Has.None.Contains("the mount is aborted again"));
             });
         }
 
@@ -525,13 +556,13 @@ namespace OpenAstroAra.Test {
             private int _gotos;
             private int _holding;
 
-            public static async Task<HeldChecksRace> StartAsync(Func<TelescopeService, Task<bool>> startB, bool systemReads = true) {
+            public static async Task<HeldChecksRace> StartAsync(Func<TelescopeService, Task<bool>> startB) {
                 var race = new HeldChecksRace();
                 var mount = Mount(tracking: true);
                 race.Box = ScriptedAlpacaDevice.Start(
                     path => {
                         if (path.EndsWith("/equatorialsystem", StringComparison.Ordinal)) {
-                            return systemReads ? "1" : ScriptedAlpacaDevice.Error("EquatorialSystem unreadable"); // "1" = JNOW
+                            return "1"; // JNOW
                         }
                         if (path.EndsWith("/declination", StringComparison.Ordinal) && Volatile.Read(ref race._holding) == 1) {
                             race.Gate.Wait(TimeSpan.FromSeconds(15)); // B's position read, held until A has decided
@@ -549,7 +580,7 @@ namespace OpenAstroAra.Test {
                         return null;
                     });
                 race.Log.OnWarning = message => {
-                    if (!message.Contains("the mount was aborted again", StringComparison.Ordinal)) {
+                    if (!message.Contains("the mount is aborted again", StringComparison.Ordinal)) {
                         return;
                     }
                     // A has decided to abort again and is about to send it: B's read answers now, and B is given time to
@@ -581,6 +612,7 @@ namespace OpenAstroAra.Test {
         }
 
         private static readonly Coordinates SlewBTarget = new(Angle.ByHours(6.0), Angle.ByDegree(6.0), Epoch.JNOW);
+        private static readonly Coordinates PastThePole = new(Angle.ByHours(6.0), Angle.ByDegree(95.0), Epoch.JNOW);
 
         // #2066 — the raced GoTo's second abort, and B's PUT after it: A's abort lies between A's GoTo and B's, and A said it
         // aborted the mount again (not that it kept the abort back for B).
@@ -590,7 +622,7 @@ namespace OpenAstroAra.Test {
             var abort = PutIndex(box, "abortslew");
             Assert.Multiple(() => {
                 Assert.That(gotos, Has.Length.EqualTo(2), "both GoTos reached the mount");
-                Assert.That(log.Messages, Has.Some.Contains("the mount was aborted again"), "the raced GoTo was aborted again at once");
+                Assert.That(log.Messages, Has.Some.Contains("the mount is aborted again"), "the raced GoTo was aborted again at once");
                 Assert.That(abort, Is.GreaterThan(gotos[0]), "the abort follows the raced GoTo");
                 Assert.That(abort, Is.LessThan(gotos.Length > 1 ? gotos[1] : int.MaxValue), "the newer move's PUT waits for the abort");
             });
@@ -601,7 +633,7 @@ namespace OpenAstroAra.Test {
         // wait about 10 s). B's PUT waits for that abort, so the abort cannot stop B.
         [Test]
         public async Task A_sequencer_slew_still_in_its_checks_is_not_aborted_by_the_raced_GoTo() {
-            await using var race = await HeldChecksRace.StartAsync(svc => svc.SlewToCoordinatesAsync(SlewBTarget, CancellationToken.None));
+            await using var race = await HeldChecksRace.StartAsync(svc => svc.SlewToCoordinatesAsync(SlewBTarget, MoveAsker.Session, CancellationToken.None));
 
             var slewB = await race.RunAsync();
 
@@ -640,12 +672,12 @@ namespace OpenAstroAra.Test {
                     return null;
                 });
             log.OnWarning = message => {
-                if (!message.Contains("the mount was aborted again", StringComparison.Ordinal)) {
+                if (!message.Contains("the mount is aborted again", StringComparison.Ordinal)) {
                     return;
                 }
                 // A has decided to abort again and is about to send it: B starts now, and is given time to reach the mount
                 // first if nothing holds it back.
-                slewB = Task.Run(() => svc!.SlewToCoordinatesAsync(SlewBTarget, CancellationToken.None));
+                slewB = Task.Run(() => svc!.SlewToCoordinatesAsync(SlewBTarget, MoveAsker.Session, CancellationToken.None));
                 SpinWait.SpinUntil(() => box.Puts.Count(p => p.Path.EndsWith("/" + GotoVerb, StringComparison.Ordinal)) >= 2, TimeSpan.FromSeconds(1));
             };
             svc = await ConnectedAsync(box, log);
@@ -718,16 +750,16 @@ namespace OpenAstroAra.Test {
             }
         }
 
-        // #2066 — the sequencer slew A's second abort was kept back for is then refused by its own checks (the mount's
-        // coordinate system cannot be read): it moves nothing, so the abort A kept back goes out, or the mount slews to A after
-        // the user's stop.
+        // #2066 — the sequencer slew A's second abort was kept back for is then refused by its own checks (its target is past
+        // the pole; the mount's frame is known by then, since GoTo A needs it too, #2367): it moves nothing, so the abort A
+        // kept back goes out, or the mount slews to A after the user's stop.
         [Test]
         public async Task A_sequencer_slew_its_checks_refuse_still_leaves_the_raced_GoTo_aborted() {
-            await using var race = await HeldChecksRace.StartAsync(svc => svc.SlewToCoordinatesAsync(SlewBTarget, CancellationToken.None), systemReads: false);
+            await using var race = await HeldChecksRace.StartAsync(svc => svc.SlewToCoordinatesAsync(PastThePole, MoveAsker.Session, CancellationToken.None));
 
             var slewB = await race.RunAsync();
 
-            await Assert.ThrowsAsync<SequenceEntityFailedException>(() => slewB.WaitAsync(TimeSpan.FromSeconds(15)), "the unknown system refuses the slew");
+            await Assert.ThrowsAsync<SequenceEntityFailedException>(() => slewB.WaitAsync(TimeSpan.FromSeconds(15)), "the target refuses the slew");
             await WaitForAsync(() => PutIndex(race.Box, "abortslew") >= 0, "the raced GoTo was left slewing after the sequencer slew was refused");
             Assert.Multiple(() => {
                 Assert.That(PutIndex(race.Box, "abortslew"), Is.GreaterThan(PutIndex(race.Box, GotoVerb)), "the abort follows the GoTo");
@@ -756,8 +788,8 @@ namespace OpenAstroAra.Test {
                         svc!.FenceMotion("user_request"); // a Stop Mount
                         // The pose check is cached, so the move reaches its send synchronously; its PUT follows A's.
                         moveB = move == "park"
-                            ? svc.ParkTelescope(new Progress<ApplicationStatus>(), CancellationToken.None)
-                            : svc.FindHome(new Progress<ApplicationStatus>(), CancellationToken.None);
+                            ? svc.ParkTelescope(new Progress<ApplicationStatus>(), MoveAsker.Session, CancellationToken.None)
+                            : svc.FindHome(new Progress<ApplicationStatus>(), MoveAsker.Session, CancellationToken.None);
                     } else if (path.EndsWith("/" + move, StringComparison.Ordinal)) {
                         Volatile.Write(ref arrived, 1);
                     }
@@ -772,7 +804,7 @@ namespace OpenAstroAra.Test {
             Assert.That(await moveB!.WaitAsync(TimeSpan.FromSeconds(15)), Is.True, "the sequencer " + move + " arrives");
             Assert.Multiple(() => {
                 Assert.That(PutIndex(box, "abortslew"), Is.LessThan(0), "the raced GoTo's second abort would stop the sequencer " + move);
-                Assert.That(log.Messages, Has.None.Contains("the mount was aborted again"));
+                Assert.That(log.Messages, Has.None.Contains("the mount is aborted again"));
             });
         }
 
@@ -793,9 +825,11 @@ namespace OpenAstroAra.Test {
                     var now = svc.PoseClock.GetUtcNow() + MountPoseTrust.QuietWindow;
                     svc.PoseTrust.Observe(atHome: false, slewing: false, decDeg: 6.0, now);
                     svc.PoseTrust.Observe(atHome: false, slewing: false, decDeg: 20.0, now + MountPoseTrust.QuietWindow + TimeSpan.FromSeconds(1));
+                    // #2173 — seen again on a later reading: one reading alone never flags.
+                    svc.PoseTrust.Observe(atHome: false, slewing: false, decDeg: 20.0, now + MountPoseTrust.QuietWindow + TimeSpan.FromSeconds(1) + MountPoseTrust.ConfirmGap);
                     // The refused park stops tracking first; that PUT queues behind A's, so the refusal settles the park
                     // after A's PUT returned and kept its second abort back for it.
-                    parkB = svc.ParkTelescope(new Progress<ApplicationStatus>(), CancellationToken.None);
+                    parkB = svc.ParkTelescope(new Progress<ApplicationStatus>(), MoveAsker.Session, CancellationToken.None);
                 } else if (path.EndsWith("/tracking", StringComparison.Ordinal)) {
                     Thread.Sleep(300); // the tracking-off write on the wire while A's return is handled
                 }

@@ -41,7 +41,7 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public async Task Connect_reaches_connected_then_disconnect_returns_to_disconnected() {
-            var device = await DiscoverSafetyMonitorAsync().ConfigureAwait(false);
+            var device = await DiscoverAsync().ConfigureAwait(false);
             Assert.That(device, Is.Not.Null, "no SafetyMonitor was discovered from the running OmniSim");
 
             using var svc = new SafetyMonitorService();
@@ -60,13 +60,10 @@ namespace OpenAstroAra.Test {
             // Safe is whatever the sim is configured to report; we only assert the live read
             // produced a DTO without faulting (it did, since State is Connected not Error).
 
-            // §32.4 — the same singleton serves the Sequencer's mediator GetInfo() from the cache
-            // the background loop maintains. While Connected it must report Connected with the
-            // device identity (IsSafe is whatever the sim reports).
-            var info = ((OpenAstroAra.Equipment.Interfaces.Mediator.ISafetyMonitorMediator)svc).GetInfo();
-            Assert.That(info.Connected, Is.True, "mediator GetInfo() should report Connected while connected");
-            Assert.That(info.DeviceId, Is.EqualTo(connected.DeviceId),
-                "mediator GetInfo() and REST GetAsync() must agree on the device identity");
+            // §32.4 — the same singleton serves the Sequencer's reading from the cache the background
+            // loop maintains (safe or unsafe is whatever the sim reports).
+            Assert.That(svc.GetReading(), Is.Not.EqualTo(OpenAstroAra.Sequencer.Connections.SafetyReading.NotConnected),
+                "the Sequencer reads a connected monitor while the REST service does");
 
             // Idempotency (§60.5): connecting again to the same device while Connected is a no-op
             // accept — it must not tear the connection down or bounce it through Connecting.
@@ -82,19 +79,6 @@ namespace OpenAstroAra.Test {
             Assert.That(disconnected, Is.Not.Null);
             Assert.That(disconnected!.State, Is.EqualTo(EquipmentConnectionState.Disconnected),
                 "the device should return to Disconnected after DisconnectAsync");
-        }
-
-        private static async Task<DiscoveredDeviceDto?> DiscoverSafetyMonitorAsync() {
-            var discovery = new AlpacaEquipmentDiscoveryService();
-            for (var attempt = 1; attempt <= MaxDiscoveryAttempts; attempt++) {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var found = await discovery.DiscoverAsync(DeviceType.SafetyMonitor, forceRefresh: true, cts.Token).ConfigureAwait(false);
-                if (found.Count > 0) {
-                    return found[0];
-                }
-                await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
-            }
-            return null;
         }
 
         // Polls GetAsync (~10s budget) until the connection state satisfies the predicate.

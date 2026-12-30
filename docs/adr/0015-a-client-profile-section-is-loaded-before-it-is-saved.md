@@ -1,6 +1,6 @@
 # A client profile section is loaded before it is saved
 
-Status: proposed
+Status: accepted
 
 ## Context
 
@@ -8,15 +8,15 @@ The client keeps each profile section in a notifier that starts from hard-coded 
 
 ## Decision
 
-We decided (2026-11-12, [#1807](https://github.com/open-astro/openastro-ara/issues/1807)) that a profile section in the client is one module that knows where its values came from: nowhere, the offline cache or the rig. Only a section loaded from the rig can be saved. On Save the module retries the load once and, if that fails, refuses and writes nothing. The client holds no defaults for a section the rig owns: the daemon's normalizer is the one owner (ADR 0012), and a section that is not loaded shows that state. A change of rig or of active profile returns every section to not loaded, in one place. The daemon returns a hash of the section as an `ETag` and checks `If-Match`; the hash is derived, so nothing new is stored. On a mismatch the app writes nothing, keeps the person's edits on screen and offers a reload; it does not merge. The module does not track unsaved edits. Storage pilots it, with the version check added to its one endpoint by hand; the other sections follow once ADR 0012's section table exists, then Simple Mode's writes, and the daemon then refuses a section write that carries no version.
+We decided (2026-11-12, [#1807](https://github.com/open-astro/openastro-ara/issues/1807)) that a profile section in the client is one module that knows where its values came from: nowhere, the offline cache or the rig. Only a section loaded from the rig can be saved. On Save the module retries the load once and, if that fails, refuses and writes nothing. The client holds no defaults for a section the rig owns: the daemon's normalizer is the one owner (ADR 0012), and a section that is not loaded shows that state. A change of rig or of active profile returns every section to not loaded, in one place. The daemon returns a hash of the section as an `ETag` and checks `If-Match`; the hash is derived, so nothing new is stored. On a mismatch the app writes nothing, keeps the person's edits on screen and offers a reload; it does not merge. The module does not track unsaved edits. Amended 2026-12-16 (record 0027): the module answers whether the shown value differs from the rig's copy it already holds, so a panel that opens again keeps edits not saved yet and the app can ask before they are lost; no setter tracks anything. Storage pilots it, with the version check added to its one endpoint by hand; the other sections follow once ADR 0012's section table exists, then Simple Mode's writes, and the daemon then refuses a section write that carries no version.
 
 ## Rules
 
-1. A section is saved only after it was loaded from the rig; a failed load is retried once and then the save is refused with nothing written. Scope: `client/openastroara_client/lib/state/settings/*.dart`, `client/openastroara_client/lib/screens/settings/panels/*.dart`. Checked by: review (a migrated panel or notifier that can reach a PUT while its section is not loaded from the rig).
+1. A section is saved only after it was loaded from the rig; a failed load is retried once and then the save is refused with nothing written. Scope: `client/openastroara_client/lib/state/settings/*.dart`, `client/openastroara_client/lib/screens/settings/panels/*.dart`, `client/openastroara_client/lib/screens/simple/simple_shell.dart`, `client/openastroara_client/lib/screens/simple/simple_device_windows.dart`. Checked by: review (a migrated panel, notifier or Simple Mode write that can reach a PUT while its section is not loaded from the rig).
 2. A section seeded from the offline cache is readable and is never saved. Scope: `client/openastroara_client/lib/state/profile_cache_state.dart`, `client/openastroara_client/lib/state/settings/*.dart`. Checked by: review (a cache seed that a migrated section reports as loaded from the rig).
 3. The client writes no default value for a migrated section. Scope: `client/openastroara_client/lib/state/settings/*.dart`, `client/openastroara_client/lib/services/profile_api.dart`, `client/openastroara_client/lib/settings/registry.dart`. Checked by: review (a default for a migrated section's field in a notifier, a JSON reader or the settings registry).
 4. A change of rig or of active profile resets every section to not loaded in one place. Scope: `client/openastroara_client/lib/state/settings/*.dart`, `client/openastroara_client/lib/state/profile_management_state.dart`, `client/openastroara_client/lib/state/saved_server_state.dart`. Checked by: review (a section that keeps its values across a rig or profile change, or a per-panel reset).
-5. The daemon answers a section read with a derived `ETag` and refuses a write whose `If-Match` names an older copy. Scope: `OpenAstroAra.Server/Endpoints/ProfileEndpoints.cs`. Checked by: review (a migrated section endpoint with a stored version, or one that accepts a stale `If-Match`).
+5. The daemon answers a section read with a derived `ETag`, refuses a write whose `If-Match` names an older copy (412) and refuses a section PUT with no `If-Match` (428). Scope: `OpenAstroAra.Server/Endpoints/ProfileEndpoints.cs`. Checked by: `ProfileSectionVersionTest`, review (a section endpoint with a stored version, or one that accepts a stale or missing `If-Match`).
 6. After a refused write the app keeps the person's edits and offers a reload, and it never merges or overwrites. Scope: `client/openastroara_client/lib/screens/settings/panels/*.dart`. Checked by: review (a migrated panel that drops edits or retries the write after a version mismatch).
 
 ## Alternatives rejected
@@ -32,7 +32,7 @@ We decided (2026-11-12, [#1807](https://github.com/open-astro/openastro-ara/issu
 
 - The load-before-save rule is tested once in state, with no widget.
 - A settings panel with no rig shows a not-loaded state where it showed defaults; planning keeps working from the cache.
-- The REST contract gains `ETag` and `If-Match` on profile sections; the daemon accepts a write without one while Simple Mode's writes have not moved, which leaves those writes unguarded in that period.
+- The REST contract gains `ETag` and a required `If-Match` on profile section writes; a client built before the daemon required it gets 428 on every section write that sends none, so the app and the rig are updated together.
 - The rollout past Storage waits for ADR 0012.
 
 ## How to reverse

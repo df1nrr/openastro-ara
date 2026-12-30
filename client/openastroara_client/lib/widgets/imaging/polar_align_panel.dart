@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/polar_align.dart';
 import '../../services/polar_align_api.dart' show PolarAlignClient;
+import '../../state/guider/guider_state.dart';
+import '../../state/imaging/main_camera_state.dart';
 import '../../state/night_mode_state.dart';
+import '../../state/polar_align/polar_align_flow_state.dart';
 import '../../state/polar_align/polar_align_routine_state.dart';
 import '../../state/polar_align/polar_align_state.dart';
 import '../../state/polar_align/polar_aligner_state.dart';
@@ -18,16 +21,16 @@ import '../../state/settings/site_settings_state.dart';
 import '../../theme/ara_colors.dart';
 import '../../theme/ara_metrics.dart';
 import '../../util/friendly_error.dart';
-import '../../util/polar_align_error_text.dart';
 import '../../l10n/l10n.dart';
 import '../fit_pane.dart';
 import '../help_icon.dart';
 import 'polar_advanced_row.dart';
+import 'polar_accuracy.dart';
 import 'polar_align_readout.dart';
 import 'polar_aligner_block.dart';
-import 'polar_start_confirm.dart';
-import '../adaptive_controls.dart';
+import 'polar_flow.dart';
 import '../settings/section_load_state.dart';
+import '../equipment/mount_home_question.dart';
 
 export 'polar_align_readout.dart';
 
@@ -76,14 +79,14 @@ String formatDecDms(double decDeg) {
 }
 
 /// Milliseconds as seconds with one decimal: `1.6 s`.
-String _secondsLabel(num ms) => '${(ms / 1000).toStringAsFixed(1)} s';
+String _secondsLabel(AppLocalizations l10n, num ms) => '${l10n.decimal(ms / 1000, 1)} s';
 
-/// §45 polar-alignment panel — collapsible Imaging-tab section driving the
-/// server routine, one measurement per Start (#2082): Start (3-point seed →
-/// live adjust) and Check (a three-point measurement), the zooming bullseye
-/// with decoupled Az/Alt readouts fed by `polar_align.progress` WS events,
-/// the §45.11 no-solve retry banner, and Done/Abort. [Done] enables inside the
-/// profile's target tolerance (§45.12).
+/// §45 polar-alignment panel: one screen with one next action at a time
+/// ([PolarFlowStep]). Home, then Start; the three-point measurement; the
+/// zooming bullseye with decoupled Az/Alt readouts fed by
+/// `polar_align.progress` WS events while the user turns the bolts; Done
+/// (the user's call, whenever they are happy), after which the rig sends the
+/// mount Home, verifies and shows the verdict. Stop in every running step.
 class PolarAlignPanel extends ConsumerStatefulWidget {
   const PolarAlignPanel({super.key});
 
@@ -95,11 +98,17 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   // The routine's command state, settings and frame are the shared module's
   // (polar_align_routine_state.dart); this panel renders them.
   bool get _busy => ref.watch(polarAlignActionProvider).busy;
+
+  /// Why a start waits: it turns the mount, never under a frame of the main
+  /// camera.
+  String? get _cameraBusy =>
+      ref.watch(rigCameraBusyProvider) ? context.l10n.shellMainCameraBusy : null;
   String? get _status => ref.watch(polarAlignActionProvider).error;
   // Null until the profile's copy is in from the rig (ADR 0015): the capture
-  // settings say so, and nothing is judged against a made-up tolerance.
+  // settings say so, and no readout is judged against a made-up tolerance.
   PolarAlignSettings? get _settings => ref.watch(polarAlignSettingsProvider).value;
   double? get _toleranceArcmin => _settings?.targetToleranceArcmin;
+  bool get _single => _settings?.loopMode == PolarAlignLoopModes.single;
 
   // §45.16 bolt-direction nudge: the previous frame's errors, the iteration
   // they came from, the nudge in force and the iteration it expires after.
@@ -110,23 +119,36 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   Timer? _ticker;
 
   // Night mode (red filter) as of the last build: blue accents nearly vanish
-  // under it, so the in-routine Abort switches to full-brightness text.
+  // under it, so the in-routine Stop switches to full-brightness text.
   bool _night = false;
 
   // A short window as of the last build: the readout figures scale down.
   bool _short = false;
 
-  static String _exposureText(double seconds) =>
-      seconds == seconds.roundToDouble() ? seconds.toStringAsFixed(1) : '$seconds';
+  String _exposureText(double seconds) {
+    final l10n = context.l10n;
+    return seconds == seconds.roundToDouble() ? l10n.decimal(seconds, 1) : l10n.decimalSign('$seconds');
+  }
+
+  // The language the exposure field was filled in.
+  String? _language;
 
   @override
   void initState() {
     super.initState();
     _bolt.track(ref.read(polarAlignLiveProvider)); // the first frame is the nudge baseline
+    WidgetsBinding.instance.addPostFrameCallback((_) => _hydrate());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final language = context.l10n.localeName;
+    if (language == _language) return;
+    _language = language;
     if (ref.read(polarAlignSettingsProvider).value case final settings?) {
       _exposureCtrl.text = _exposureText(settings.exposureSeconds);
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _hydrate());
   }
 
   @override
@@ -162,11 +184,13 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   }
 
   // [action] is a verb phrase completing "Couldn't <action>".
-  Future<void> _run(String action, Future<void> Function(PolarAlignClient api) op) {
+  Future<bool> _run(String action, Future<void> Function(PolarAlignClient api) op) {
     final l10n = context.l10n;
     return ref
         .read(polarAlignActionProvider.notifier)
-        .run(op, describe: (e) => friendlyError(l10n, e, action: action));
+        // Item L — a start refused for an unverified mount asks "Is the mount at Home?" here.
+        .run((api) => retryAfterHomeQuestion(context, MountHomeAction.polarAlign, () => op(api)),
+            describe: (e) => friendlyError(l10n, e, action: action));
   }
 
   /// Persist [change] on the rig's copy of the profile section; the module
@@ -185,9 +209,9 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   void _commitExposure() {
     final settings = ref.read(polarAlignSettingsProvider).value;
     if (settings == null) return; // the field shows only once loaded
-    final value = double.tryParse(_exposureCtrl.text.trim());
+    final value = context.l10n.readNumber(_exposureCtrl.text);
     if (!polarExposureValid(value)) {
-      ref.read(polarAlignActionProvider.notifier).fail('Exposure must be more than 0 and at most 60 seconds.');
+      ref.read(polarAlignActionProvider.notifier).fail(context.l10n.polarExposureRange);
       _exposureCtrl.text = _exposureText(settings.exposureSeconds);
       return;
     }
@@ -202,7 +226,11 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
         insetPadding: const EdgeInsets.all(16),
         child: InteractiveViewer(
           maxScale: 8,
-          child: Image.memory(jpeg, gaplessPlayback: true),
+          // Only the picture follows the live frame, so the zoom stays.
+          child: Consumer(
+            builder: (_, ref, _) =>
+                Image.memory(ref.watch(polarAlignFrameProvider) ?? jpeg, gaplessPlayback: true),
+          ),
         ),
       ),
     );
@@ -215,23 +243,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   String _azimuthNote(double? az) {
     final l10n = context.l10n;
     final nina = ninaAzimuthArcmin(az, ref.watch(siteSettingsProvider).value?.latitudeDeg);
-    return nina == null ? l10n.polarAzimuthArc : '${l10n.polarAzimuthArc} · ${l10n.polarAzimuthNina(formatArcmin(nina))}';
-  }
-
-  /// #2083 a hand-turn run: the turn it asks for, or that Ara moves nothing.
-  Widget _handTurnLine(PolarAlignLive live) {
-    final ask = polarHandTurnText(context.l10n, live.handTurnWait);
-    return Text(
-      ask ?? context.l10n.polarHandTurnRunNote,
-      key: Key(ask == null ? 'polar-align-hand-note' : 'polar-align-hand-ask'),
-      textAlign: TextAlign.center,
-      style: TextStyle(
-        fontSize: ask == null ? _textFont : 16,
-        fontWeight: ask == null ? FontWeight.normal : FontWeight.w600,
-        color: ask == null ? AraColors.textSecondary : AraColors.accentBusy,
-        height: 1.4,
-      ),
-    );
+    return nina == null ? l10n.polarAzimuthArc : '${l10n.polarAzimuthArc} · ${l10n.polarAzimuthNina(formatArcmin(l10n, nina))}';
   }
 
   @override
@@ -257,7 +269,12 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
     // Night mode's red filter keeps only luminance, so the zone hues (and
     // their tints) would be the dimmest things on screen. Draw them at full
     // brightness instead; the words (Excellent, Raise, …) carry the meaning.
-    final color = night ? AraColors.textPrimary : zoneColor(live.totalErrorArcmin);
+    // Numbers that count no more have no zone.
+    final color = live.shifted
+        ? AraColors.textSecondary
+        : night
+        ? AraColors.textPrimary
+        : zoneColor(live.totalErrorArcmin);
     _night = night;
     _short = AraBreakpoints.isShort(context);
 
@@ -281,18 +298,12 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
               children: [
                 const SizedBox.square(dimension: 22, child: CustomPaint(painter: PolarScopeIconPainter())),
                 const SizedBox(width: 10),
-                Text('Polar Align', style: Theme.of(context).textTheme.titleLarge),
+                Flexible(child: Text(context.l10n.homeAskActionPolarAlign, style: Theme.of(context).textTheme.titleLarge)),
                 const SizedBox(width: 4),
-                const HelpIcon(helpKey: 'setup.polar_align.stages'),
-                const Spacer(),
-                _statusPill(live),
+                const HelpIcon(helpKey: 'setup.polar_align.flow'),
               ],
             ),
             const SizedBox(height: 12),
-          ],
-          if (live.isActive || live.phase == PolarAlignStates.checked) ...[
-            _stageStrip(live),
-            SizedBox(height: _short ? 8 : 12),
           ],
           // #1971 the shared Polar Aligner module, placed with no other layout change.
           if (polarAlignerShown(ref.watch(polarAlignerProvider))) ...[
@@ -305,245 +316,166 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
     );
   }
 
-  /// The three measurements as chips — the one running lit, a finished check
-  /// ticked. Each Start makes one of them (#2082): none leads into another, so
-  /// no other chip is ticked.
-  Widget _stageStrip(PolarAlignLive live) {
-    // A null stage is an older daemon's one-stage routine — the fine routine,
-    // as the fold and the Simple panel read it.
-    final current = PolarAlignStages.indexOf(live.stage) ?? 1;
-    final checkedDone = live.phase == PolarAlignStates.checked;
-    const labels = ['Rough', 'Fine', 'Check'];
-    return Row(
-      key: const Key('polar-align-stages'),
-      children: [
-        for (var i = 0; i < labels.length; i++) ...[
-          if (i > 0) const Expanded(child: Divider(height: 1, color: AraColors.frameDivider)),
-          Builder(builder: (context) {
-            final done = checkedDone && i == current;
-            final active = i == current && !checkedDone;
-            final tint = active
-                ? AraColors.accentInfo
-                : done
-                    ? AraColors.accentConnected
-                    : AraColors.textDisabled;
-            return Container(
-              key: Key('polar-align-stage-${PolarAlignStages.all[i]}'),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: tint.withValues(alpha: active ? 0.18 : 0.08),
-                borderRadius: BorderRadius.circular(999),
-                border: active ? Border.all(color: tint, width: 1) : null,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (done) Icon(Icons.check, size: 14, color: tint),
-                  if (done) const SizedBox(width: 4),
-                  Text(labels[i],
-                      style: TextStyle(fontSize: _smallFont, fontWeight: FontWeight.w600, color: tint)),
-                ],
-              ),
-            );
-          }),
-        ],
-      ],
-    );
-  }
-
-  String _headerSummary(PolarAlignLive live) {
-    switch (live.phase) {
-      case PolarAlignStates.homing:
-        return live.waitingForHome ? 'Put the mount at Home' : 'Going Home';
-      case PolarAlignStates.checking:
-        return 'Checking ${live.checkSolvesDone}/${live.checkSolvesTotal}';
-      case PolarAlignStates.checked:
-        return 'Checked';
-      case PolarAlignStates.seeding:
-        return 'Measuring axis';
-      // Adjusting: no pill — the alignment card already shows the total.
-      case PolarAlignStates.paused:
-        return 'Paused — no solve';
-      case PolarAlignStates.failed:
-        return 'Failed';
-      default:
-        return '';
-    }
-  }
-
-  /// Capsule in the header: a status dot + the routine's phase.
-  Widget _statusPill(PolarAlignLive live) {
-    final text = _headerSummary(live);
-    if (text.isEmpty) return const SizedBox.shrink();
-    final tint = switch (live.phase) {
-      PolarAlignStates.failed => AraColors.accentError,
-      PolarAlignStates.paused => AraColors.accentBusy,
-      PolarAlignStates.homing when live.waitingForHome => AraColors.accentBusy,
-      PolarAlignStates.checked => AraColors.accentConnected,
-      _ => AraColors.accentInfo,
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: tint.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 6,
-            height: 6,
-            decoration: BoxDecoration(color: tint, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 6),
-          Text(
-            text,
-            key: const Key('polar-align-header-summary'),
-            style: TextStyle(
-                fontSize: _smallFont, fontWeight: FontWeight.w600, color: tint, fontFeatures: _tabular),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _body(PolarAlignLive live, bool noServer, Color color) {
     if (noServer) {
-      return const Text('Connect to your rig first.', style: TextStyle(color: AraColors.textSecondary));
+      return Text(context.l10n.polarConnectFirst, style: const TextStyle(color: AraColors.textSecondary));
     }
-    switch (live.phase) {
-      case PolarAlignStates.homing:
-        return _homingBody(live);
-      case PolarAlignStates.seeding:
-        return _seedingBody(live);
-      case PolarAlignStates.adjusting:
-      case PolarAlignStates.paused:
-        return _adjustBody(live, color);
-      case PolarAlignStates.checking:
-        return _checkingBody(live);
-      case PolarAlignStates.checked:
-        return _checkedBody(live, color);
-      default:
-        return _idleBody(live);
-    }
+    return switch (polarFlowStep(live)) {
+      PolarFlowStep.ready => _readyBody(live),
+      PolarFlowStep.adjusting => _adjustBody(live, color),
+      PolarFlowStep.measuring || PolarFlowStep.goingHome || PolarFlowStep.checking => _workingBody(live),
+      PolarFlowStep.returningHome || PolarFlowStep.result => _verdictBody(live),
+    };
   }
 
-  /// #2048 — every start goes through the confirm step: the rig says which way
-  /// RA will turn from where the mount points, and nothing moves until the
-  /// user confirms.
-  Future<void> _start({String? stage}) => _run(
-        'start polar alignment',
-        (api) => confirmAndStartPolarAlign(context, api, stage: stage),
+  Future<void> _start() => _run(context.l10n.polarActionStart, (api) => api.start());
+
+  void _stop() => _run(context.l10n.polarActionStop, (api) => api.stop());
+
+  /// Stop, in every running step: secondary, and never waiting on another call.
+  Widget _stopButton() => TextButton(
+        key: const Key('polar-align-stop'),
+        style: _night ? TextButton.styleFrom(foregroundColor: AraColors.textPrimary) : null,
+        onPressed: _stop,
+        child: Text(context.l10n.polarStop),
       );
 
-  /// #2082 — Check: a confirmed Start(check) through the rig's sweep plan. From
-  /// the adjust loop the rig ends the loop first (like Stop), then measures.
-  Future<void> _check() => _start(stage: PolarAlignStages.check);
-
-  /// #2082 Rough first (the main camera's measurement) is offered only after
-  /// the guide camera could not solve the pole field (Joey, 2026-11-20): not
-  /// after a run on the main camera, which just failed.
-  static bool _roughFirstOffered(PolarAlignLive live) =>
-      live.phase == PolarAlignStates.failed &&
-      live.errorReason == 'seed_solve_failed' &&
-      !live.usesMainCamera;
-
-  /// The Rough first caption: the rig's own turn, twice. Null until its
-  /// settings are in (ADR 0015).
-  String? get _roughFirstCaption => switch (_settings) {
-    final s? => context.l10n.polarRoughFirstCaption(s.seedRotationDeg.toStringAsFixed(0)),
-    null => null,
-  };
-
-  /// The Check button's caption: how far it turns the mount before it moves.
-  /// Only the rig's own step: null until its settings are in (ADR 0015).
-  String? get _checkCaption => switch (_settings) {
-    final s? => context.l10n.polarCheckCaption(s.checkStepDeg.toStringAsFixed(0)),
-    null => null,
-  };
-
-  /// An older daemon only: the mount is going Home, or waits for the user to
-  /// put it there (#2048 retired both; Continue went with Next, #2082).
-  Widget _homingBody(PolarAlignLive live) {
-    final waiting = live.waitingForHome;
-    final card = _card(
-      child: Column(
-        children: [
-          Align(alignment: Alignment.centerLeft, child: _sectionLabel('Home position')),
-          const SizedBox(height: 28),
-          if (waiting)
-            const Icon(Icons.home_outlined, size: 32, color: AraColors.accentBusy)
-          else
-            const SizedBox.square(dimension: 28, child: AdaptiveProgressIndicator(strokeWidth: 2.5)),
-          const SizedBox(height: 20),
-          Text(
-            waiting ? 'Put the mount in its home position' : 'Sending the mount Home',
-            key: const Key('polar-align-homing-title'),
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+  /// A step's content in one calm column, centred under the title.
+  Widget _centred(List<Widget> children, {double maxWidth = 520}) => Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: children,
           ),
-          const SizedBox(height: 6),
-          Text(
-            waiting
-                ? 'This mount cannot find Home by itself. Abort, point the tube 2–5° from the pole '
-                    'with the counterweights down, then start again.'
-                : 'Counterweights down, tube along the RA axis. Leave the mount alone until it stops.',
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: _textFont, color: AraColors.textSecondary, height: 1.4),
+        ),
+      );
+
+  /// No run: what the last one left to say, then Home or Start. The capture
+  /// settings and the knobs sit under them, out of the way.
+  Widget _readyBody(PolarAlignLive live) {
+    final note = polarReadyNote(context.l10n, live);
+    return _centred([
+      if (note != null) ...[
+        _callout(
+          note.text,
+          note.error ? AraColors.accentError : AraColors.textSecondary,
+          note.error ? Icons.error_outline : Icons.history,
+          key: const Key('polar-align-ready-note'),
+        ),
+        const SizedBox(height: 12),
+      ],
+      if (_status != null) ...[
+        _callout(_status!, AraColors.accentError, Icons.error_outline, key: const Key('polar-align-action-error')),
+        const SizedBox(height: 12),
+      ],
+      SizedBox(height: _short ? 8 : 24),
+      ..._startModeChoice(),
+      // One button of a hand's width, not a bar across the pane.
+      Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: PolarReadyControl(
+            primaryStyle: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+            startBlocked: _cameraBusy,
           ),
-          if (_status != null) ...[
-            const SizedBox(height: 12),
-            _callout(_status!, AraColors.accentError, Icons.error_outline),
-          ],
-          const SizedBox(height: 20),
-          Wrap(
-            spacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              TextButton(
-                key: const Key('polar-align-abort-homing'),
-                onPressed: _busy ? null : _abort,
-                child: const Text('Abort'),
-              ),
-            ],
-          ),
-        ],
+        ),
       ),
-    );
-    return Align(alignment: Alignment.topCenter, child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 520), child: card));
+      SizedBox(height: _short ? 16 : 32),
+      Center(child: _captureSettings()),
+      const SizedBox(height: 8),
+      // #1736 the routine's knobs, collapsed.
+      const PolarAdvancedRow(),
+    ]);
   }
 
-  /// Check stage: three solves around two RA turns, no adjusting.
-  Widget _checkingBody(PolarAlignLive live) {
-    final card = _card(
-      child: Column(
-        children: [
-          Align(alignment: Alignment.centerLeft, child: _sectionLabel('Three-point check')),
-          const SizedBox(height: 28),
-          const SizedBox.square(dimension: 28, child: AdaptiveProgressIndicator(strokeWidth: 2.5)),
-          const SizedBox(height: 20),
-          Text(
-            'Check solve ${live.checkSolvesDone} of ${live.checkSolvesTotal}',
-            key: const Key('polar-align-check-progress'),
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 6),
-          if (live.handTurn)
-            _handTurnLine(live)
-          else
-            const Text(
-              'Three solved frames around two RA turns measure the axis exactly. '
-              'Leave the mount alone — this only measures.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: _textFont, color: AraColors.textSecondary, height: 1.4),
+  /// Where the run starts, the profile's last choice selected: From Home
+  /// (the pole in view) or From here (any clear sky; the rig checks its turn
+  /// first). Saved on change; nothing until the profile is in (ADR 0015).
+  List<Widget> _startModeChoice() {
+    final settings = ref.watch(polarAlignSettingsProvider).value;
+    if (settings == null) return const [];
+    final l10n = context.l10n;
+    final here = settings.startMode == PolarAlignStartModes.here;
+    final southern = (ref.watch(siteSettingsProvider).value?.latitudeDeg ?? 0) < 0;
+    return [
+      Center(
+        child: Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(l10n.paHereModeLabel, style: const TextStyle(fontSize: _textFont, color: AraColors.textSecondary)),
+            SegmentedButton<String>(
+              key: const Key('polar-align-start-mode'),
+              showSelectedIcon: false,
+              style: const ButtonStyle(minimumSize: WidgetStatePropertyAll(Size(0, 44))),
+              segments: [
+                ButtonSegment(
+                  value: PolarAlignStartModes.home,
+                  label: Text(l10n.paHereModeHome),
+                  icon: const Icon(Icons.home_outlined),
+                ),
+                ButtonSegment(
+                  value: PolarAlignStartModes.here,
+                  label: Text(l10n.paHereModeHere),
+                  icon: const Icon(Icons.my_location),
+                ),
+              ],
+              selected: {settings.startMode},
+              onSelectionChanged: (selection) =>
+                  _saveSettings((s) => s.copyWith(startMode: selection.first)),
             ),
-          const SizedBox(height: 20),
-          TextButton(
-            key: const Key('polar-align-abort-checking'),
-            onPressed: _busy ? null : _abort,
-            child: const Text('Abort'),
-          ),
-        ],
+          ],
+        ),
+      ),
+      if (here) ...[
+        const SizedBox(height: 8),
+        Text(
+          southern ? l10n.paHerePointSouth : l10n.paHerePointNorth,
+          key: const Key('polar-align-start-here-hint'),
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: _textFont, color: AraColors.textSecondary),
+        ),
+      ],
+      const SizedBox(height: 12),
+    ];
+  }
+
+  /// A step that only needs watching (the measurement, the mount going Home,
+  /// the verify solves): the camera, one calm line and Stop.
+  Widget _workingBody(PolarAlignLive live) {
+    final cameraLost = polarCameraLostText(context.l10n, live, ref.watch(guiderStatusProvider).value);
+    // Centred in the height the camera gives the card beside it.
+    final card = _card(
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 24),
+            PolarWorkingLine(
+              polarFlowLine(context.l10n, live) ?? '',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w500),
+            ),
+            // P1 the run turns less than the setting: say so.
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: PolarSpreadNote(live: live),
+            ),
+            if (cameraLost != null)
+              _callout(cameraLost, AraColors.accentError, Icons.videocam_off_outlined,
+                  key: const Key('polar-align-camera-lost')),
+            if (_status != null) ...[
+              const SizedBox(height: 12),
+              _callout(_status!, AraColors.accentError, Icons.error_outline),
+            ],
+            const SizedBox(height: 24),
+            _stopButton(),
+          ],
+        ),
       ),
     );
     return FitBand(builder: (context, width, height) {
@@ -554,6 +486,8 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
           children: [_cameraCard(live, imageHeight: 240), const SizedBox(height: 12), card],
         );
       }
+      // Camera card left with ~55% of the width, the line beside it. The
+      // camera takes the height the window leaves, up to a 4:3 frame.
       final cameraWidth = (width - 12) * 11 / 20;
       return Align(
         alignment: Alignment.topCenter,
@@ -565,340 +499,91 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
     });
   }
 
-  /// The check's result: the verdict, the measured error, and how it compares
-  /// with the last run's readout (#2082).
-  Widget _checkedBody(PolarAlignLive live, Color color) {
-    final r = live.checkResult;
-    final total = r?.totalErrorArcmin ?? live.totalErrorArcmin;
-    // The daemon's verdict when it sent one; the local bands only for a token this build does not know.
-    final rating = (r == null ? null : polarRatingForVerdict(r.verdict)) ??
-        (total == null ? null : polarErrorRating(total));
-    final delta = r?.fineDeltaArcmin;
-    final alt = r?.altErrorArcmin ?? live.altErrorArcmin;
-    final az = r?.azErrorArcmin ?? live.azErrorArcmin;
+  /// The verdict: under a quiet Returning Home… while the mount is on its
+  /// way back, then with Done and Adjust again.
+  Widget _verdictBody(PolarAlignLive live) {
+    final l10n = context.l10n;
+    final returning = polarFlowStep(live) == PolarFlowStep.returningHome;
     return SingleChildScrollView(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _card(
-            key: const Key('polar-align-check-result'),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _sectionLabel('Three-point check'),
-                const SizedBox(height: 12),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Flexible(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _sectionLabel('Measured error'),
-                          const SizedBox(height: 2),
-                          FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text(
-                              formatArcmin(total),
-                              key: const Key('polar-align-check-total'),
-                              style: TextStyle(
-                                fontSize: _short ? _heroFontShort : _heroFont,
-                                fontWeight: FontWeight.w300,
-                                height: 1.05,
-                                color: color,
-                                fontFeatures: _tabular,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (rating != null && total != null) ...[
-                      const SizedBox(width: 16),
-                      Flexible(
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerRight,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: color.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(polarErrorRatingIcon(total), size: 34, color: color),
-                                const SizedBox(width: 10),
-                                Text(rating.$1,
-                                    key: const Key('polar-align-check-verdict'),
-                                    style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700, color: color)),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-                if (rating != null) ...[
-                  const SizedBox(height: 14),
-                  Text(rating.$2, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w500)),
-                ],
-                const SizedBox(height: 18),
-                const Divider(height: 1, color: AraColors.frameDivider),
-                const SizedBox(height: 16),
-                IntrinsicHeight(
-                  child: Row(
-                    children: [
-                      Expanded(child: _axisStat('Altitude', alt, polarAltHint(context.l10n, alt), color)),
-                      const VerticalDivider(width: 1, color: AraColors.frameDivider),
-                      Expanded(child: _axisStat('Azimuth', az, polarAzHint(context.l10n, az, southern: _southern), color, note: _azimuthNote(az))),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: _fact(
-                        'Last run said',
-                        r?.fineErrorArcmin == null ? '—' : formatArcmin(r!.fineErrorArcmin),
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: _fact('Disagreement', delta == null ? '—' : formatArcmin(delta)),
-                    ),
-                  ],
-                ),
-                // #2082 a check point stayed scattered after its retake.
-                if (r != null && r.noisy) ...[
-                  const SizedBox(height: 12),
-                  _callout(context.l10n.polarNoisyMeasurement, AraColors.accentBusy, Icons.grain,
-                      key: const Key('polar-align-check-noisy')),
-                ],
-                if (delta != null && delta > 2.0) ...[
-                  const SizedBox(height: 12),
-                  _callout(
-                    "The check and the last run's readout disagree by ${formatArcmin(delta)}. Trust the check; "
-                    'adjust again if it says you are not where you want to be.',
-                    AraColors.accentBusy,
-                    Icons.warning_amber_outlined,
-                    key: const Key('polar-align-check-disagree'),
-                  ),
-                ],
-                // A hand-turn check has no mount turn to compare with (#2083).
-                if (r != null && !live.handTurn) ...[
-                  const SizedBox(height: 14),
-                  Text(
-                    'Pointings ${r.coneHalfAngleDeg.toStringAsFixed(1)}° off the axis · solved turns within '
-                    "${r.turnMismatchDeg.toStringAsFixed(2)}° of the mount's own",
-                    style: const TextStyle(fontSize: 13, color: AraColors.textSecondary),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    context.l10n.polarCheckMeasures,
-                    key: const Key('polar-align-check-measures'),
-                    style: const TextStyle(fontSize: 13, color: AraColors.textSecondary),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (_status != null) ...[
-            const SizedBox(height: 12),
-            _callout(_status!, AraColors.accentError, Icons.error_outline),
-          ],
-          const SizedBox(height: 16),
-          Wrap(
-            spacing: 8,
-            runSpacing: 12,
-            alignment: WrapAlignment.end,
-            crossAxisAlignment: WrapCrossAlignment.center,
+      child: _centred(maxWidth: 560, [
+        _card(
+          padding: EdgeInsets.symmetric(horizontal: 24, vertical: _short ? 20 : 36),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
             children: [
-              TextButton.icon(
-                key: const Key('polar-align-adjust-again'),
-                onPressed: _busy ? null : () => _start(stage: PolarAlignStages.fine),
-                icon: const Icon(Icons.tune),
-                label: const Text('Adjust again'),
-              ),
-              FilledButton.icon(
-                key: const Key('polar-align-check-done'),
-                onPressed: _busy
-                    ? null
-                    : () => _run('complete polar alignment', (api) => api.complete()),
-                icon: const Icon(Icons.check),
-                label: const Text('Done'),
-              ),
+              PolarVerdictView(result: live.checkResult!),
+              // P4 the repeat test's spread; P5 the guiding drift beside the result.
+              PolarPrecisionView(live: live, fontSize: 16),
+              if (live.driftCheck case final drift? when !returning) PolarDriftCheckView(drift: drift, fontSize: 16),
             ],
           ),
-        ],
-      ),
-    );
-  }
-
-  Widget _idleBody(PolarAlignLive live) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Point the tube 2–5° from the pole, counterweights down: each Start measures from there, never Home or a GoTo. '
-          'Start: the guide camera measures the axis around two RA turns, then guides the knobs live until Done. '
-          'Check: three solves around two RA turns measure the result on their own. '
-          'Each is one measurement: nothing moves on to the next by itself.',
-          style: TextStyle(fontSize: _textFont, color: AraColors.textSecondary, height: 1.4),
         ),
-        if (live.phase == PolarAlignStates.failed && live.errorReason != null) ...[
-          const SizedBox(height: 12),
-          _callout(
-            'Failed (${live.errorReason}): ${polarAlignErrorText(context.l10n, live) ?? 'see the server log'}',
-            AraColors.accentError,
-            Icons.error_outline,
-            key: const Key('polar-align-error-banner'),
-          ),
-        ],
-        if (live.phase == PolarAlignStates.stopped && live.totalErrorArcmin != null) ...[
-          const SizedBox(height: 12),
-          _callout(
-            'Last run ended at ${formatArcmin(live.totalErrorArcmin)} total error.',
-            AraColors.textSecondary,
-            Icons.history,
-          ),
-        ],
         if (_status != null) ...[
           const SizedBox(height: 12),
           _callout(_status!, AraColors.accentError, Icons.error_outline),
         ],
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 16,
-          runSpacing: 12,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            _captureSettings(),
-            FilledButton.icon(
-              key: const Key('polar-align-start'),
-              onPressed: _busy ? null : () => _start(),
-              icon: const Icon(Icons.play_arrow),
-              label: const Text('Start Polar Alignment'),
-            ),
-            OutlinedButton.icon(
-              key: const Key('polar-align-start-check'),
-              onPressed: _busy ? null : _check,
-              icon: const Icon(Icons.fact_check_outlined),
-              label: Text(context.l10n.polarCheck),
-            ),
-            // #2082 — the main camera's measurement, once the guide camera could not
-            // solve the pole field (Joey, 2026-11-20).
-            if (_roughFirstOffered(live))
-              TextButton(
-                key: const Key('polar-align-start-rough'),
-                onPressed: _busy ? null : () => _start(stage: PolarAlignStages.coarse),
-                child: Text(context.l10n.polarRoughFirst),
-              ),
-          ],
-        ),
-        if (_checkCaption case final caption?) ...[
+        SizedBox(height: _short ? 12 : 24),
+        if (returning) ...[
+          PolarWorkingLine(
+            polarFlowLine(l10n, live) ?? l10n.polarReturningHome,
+            style: const TextStyle(fontSize: _textFont, color: AraColors.textSecondary),
+          ),
           const SizedBox(height: 8),
-          Text(
-            caption,
-            key: const Key('polar-align-check-caption'),
-            style: const TextStyle(fontSize: _smallFont, color: AraColors.textSecondary),
+          Center(child: _stopButton()),
+        ] else
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Tooltip(
+                message: _cameraBusy ?? '',
+                child: TextButton(
+                  key: const Key('polar-align-adjust-again'),
+                  onPressed: _busy || _cameraBusy != null ? null : _start,
+                  child: Text(l10n.polarAdjustAgain),
+                ),
+              ),
+              PolarMeasurePrecisionButton(blocked: _cameraBusy),
+              FilledButton(
+                key: const Key('polar-align-result-done'),
+                onPressed: () => ref.read(polarAlignLiveProvider.notifier).dismissResult(),
+                child: Text(l10n.polarDone),
+              ),
+            ],
           ),
-        ],
-        // #2082 Rough first says how far it turns the mount, like Check.
-        if (_roughFirstOffered(live))
-          if (_roughFirstCaption case final caption?) ...[
-            const SizedBox(height: 4),
-            Text(
-              caption,
-              key: const Key('polar-align-rough-caption'),
-              style: const TextStyle(fontSize: _smallFont, color: AraColors.textSecondary),
-            ),
-          ],
-        // #1736 the routine's four knobs, collapsed.
-        const PolarAdvancedRow(),
-      ],
+      ]),
     );
-  }
-
-
-  Widget _seedingBody(PolarAlignLive live) {
-    final measuring = _card(
-      child: Column(
-        children: [
-          Align(alignment: Alignment.centerLeft, child: _sectionLabel('RA axis')),
-          const SizedBox(height: 28),
-          const SizedBox.square(dimension: 28, child: AdaptiveProgressIndicator(strokeWidth: 2.5)),
-          const SizedBox(height: 20),
-          const Text(
-            'Measuring the RA axis',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 6),
-          if (live.handTurn)
-            _handTurnLine(live)
-          else
-            const Text(
-              'Three solved frames around two small RA turns. Leave the mount alone '
-              'until the bullseye appears.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: _textFont, color: AraColors.textSecondary, height: 1.4),
-            ),
-          const SizedBox(height: 20),
-          TextButton(
-            key: const Key('polar-align-abort-seeding'),
-            onPressed: _busy ? null : _abort,
-            child: const Text('Abort'),
-          ),
-        ],
-      ),
-    );
-    return FitBand(builder: (context, width, height) {
-      if (width < (_short ? _shortWideBreakpoint : _wideBreakpoint)) {
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [_cameraCard(live, imageHeight: 240), const SizedBox(height: 12), measuring],
-        );
-      }
-      // Camera card left with ~55% of the width, the measuring card beside it.
-      // The camera takes the height the window leaves, up to a 4:3 frame.
-      final cameraWidth = (width - 12) * 11 / 20;
-      return Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(minHeight: math.min(height, cameraWidth * 0.75 + _cameraChrome)),
-          child: FitRow(flex: const [11, 9], spacing: 12, children: [_cameraCard(live), measuring]),
-        ),
-      );
-    });
   }
 
   Widget _adjustBody(PolarAlignLive live, Color color) {
-    final tolerance = _toleranceArcmin;
-    final inTolerance =
-        live.totalErrorArcmin != null && tolerance != null && live.totalErrorArcmin! <= tolerance;
-    final single = _settings?.loopMode == PolarAlignLoopModes.single;
-    final coarse = live.stage == PolarAlignStages.coarse;
-    final side = coarse ? polarSideOfPoleText(context.l10n, live.altErrorArcmin, live.azErrorArcmin) : null;
+    final cameraLost = polarCameraLostText(context.l10n, live, ref.watch(guiderStatusProvider).value);
+    // #2072 inside the tolerance, but not with twice its 1σ: the screen says the
+    // measurement cannot confirm it. Done never waits: it is the user's call.
+    final unconfirmed = live.shifted
+        ? null
+        : polarUnconfirmedText(context.l10n, live.totalErrorArcmin, live.totalSigmaArcmin, _toleranceArcmin);
     return FitColumn(
       children: [
-        if (coarse) ...[
-          _callout(
-            side == null
-                ? 'Rough step — the main camera measures the mount axis with a turn in RA, then follows your knob moves. Waiting for the first solve…'
-                : '$side Make the big moves now. Within a few arcminutes, Abort and start again: the guide camera refines it.',
-            AraColors.accentInfo,
-            Icons.explore_outlined,
-            key: const Key('polar-align-coarse-banner'),
+        if (live.shifted) ...[
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AraColors.accentBusy.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: PolarShiftNotice(
+              style: const TextStyle(fontSize: _textFont, height: 1.3),
+              beside: MediaQuery.sizeOf(context).width >= AraBreakpoints.sideBySide(context),
+              onMeasureAgain:
+                  _busy ? null : () => _run(context.l10n.polarActionMeasureAgain, (api) => api.measureAgain()),
+            ),
           ),
           SizedBox(height: _short ? 8 : 12),
-        ],
-        if (polarInitialErrorText(context.l10n, live.initialErrorArcmin) case final warning?) ...[
+        ] else if (polarInitialErrorText(context.l10n, live.initialErrorArcmin) case final warning?) ...[
           _callout(
             warning,
             AraColors.accentBusy,
@@ -907,9 +592,14 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
           ),
           SizedBox(height: _short ? 8 : 12),
         ],
-        if (live.phase == PolarAlignStates.paused) ...[
+        // #1871 — no guide camera: the sky and the focus are not why.
+        if (cameraLost != null) ...[
+          _callout(cameraLost, AraColors.accentError, Icons.videocam_off_outlined,
+              key: const Key('polar-align-camera-lost')),
+          SizedBox(height: _short ? 8 : 12),
+        ] else if (live.phase == PolarAlignStates.paused) ...[
           _callout(
-            'No solve — check sky and focus. Retrying…',
+            context.l10n.polarNoSolveRetrying,
             AraColors.accentBusy,
             Icons.cloud_outlined,
             key: const Key('polar-align-paused-banner'),
@@ -917,7 +607,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
           SizedBox(height: _short ? 8 : 12),
         ] else if (live.consecutiveSolveFailures > 0) ...[
           _callout(
-            'No solve (${live.consecutiveSolveFailures}) — check sky and focus.',
+            context.l10n.polarNoSolveCount(live.consecutiveSolveFailures),
             AraColors.accentBusy,
             Icons.cloud_outlined,
             key: const Key('polar-align-retry-banner'),
@@ -935,7 +625,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
                   spacing: 12,
                   children: [
                     _cameraCard(live),
-                    _alignmentCard(live, color, single, fill: true, readout: false),
+                    _alignmentCard(live, color, fill: true, readout: false),
                   ],
                 ),
               ),
@@ -953,10 +643,12 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
               children: [
                 FitColumn(children: [
                   FitFill(child: _cameraCard(live)),
-                  const SizedBox(height: 12),
-                  _meaningCard(live, color),
+                  if (!live.shifted) ...[
+                    const SizedBox(height: 12),
+                    _meaningCard(live, color),
+                  ],
                 ]),
-                _alignmentCard(live, color, single, fill: true),
+                _alignmentCard(live, color, fill: true),
               ],
             );
           }
@@ -966,9 +658,11 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
             children: [
               _cameraCard(live, imageHeight: 240),
               const SizedBox(height: 12),
-              _alignmentCard(live, color, single),
-              const SizedBox(height: 12),
-              _meaningCard(live, color),
+              _alignmentCard(live, color),
+              if (!live.shifted) ...[
+                const SizedBox(height: 12),
+                _meaningCard(live, color),
+              ],
             ],
           );
         })),
@@ -987,74 +681,34 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
               spacing: 8,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                TextButton(
-                  key: const Key('polar-align-abort'),
-                  style: _night ? TextButton.styleFrom(foregroundColor: AraColors.textPrimary) : null,
-                  onPressed: _busy ? null : _abort,
-                  child: const Text('Abort'),
-                ),
-                if (single)
+                _stopButton(),
+                if (_single)
                   FilledButton.tonalIcon(
                     key: const Key('polar-align-take-frame'),
                     onPressed: _busy || live.frameInProgress
                         ? null
-                        : () => _run('take a frame', (api) => api.requestCapture()),
+                        : () => _run(context.l10n.polarActionCapture, (api) => api.requestCapture()),
                     icon: const Icon(Icons.camera),
-                    label: const Text('Take Frame'),
+                    label: Text(context.l10n.polarTakeFrame),
                   ),
-                if (coarse && inTolerance)
-                  // #1875: the rough alignment may already be inside the tolerance.
-                  OutlinedButton.icon(
-                    key: const Key('polar-align-done-rough'),
-                    onPressed: _busy
-                        ? null
-                        : () => _run(
-                            'complete polar alignment',
-                            (api) => api.complete(),
-                          ),
-                    icon: const Icon(Icons.check),
-                    label: const Text('Done'),
-                  ),
-                if (!coarse) ...[
-                  Tooltip(
-                    message: inTolerance || tolerance == null
-                        ? ''
-                        : 'Available once the total error is under ${tolerance.toStringAsFixed(1)}′',
-                    child: FilledButton.tonalIcon(
-                      key: const Key('polar-align-done'),
-                      onPressed: _busy || !inTolerance
-                          ? null
-                          : () => _run('complete polar alignment', (api) => api.complete()),
-                      icon: const Icon(Icons.check),
-                      label: const Text('Done'),
-                    ),
-                  ),
-                  Tooltip(
-                    message: inTolerance
-                        ? _checkCaption ?? ''
-                        : tolerance == null
-                        ? ''
-                        : 'Available once the total error is under ${tolerance.toStringAsFixed(1)}′',
-                    child: FilledButton.icon(
-                      key: const Key('polar-align-check'),
-                      onPressed: _busy || !inTolerance ? null : _check,
-                      icon: const Icon(Icons.fact_check_outlined),
-                      label: Text(context.l10n.polarCheck),
-                    ),
-                  ),
-                ],
+                FilledButton(
+                  key: const Key('polar-align-done'),
+                  onPressed: _busy ? null : () => _run(context.l10n.polarActionComplete, (api) => api.complete()),
+                  child: Text(context.l10n.polarDone),
+                ),
               ],
             ),
           ],
         ),
-        if (!coarse && _checkCaption != null) ...[
+        if (unconfirmed != null) ...[
           const SizedBox(height: 8),
           Align(
             alignment: Alignment.centerRight,
             child: Text(
-              _checkCaption!,
-              key: const Key('polar-align-check-caption'),
-              style: const TextStyle(fontSize: _smallFont, color: AraColors.textSecondary),
+              unconfirmed,
+              key: const Key('polar-align-unconfirmed'),
+              textAlign: TextAlign.right,
+              style: const TextStyle(fontSize: _smallFont, color: AraColors.accentBusy, height: 1.3),
             ),
           ),
         ],
@@ -1067,12 +721,12 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   /// [fill]: the card is stretched to its row's height and the bullseye
   /// centers in the spare room. [readout] false leaves the numbers to
   /// [_readoutStrip].
-  Widget _alignmentCard(PolarAlignLive live, Color color, bool single, {bool fill = false, bool readout = true}) {
+  Widget _alignmentCard(PolarAlignLive live, Color color, {bool fill = false, bool readout = true}) {
     final range = bullseyeRangeArcmin(live.totalErrorArcmin);
     final reticle = nearPoleReticle(live.totalErrorArcmin);
     final ring = reticle
-        ? 'Reticle ${range.toStringAsFixed(0)}′ · rings 30″'
-        : 'Ring ${range >= 60 ? '${(range / 60).toStringAsFixed(0)}°' : '${range.toStringAsFixed(0)}′'}';
+        ? context.l10n.polarReticle(range.toStringAsFixed(0))
+        : context.l10n.polarRing(range >= 60 ? '${(range / 60).toStringAsFixed(0)}°' : '${range.toStringAsFixed(0)}′');
     // Square, as large as the spare room allows up to a size that still reads
     // as an instrument rather than a poster.
     final bullseye = ConstrainedBox(
@@ -1091,7 +745,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
     final body = [
           Row(
             children: [
-              _sectionLabel('Alignment'),
+              _sectionLabel(context.l10n.polarAlignmentHeader),
               const Spacer(),
               // The reticle label is the long one: scale it down in a narrow
               // column rather than overflow the header.
@@ -1122,12 +776,16 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
           Column(
             key: const Key('polar-align-readout'),
             children: [
-              _sectionLabel('Total error'),
+              _sectionLabel(context.l10n.polarTotalError),
               const SizedBox(height: 2),
               FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Text(
-                  formatArcmin(live.totalErrorArcmin),
+                  // #2072 the total with its 1σ: "+0.2′ ± 1.1′".
+                  live.totalSigmaArcmin == null
+                      ? formatArcmin(context.l10n, live.totalErrorArcmin)
+                      : polarErrorWithSigmaText(context.l10n, formatArcmin(context.l10n, live.totalErrorArcmin), live.totalSigmaArcmin),
+                  key: const Key('polar-align-total'),
                   style: TextStyle(
                     fontSize: _short ? _heroFontShort : _heroFont,
                     fontWeight: FontWeight.w300,
@@ -1137,16 +795,24 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
                   ),
                 ),
               ),
+              // P3 no σ from the rig: the number is not shown as exact.
+              if (live.totalErrorArcmin != null && live.totalSigmaArcmin == null)
+                Text(context.l10n.paAccuracyUnknownShort,
+                    key: const Key('polar-accuracy-unknown'),
+                    style: const TextStyle(fontSize: _smallFont, color: AraColors.textSecondary)),
               const SizedBox(height: 20),
               const Divider(height: 1, color: AraColors.frameDivider),
               const SizedBox(height: 18),
-              IntrinsicHeight(
-                child: Row(
-                  children: [
-                    Expanded(child: _axisStat('Altitude', live.altErrorArcmin, polarAltHint(context.l10n, live.altErrorArcmin), color)),
-                    const VerticalDivider(width: 1, color: AraColors.frameDivider),
-                    Expanded(child: _axisStat('Azimuth', live.azErrorArcmin, polarAzHint(context.l10n, live.azErrorArcmin, southern: _southern), color, note: _azimuthNote(live.azErrorArcmin))),
-                  ],
+              PolarStale(
+                live: live,
+                child: IntrinsicHeight(
+                  child: Row(
+                    children: [
+                      Expanded(child: _axisStat(context.l10n.polarAltitude, live.altErrorArcmin, live.altSigmaArcmin, polarAltHint(context.l10n, live.altErrorArcmin), color)),
+                      const VerticalDivider(width: 1, color: AraColors.frameDivider),
+                      Expanded(child: _axisStat(context.l10n.polarAzimuth, live.azErrorArcmin, live.azSigmaArcmin, polarAzHint(context.l10n, live.azErrorArcmin, southern: _southern), color, note: _azimuthNote(live.azErrorArcmin))),
+                    ],
+                  ),
                 ),
               ),
               if (_bolt.nudge case final nudge?) ...[
@@ -1165,15 +831,6 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
             ],
           ),
           ],
-          if (single) ...[
-            const SizedBox(height: 14),
-            const Center(
-              child: Text(
-                'Turn a knob, then Take Frame.',
-                style: TextStyle(fontSize: _smallFont, color: AraColors.textSecondary),
-              ),
-            ),
-          ],
     ];
     // Filling: the bullseye takes the card's spare height (FitRow/FitPane).
     return _card(child: fill ? FitColumn(children: body) : Column(children: body));
@@ -1183,7 +840,8 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   /// axes with their knob directions, in one row.
   Widget _readoutStrip(PolarAlignLive live, Color color) {
     final total = live.totalErrorArcmin;
-    final rating = total == null ? null : polarErrorRating(total);
+    // #2072 rated on the error plus twice its 1σ.
+    final rating = total == null || live.shifted ? null : polarErrorRating(polarRatedArcmin(total, live.totalSigmaArcmin), context.l10n);
     final row = Row(
         key: const Key('polar-align-readout'),
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1191,12 +849,15 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
           Expanded(
             child: Column(
               children: [
-                _sectionLabel('Total error'),
+                _sectionLabel(context.l10n.polarTotalError),
                 const SizedBox(height: 2),
                 FittedBox(
                   fit: BoxFit.scaleDown,
                   child: Text(
-                    formatArcmin(total),
+                    total == null || live.totalSigmaArcmin == null
+                        ? formatArcmin(context.l10n, total)
+                        : polarErrorWithSigmaText(context.l10n, formatArcmin(context.l10n, total), live.totalSigmaArcmin),
+                    key: const Key('polar-align-total'),
                     style: TextStyle(
                       fontSize: _axisFontShort,
                       fontWeight: FontWeight.w300,
@@ -1206,6 +867,11 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
                     ),
                   ),
                 ),
+                // P3 no σ from the rig: the number is not shown as exact.
+                if (total != null && live.totalSigmaArcmin == null)
+                  Text(context.l10n.paAccuracyUnknownShort,
+                      key: const Key('polar-accuracy-unknown'),
+                      style: const TextStyle(fontSize: _smallFont, color: AraColors.textSecondary)),
                 if (rating != null) ...[
                   const SizedBox(height: 10),
                   Text(rating.$1, style: TextStyle(fontSize: _hintFontShort, fontWeight: FontWeight.w700, color: color)),
@@ -1213,15 +879,15 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
               ],
             ),
           ),
-          Expanded(child: _axisStat('Altitude', live.altErrorArcmin, polarAltHint(context.l10n, live.altErrorArcmin), color)),
-          Expanded(child: _axisStat('Azimuth', live.azErrorArcmin, polarAzHint(context.l10n, live.azErrorArcmin, southern: _southern), color, note: _azimuthNote(live.azErrorArcmin))),
+          Expanded(child: _axisStat(context.l10n.polarAltitude, live.altErrorArcmin, live.altSigmaArcmin, polarAltHint(context.l10n, live.altErrorArcmin), color)),
+          Expanded(child: _axisStat(context.l10n.polarAzimuth, live.azErrorArcmin, live.azSigmaArcmin, polarAzHint(context.l10n, live.azErrorArcmin, southern: _southern), color, note: _azimuthNote(live.azErrorArcmin))),
         ],
       );
     return _card(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Column(
         children: [
-          row,
+          PolarStale(live: live, child: row),
           if (_bolt.nudge case final nudge?) ...[
             const SizedBox(height: 8),
             _nudgeLine(nudge),
@@ -1236,6 +902,11 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   /// camera sits where it reads the altitude bolt poorly. #2082 a measurement
   /// whose point stayed scattered after its retake says so too.
   List<Widget> _readoutCaution(PolarAlignLive live) => [
+        // P3 whether the smoothed readout has settled; in Single, what to do.
+        if (polarSteadyText(context.l10n, live, single: _single) != null) ...[
+          const SizedBox(height: 12),
+          Center(child: PolarSteadyIndicator(live: live, single: _single, fontSize: _smallFont)),
+        ],
         if (live.readoutCaution == PolarAlignReadoutCautions.altitudeWeak &&
             (live.phase == PolarAlignStates.adjusting || live.phase == PolarAlignStates.paused)) ...[
           const SizedBox(height: 12),
@@ -1243,6 +914,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
               key: const Key('polar-align-readout-caution')),
         ],
         if (live.measurementNoisy &&
+            !live.shifted &&
             (live.phase == PolarAlignStates.adjusting || live.phase == PolarAlignStates.paused)) ...[
           const SizedBox(height: 12),
           _callout(context.l10n.polarNoisyMeasurement, AraColors.accentBusy, Icons.grain,
@@ -1269,15 +941,17 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   /// 5-minute exposure, and a Moon-width comparison.
   Widget _meaningCard(PolarAlignLive live, Color color) {
     final total = live.totalErrorArcmin;
-    final offset = total == null ? null : formatPoleOffset(total);
-    final rating = total == null ? null : polarErrorRating(total);
+    final offset = total == null ? null : formatPoleOffset(total, context.l10n);
+    // #2072 rated on the error plus twice its 1σ: "0.2′ ± 1.3′" is not Excellent.
+    final rated = total == null ? null : polarRatedArcmin(total, live.totalSigmaArcmin);
+    final rating = rated == null ? null : polarErrorRating(rated, context.l10n);
     final drift = total == null ? null : maxDriftArcsec(total, 300);
     return _card(
       key: const Key('polar-align-meaning'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _sectionLabel('Alignment quality'),
+          _sectionLabel(context.l10n.polarQualityHeader),
           const SizedBox(height: 12),
           // Distance from the pole on the left, the verdict on the right.
           Row(
@@ -1296,7 +970,10 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
                       ),
                     ),
                     Text(
-                      offset?.$2 ?? 'waiting for a solve',
+                      // P3 the distance with its 1σ, never a bare number.
+                      offset == null
+                          ? context.l10n.polarWaitingSolve
+                          : '${offset.$2} · ${live.totalSigmaArcmin == null ? context.l10n.paAccuracyUnknownShort : '± ${formatPoleOffset(live.totalSigmaArcmin!, context.l10n).$1}'}',
                       style: const TextStyle(fontSize: 16, color: AraColors.textSecondary),
                     ),
                   ],
@@ -1317,7 +994,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(polarErrorRatingIcon(total!), size: 34, color: color),
+                          Icon(polarErrorRatingIcon(rated!), size: 34, color: color),
                           const SizedBox(width: 10),
                           Text(rating.$1,
                               style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700, color: color)),
@@ -1341,22 +1018,22 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
             children: [
               Expanded(
                 child: _fact(
-                  'Star drift in a 5-min exposure',
+                  context.l10n.polarStarDrift,
                   drift == null
                       ? '—'
-                      : 'up to ${drift < 10 ? drift.toStringAsFixed(1) : drift.round().toString()}″',
+                      : context.l10n.polarDriftUpTo('${context.l10n.decimal(drift, drift < 10 ? 1 : 0)}″'),
                 ),
               ),
               const SizedBox(width: 16),
               Expanded(
-                child: _fact('Compared with the Moon', total == null ? '—' : moonWidthComparison(total)),
+                child: _fact(context.l10n.polarMoonCompare, total == null ? '—' : moonWidthComparison(context.l10n, total)),
               ),
             ],
           ),
           const SizedBox(height: 14),
-          const Text(
-            '1° = 60′ (arcminutes)  ·  1′ = 60″ (arcseconds)  ·  the Moon is about 30′ across',
-            style: TextStyle(fontSize: 13, color: AraColors.textSecondary),
+          Text(
+            context.l10n.polarUnitsNote,
+            style: const TextStyle(fontSize: 13, color: AraColors.textSecondary),
           ),
         ],
       ),
@@ -1376,7 +1053,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   }
 
   /// [note]: after the label, on its line (#2083: the azimuth's convention).
-  Widget _axisStat(String label, double? value, (IconData, String) hint, Color color, {String? note}) {
+  Widget _axisStat(String label, double? value, double? sigma, (IconData, String) hint, Color color, {String? note}) {
     return Column(
       children: [
         if (note == null)
@@ -1394,11 +1071,17 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
         FittedBox(
           fit: BoxFit.scaleDown,
           child: Text(
-            formatArcmin(value),
+            formatArcmin(context.l10n, value),
             style: TextStyle(
                 fontSize: _short ? _axisFontShort : _axisFont, fontWeight: FontWeight.w600, height: 1.1, fontFeatures: _tabular),
           ),
         ),
+        // P3 the axis's own 1σ, so the number never reads as exact.
+        if (value != null)
+          Text(
+            sigma == null ? context.l10n.paAccuracyUnknownShort : '± ${formatSigmaArcmin(context.l10n, sigma)}',
+            style: const TextStyle(fontSize: _smallFont, color: AraColors.textSecondary, fontFeatures: _tabular),
+          ),
         const SizedBox(height: 10),
         // The knob direction as a bold tinted capsule — the thing to act on,
         // readable from the mount with less-than-perfect eyesight.
@@ -1435,9 +1118,9 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
       return SectionNotLoaded(section: loaded, padding: EdgeInsets.zero, onRetry: _loadSettings);
     }
     // One literal names both the visible label and the field for a screen reader.
-    const exposureLabel = Text(
-      'Exposure',
-      style: TextStyle(fontSize: _textFont, color: AraColors.textSecondary),
+    final exposureLabel = Text(
+      context.l10n.polarExposure,
+      style: const TextStyle(fontSize: _textFont, color: AraColors.textSecondary),
     );
     return Wrap(
       crossAxisAlignment: WrapCrossAlignment.center,
@@ -1461,7 +1144,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
                   ),
                   decoration: const InputDecoration(
                     isDense: true,
-                    suffixText: 's',
+                    suffixText: 's', // l10n-ok
                     border: OutlineInputBorder(),
                   ),
                   onSubmitted: (_) => _commitExposure(),
@@ -1477,16 +1160,16 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
         SegmentedButton<String>(
           key: const Key('polar-align-mode'),
           showSelectedIcon: false,
-          segments: const [
+          segments: [
             ButtonSegment(
               value: PolarAlignLoopModes.loop,
-              label: Text('Loop'),
-              icon: Icon(Icons.loop),
+              label: Text(context.l10n.polarLoop),
+              icon: const Icon(Icons.loop),
             ),
             ButtonSegment(
               value: PolarAlignLoopModes.single,
-              label: Text('Single'),
-              icon: Icon(Icons.camera),
+              label: Text(context.l10n.polarSingle),
+              icon: const Icon(Icons.camera),
             ),
           ],
           selected: {settings.loopMode},
@@ -1502,19 +1185,19 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
   /// [imageHeight] null: the image takes the card's spare height (the card
   /// needs a bounded height).
   Widget _cameraCard(PolarAlignLive live, {double? imageHeight}) {
-    // #2082 the rough stage, or the profile's camera set to main.
-    final coarse = live.usesMainCamera;
+    // #2082 the profile's camera set to main.
+    final mainCamera = live.usesMainCamera;
     // The main camera's snapshot has no preview endpoint: the card shows the solve readout only.
-    final jpeg = coarse ? null : ref.watch(polarAlignFrameProvider);
+    final jpeg = mainCamera ? null : ref.watch(polarAlignFrameProvider);
     final fill = imageHeight == null;
     final body = [
           Row(
             children: [
-              _sectionLabel(coarse ? 'Main camera' : 'Guide camera'),
+              _sectionLabel(mainCamera ? context.l10n.polarKnobCameraMain : context.l10n.polarKnobCameraGuide),
               const Spacer(),
               if (jpeg != null)
-                const Text('Tap to enlarge',
-                    style: TextStyle(fontSize: _smallFont, color: AraColors.textSecondary)),
+                Text(context.l10n.polarTapEnlarge,
+                    style: const TextStyle(fontSize: _smallFont, color: AraColors.textSecondary)),
             ],
           ),
           const SizedBox(height: 10),
@@ -1532,7 +1215,7 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
                         children: [
                           const Icon(Icons.photo_camera_outlined, size: 28, color: AraColors.textDisabled),
                           const SizedBox(height: 8),
-                          Text(coarse ? 'Main-camera solves (no preview)' : 'Waiting for the first frame…',
+                          Text(mainCamera ? context.l10n.paNoPreview : context.l10n.bahtinovFrameWaiting,
                               style: const TextStyle(fontSize: _textFont, color: AraColors.textSecondary)),
                         ],
                       ),
@@ -1594,20 +1277,25 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
       children.add(const SizedBox(height: 6));
       children.add(Text(
         exposing
-            ? 'Exposing ${elapsed.toStringAsFixed(1)} / ${exposure.toStringAsFixed(1)} s…'
-            : 'Downloading and solving… ${elapsed.toStringAsFixed(1)} s',
+            ? context.l10n.polarFrameExposing(context.l10n.decimal(elapsed, 1), context.l10n.decimal(exposure, 1))
+            : context.l10n.polarFrameSolving(context.l10n.decimal(elapsed, 1)),
         key: const Key('polar-align-frame-progress'),
         style: style,
       ));
     }
     final last = live.lastFrame;
+    final exposure = last == null ? '' : _secondsLabel(context.l10n, last.exposureSeconds * 1000);
+    final capture = last == null ? '' : _secondsLabel(context.l10n, last.captureMs);
+    final solve = last?.solveMs == null ? '—' : _secondsLabel(context.l10n, last!.solveMs!);
+    final pointing = last == null || !last.solved || last.raDeg == null || last.decDeg == null
+        ? null
+        : context.l10n.polarFramePointing(formatRaHms(last.raDeg!), formatDecDms(last.decDeg!));
     if (last != null && _short) {
       // A short window: timings and pointing on one line, so the image keeps
       // the card's height.
       children.add(Text(
-        '${last.exposureSeconds.toStringAsFixed(1)} s · capture ${_secondsLabel(last.captureMs)} · '
-        'solve ${last.solveMs == null ? '—' : _secondsLabel(last.solveMs!)} · '
-        '${last.solved && last.raDeg != null && last.decDeg != null ? 'RA ${formatRaHms(last.raDeg!)}  Dec ${formatDecDms(last.decDeg!)}' : 'did not solve'}',
+        '${context.l10n.polarFrameTimes(exposure, capture, solve)} · '
+        '${pointing ?? context.l10n.polarFrameNotSolved}',
         key: const Key('polar-align-last-frame'),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
@@ -1615,16 +1303,12 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
       ));
     } else if (last != null) {
       children.add(Text(
-        'Last frame: ${last.exposureSeconds.toStringAsFixed(1)} s exposure · '
-        'capture ${_secondsLabel(last.captureMs)} · '
-        'solve ${last.solveMs == null ? '—' : _secondsLabel(last.solveMs!)}',
+        context.l10n.polarLastFrame(exposure, capture, solve),
         key: const Key('polar-align-last-frame'),
         style: style,
       ));
       children.add(Text(
-        last.solved && last.raDeg != null && last.decDeg != null
-            ? 'Solved: RA ${formatRaHms(last.raDeg!)}  Dec ${formatDecDms(last.decDeg!)}'
-            : 'Did not solve',
+        pointing == null ? context.l10n.polarDidNotSolve : context.l10n.polarSolvedAt(pointing),
         key: const Key('polar-align-last-solve'),
         style: last.solved ? style : style.copyWith(color: AraColors.accentBusy),
       ));
@@ -1683,7 +1367,6 @@ class _PolarAlignPanelState extends ConsumerState<PolarAlignPanel> {
     );
   }
 
-  void _abort() => _run('abort polar alignment', (api) => api.stop());
 }
 
 /// Header icon: a polar-scope reticle (three rings + crosshair) with a green

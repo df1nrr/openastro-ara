@@ -68,7 +68,9 @@ namespace OpenAstroAra.Test {
             builder.Services.AddSingleton(Mock.Of<IBahtinovFocusService>());
             builder.Services.AddSingleton(Mock.Of<ICameraService>());
             builder.Services.AddSingleton(Mock.Of<IEquipmentIdentityReconciler>());
+            builder.Services.AddSingleton(Mock.Of<ITelescopeService>());
             builder.Services.AddSingleton(Mock.Of<IAutoFlatsService>());
+            builder.Services.AddSingleton(_ => new GuideDarksService(new FakeGuideDarksRig(), store: null));
             app = builder.Build();
             app.MapSequenceEndpoints();
             await app.StartAsync();

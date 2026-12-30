@@ -8,9 +8,11 @@ import '../models/frame_histogram.dart';
 import '../models/guider_status.dart';
 import '../models/sequence/sequence_summary.dart';
 import '../models/stats/guiding_rms.dart';
+import '../models/ws_event_types.dart';
 import '../services/storage_space_api.dart';
-import '../util/tonight_sky_local.dart';
+import '../util/sky_tonight.dart';
 import '../widgets/imaging/histogram_strip.dart' show frameHistogramProvider;
+import 'alarm/local_emergency_stop_state.dart' show emergencyStopInFlightProvider;
 import 'equipment/camera_state.dart';
 import 'equipment/focuser_state.dart';
 import 'equipment/mount_state.dart';
@@ -19,16 +21,20 @@ import 'equipment/weather_state.dart';
 import 'focus/autofocus_live_state.dart';
 import 'guider/guide_step_state.dart';
 import 'guider/guider_state.dart';
+import 'imaging/exposure_activity_state.dart';
 import 'sequencer/sequence_list_state.dart';
 import 'settings/safety_policies_state.dart';
 import 'settings/site_settings_state.dart';
+import 'software_state.dart' show RigAway, rigAwayProvider;
+import 'simple_calibration_state.dart' show simpleCalibrationProvider;
 import 'simple_messages_state.dart';
+import 'simple_plan_frame_state.dart';
 import 'simple_run_state.dart';
 import 'sky_atlas/tonight_sky_state.dart' show clockProvider, skyClockProvider;
 import 'stats/guiding_rms_state.dart';
 import 'ws/ws_providers.dart';
 
-// Monitor (#1724): Simple Mode's full-screen, read-only view of the Session.
+// Monitor (#1724): the full-screen, read-only view of the Session, in both looks.
 // Every rule of the screen lives here; the screen renders [MonitorSnapshot]
 // and holds no logic, timers or fetches of its own (ADR 0013).
 
@@ -52,11 +58,21 @@ enum MonitorStatus {
 
 /// The top line's condition, the first that applies in this order (#1724).
 enum MonitorVerdictKind {
+  // An Emergency Stop sent from this app is on its way (#1911).
+  stopping,
   linkLost,
+  // The link is gone because someone shut the rig down or restarted it.
+  rigShutsDown,
+  rigRestarts,
+  // The link is gone because the SBC gets new software.
+  rigUpdates,
   // Emergency Stop's outcome, or an error: Monitor draws no pills (#1724
   // re-audit), so the top line says it.
   message,
   deviceDropped,
+  // #1871 — the guider is there and its camera is not; [MonitorVerdict.text]
+  // is the daemon's token for why.
+  guideCameraGone,
   unsafe,
   question,
   starLost,
@@ -66,12 +82,19 @@ enum MonitorVerdictKind {
   waitingForFlip,
   paused,
   waitingForYou,
+  // The rig waits for a device that does not answer yet after its boot (#1901).
+  waitingForDevice,
   waitingForDark,
+  // The run ended with a failed step or on an error: its reason, until the
+  // next run (the end-of-run pill fades; an app opened later had none).
+  runHadErrors,
+  // It gave up before its first step: the rig was not free (#1185).
+  runNeverBegan,
   noPlan,
   allGood,
 }
 
-/// The gear a top line can name.
+/// The gear a top line can name, as [EquipmentDeviceType] names it.
 enum MonitorDevice { mount, camera, guider, focuser, safetyMonitor, weather }
 
 class MonitorVerdict {
@@ -88,6 +111,7 @@ class MonitorVerdict {
     this.at,
     this.target,
     this.text,
+    this.turn,
   });
 
   final MonitorVerdictKind kind;
@@ -110,6 +134,9 @@ class MonitorVerdict {
 
   /// The daemon's own words (a pause's reason, the flip's current step).
   final String? text;
+
+  /// [MonitorVerdictKind.waitingForYou]: the camera has to be turned (#2344).
+  final CameraTurnInfo? turn;
 }
 
 /// The Now tile: what the rig is doing and the frame in hand.
@@ -302,7 +329,7 @@ class MonitorGuider {
   final DateTime? lastDither;
 }
 
-enum MonitorGuiderWord { guiding, starLost, disconnected, idle, working }
+enum MonitorGuiderWord { guiding, starLost, disconnected, cameraGone, idle, working }
 
 /// One saved frame's quality, for the Last frame trends.
 class MonitorFrame {
@@ -485,8 +512,31 @@ class MonitorLinkDown extends Notifier<DateTime?> {
 
 final monitorLinkDownProvider = NotifierProvider<MonitorLinkDown, DateTime?>(MonitorLinkDown.new);
 
-/// The gear seen connected since Simple Mode opened: only these count as
-/// dropped when they disconnect. The shell keeps it alive.
+/// The run Monitor shows: the picked sequence's, else the one at work on the
+/// rig. In the full UI a run goes on while another sequence is open. Simple
+/// Mode's own calibration run is no night and stays out.
+final monitorRunProvider = Provider.autoDispose<SequenceRunStateInfo?>((ref) {
+  final picked = ref.watch(sequenceRunStateProvider).value;
+  if (picked?.state?.isActive ?? false) return picked;
+  final calibration = ref.watch(simpleCalibrationProvider)?.sequenceId;
+  final other = ref.watch(
+    rigRunsProvider.select(
+      (runs) => runs.entries
+          .where(
+            (r) =>
+                r.value.isActive &&
+                r.key != picked?.sequenceId &&
+                r.key != calibration,
+          )
+          .firstOrNull
+          ?.key,
+    ),
+  );
+  return other == null ? picked : ref.watch(rigRunProvider(other)).value ?? picked;
+});
+
+/// The gear seen connected since the app opened: only these count as
+/// dropped when they disconnect. [MonitorTrendsListener] keeps it alive.
 class MonitorSeenConnected extends Notifier<Set<MonitorDevice>> {
   @override
   Set<MonitorDevice> build() {
@@ -513,7 +563,7 @@ class MonitorCoolerOff extends Notifier<DateTime?> {
   @override
   DateTime? build() {
     final cam = ref.watch(cameraStatusProvider).value;
-    final active = ref.watch(sequenceRunStateProvider.select((s) => s.value?.state?.isActive ?? false));
+    final active = ref.watch(monitorRunProvider.select((s) => s?.state?.isActive ?? false));
     final ccd = cam?.ccdTemperature, target = cam?.coolerSetpointC;
     final off = active &&
         cam != null &&
@@ -527,16 +577,21 @@ class MonitorCoolerOff extends Notifier<DateTime?> {
 
 final monitorCoolerOffProvider = NotifierProvider<MonitorCoolerOff, DateTime?>(MonitorCoolerOff.new);
 
-/// The current run's saved frames and their quality, from when Simple Mode
+/// The current run's saved frames and their quality, from when the app
 /// opens (so a Monitor opened mid-run takes its session start from there):
 /// one per `frame.complete`, filled in again on its `frame.analyzed`. A new
-/// run starts over. The shell keeps it alive while Simple Mode shows.
+/// run starts over. [MonitorTrendsListener] keeps it alive in both looks.
 class MonitorTrends extends Notifier<List<MonitorFrame>> {
   String? _runId;
 
   @override
   List<MonitorFrame> build() {
-    ref.listen(sequenceRunStateProvider.select((s) => s.value?.runId), (_, run) {
+    // Only a run at work: the picked sequence's last one may show again when
+    // another run ends.
+    ref.listen(
+        monitorRunProvider.select(
+          (s) => (s?.state?.isActive ?? false) ? s!.runId : null,
+        ), (_, run) {
       if (run != null && run.isNotEmpty && run != _runId) {
         _runId = run;
         state = const [];
@@ -544,11 +599,15 @@ class MonitorTrends extends Notifier<List<MonitorFrame>> {
     });
     ref.listen(wsEventsProvider, (_, next) {
       final e = next.asData?.value;
-      if (e == null || (e.type != 'frame.complete' && e.type != 'frame.analyzed')) return;
-      final id = e.payload['frame_id'];
+      final id = switch (e?.type) {
+        WsEventTypes.frameComplete => e!.payloadAs(FrameCompletePayload.fromJson)?.frameId,
+        WsEventTypes.frameAnalyzed => e!.payloadAs(FrameAnalyzedPayload.fromJson)?.frameId,
+        _ => null,
+      };
+      if (id == null || id.isEmpty) return;
       // Only a run's frames: a shot or Live View is not the night's trend.
-      final active = ref.read(sequenceRunStateProvider).value?.state?.isActive ?? false;
-      if (id is String && id.isNotEmpty && active) unawaited(_read(id));
+      final active = ref.read(monitorRunProvider)?.state?.isActive ?? false;
+      if (active) unawaited(_read(id));
     });
     return const [];
   }
@@ -564,7 +623,15 @@ class MonitorTrends extends Notifier<List<MonitorFrame>> {
       }
       final stars = h.stars, clipped = h.clippedStars;
       // The guiding series gains this frame's point (reused client, ADR 0013).
-      if (ref.mounted) unawaited(ref.read(guidingRmsProvider.notifier).refresh());
+      // A read that fails keeps the series it has.
+      if (ref.mounted) {
+        unawaited(
+          ref
+              .read(guidingRmsProvider.notifier)
+              .refresh()
+              .catchError((Object _) {}),
+        );
+      }
       add(MonitorFrame(
         id: id,
         hfr: h.hfr,
@@ -628,9 +695,23 @@ class MonitorState extends Notifier<MonitorSnapshot> {
       return MonitorSnapshot(
         asOf: last.asOf,
         frozenSince: since,
-        verdict: failed != null
+        verdict: ref.watch(emergencyStopInFlightProvider)
+            ? _stopping
+            : failed != null
             ? monitorMessageVerdict(failed)
-            : MonitorVerdict(MonitorVerdictKind.linkLost, MonitorStatus.fault, at: since),
+            : switch (ref.watch(rigAwayProvider)) {
+                null => MonitorVerdict(MonitorVerdictKind.linkLost, MonitorStatus.fault, at: since),
+                // Not known yet whether anything is wrong.
+                RigAway.asks => last.verdict,
+                final away => MonitorVerdict(
+                    switch (away) {
+                      RigAway.restarts => MonitorVerdictKind.rigRestarts,
+                      RigAway.updates => MonitorVerdictKind.rigUpdates,
+                      _ => MonitorVerdictKind.rigShutsDown,
+                    },
+                    MonitorStatus.changing,
+                  ),
+              },
         now: last.now,
         upNext: last.upNext,
         target: last.target,
@@ -646,7 +727,8 @@ class MonitorState extends Notifier<MonitorSnapshot> {
   }
 
   MonitorSnapshot _live(DateTime now, DateTime? down) {
-    final info = ref.watch(sequenceRunStateProvider).value;
+    ref.watch(guiderPollProvider);
+    final info = ref.watch(monitorRunProvider);
     final run = ref.watch(simpleRunProvider);
     final cam = ref.watch(cameraStatusProvider).value;
     final mount = ref.watch(mountProvider).value;
@@ -660,7 +742,8 @@ class MonitorState extends Notifier<MonitorSnapshot> {
     final storage = ref.watch(storageSpaceProvider).value;
     final coolerOff = ref.watch(monitorCoolerOffProvider);
     final trends = ref.watch(monitorTrendsProvider);
-    final site = ref.watch(siteSettingsProvider).value ?? const SiteSettings();
+    // Null until the rig's copy (or the offline cache's) is in: no dark, no curve.
+    final site = ref.watch(siteSettingsProvider).value;
     final guidingRms = ref.watch(guidingRmsProvider).value;
     ref.watch(skyClockProvider);
 
@@ -670,15 +753,20 @@ class MonitorState extends Notifier<MonitorSnapshot> {
     final waitLeft = active ? info?.meridianWaitLeft : null;
     // The daemon says `flipping` for the whole flip trigger, the pass-meridian wait included; while that wait runs the mount stands still.
     final flipping = active && info?.meridianFlip?.state == 'flipping' && waitLeft == null;
-    final startAt = !active && run.startAt != null && run.startAt!.isAfter(now) ? run.startAt : null;
+    final startAt = run.started && !active ? simpleStartAhead(run.sequenceId, run.startAt, info, now) : null;
     final ours = run.sequenceId != null && info?.sequenceId == run.sequenceId;
-    final targets = ours || !run.started ? run.targets : const <SimpleTarget>[];
+    final targets = ours || (!run.started && !active) ? run.targets : const <SimpleTarget>[];
     final captured = info?.framesCaptured ?? 0;
-    final progress = simpleTargetProgress(targets, captured);
-    final cur = targets.isEmpty ? -1 : simpleCurrentTarget(targets, captured);
+    final at = simpleProgress(
+      targets,
+      captured,
+      block: ours ? info?.currentBlockName : null,
+      done: ours ? ref.watch(simplePlanFramesProvider).value : null,
+    );
+    final progress = at.rows;
+    final cur = targets.isEmpty ? -1 : at.current;
     final target = cur < 0 ? null : targets[cur];
     final done = cur < 0 ? const <int>[] : progress[cur];
-    final step = target == null ? -1 : _currentStep(target, done);
     double leftOn(int i) => [
           for (var r = 0; r < targets[i].steps.length; r++)
             (targets[i].steps[r].frameCount - progress[i][r]) * targets[i].steps[r].exposureSeconds,
@@ -687,13 +775,21 @@ class MonitorState extends Notifier<MonitorSnapshot> {
           for (var r = 0; r < targets[i].steps.length; r++) progress[i][r] * targets[i].steps[r].exposureSeconds,
         ].fold(0.0, (a, b) => a + b);
 
-    // The frame in hand, from the camera's own progress (#1755).
-    final exposing = active && !paused && !awaitingUser && cam != null && cam.runtimeState == 'exposing';
-    final sub = step < 0 ? null : target!.steps[step].exposureSeconds;
-    final pct = cam?.exposureProgressPct;
-    final frameEndsAt = exposing && sub != null && pct != null
-        ? now.add(Duration(milliseconds: (sub * (1 - pct.clamp(0, 100) / 100) * 1000).round()))
-        : null;
+    // The frame in hand and when it ends (#1755, #1911).
+    // Only the plan's own frame counts: the camera also takes pictures to centre
+    // on, to focus with and to check.
+    final shot = ref.watch(exposureActivityProvider.select((s) => s?.kind));
+    final text = info?.currentInstructionDescription;
+    final imaging = active &&
+        !paused &&
+        !awaitingUser &&
+        simpleTakesFrame(text, shot);
+    final inHand = target == null ? null : simpleFrameInHand(target, done, text);
+    final step = inHand?.step ?? -1;
+    final sub = inHand?.seconds;
+    final end = imaging && sub != null && simpleTakesFrame(text, shot, light: true) ? ref.watch(lightFrameEndProvider(sub)) : null;
+    final frameEndsAt = end != null && end.isAfter(now) ? end : null;
+    final exposing = imaging && (frameEndsAt != null || cam?.runtimeState == 'exposing');
 
     // Gear: a tile for what the profile has (the daemon reports a device
     // only when its slot is filled), red when it has dropped.
@@ -720,6 +816,14 @@ class MonitorState extends Notifier<MonitorSnapshot> {
         : dropped(MonitorDevice.weather, weatherSt)
         ? MonitorDevice.weather
         : null;
+    final waitingDevice = [
+      if (mount?.isWaiting ?? false) MonitorDevice.mount,
+      if (cam?.isWaiting ?? false) MonitorDevice.camera,
+      if (guider?.connectionState == GuiderConnectionState.waiting) MonitorDevice.guider,
+      if (focuser?.isWaiting ?? false) MonitorDevice.focuser,
+      if (safetyMon?.isWaiting ?? false) MonitorDevice.safetyMonitor,
+      if (weatherSt?.isWaiting ?? false) MonitorDevice.weather,
+    ].firstOrNull;
 
     final breaches = weatherSt != null && weatherSt.isConnected && policies != null && policies.weatherTriggersEnabled
         ? weatherBreaches(weatherSt, policies)
@@ -733,8 +837,11 @@ class MonitorState extends Notifier<MonitorSnapshot> {
     // hide them (re-audit 3, 4).
     final failed = messages.where(monitorFailedSticky).firstOrNull;
     final error = messages
-        .where((m) => !monitorFailedSticky(m) && (m.sticky || m.kind == SimpleMessageKind.error))
+        .where((m) => !m.fromRig && !monitorFailedSticky(m) && (m.sticky || m.kind == SimpleMessageKind.error))
         .firstOrNull;
+    // The rig's notices stay until they are read, so anything wrong now, and a
+    // plan that waits for the person, goes first.
+    final notice = messages.where((m) => m.fromRig).firstOrNull;
     final starLost = guider != null && guider.isConnected && guider.runtimeState == GuiderRuntimeState.starLost;
 
     // Low disk: the Queue's frames left need more than the drive has free,
@@ -750,10 +857,14 @@ class MonitorState extends Notifier<MonitorSnapshot> {
         free < framesLeft * lastDims.width! * lastDims.height! * 2;
     final cooler = coolerOff != null && now.difference(coolerOff) >= kMonitorCoolerHold;
 
-    final verdict = failed != null
+    final verdict = ref.watch(emergencyStopInFlightProvider)
+        ? _stopping
+        : failed != null
         ? monitorMessageVerdict(failed)
         : droppedDevice != null
         ? MonitorVerdict(MonitorVerdictKind.deviceDropped, MonitorStatus.fault, device: droppedDevice)
+        : guider?.cameraGone ?? false
+        ? MonitorVerdict(MonitorVerdictKind.guideCameraGone, MonitorStatus.fault, text: guider!.guideCameraLost)
         : unsafeMonitor || breaches.isNotEmpty
         ? MonitorVerdict(MonitorVerdictKind.unsafe, MonitorStatus.warning, breach: breaches.firstOrNull)
         : error != null
@@ -775,7 +886,19 @@ class MonitorState extends Notifier<MonitorSnapshot> {
         : paused
         ? MonitorVerdict(MonitorVerdictKind.paused, MonitorStatus.changing, text: info?.reasonText)
         : awaitingUser
-        ? MonitorVerdict(MonitorVerdictKind.waitingForYou, MonitorStatus.warning, text: info?.reasonText)
+        ? MonitorVerdict(MonitorVerdictKind.waitingForYou, MonitorStatus.warning,
+            text: info?.reasonText, turn: info?.cameraTurn)
+        : notice != null
+        ? monitorMessageVerdict(notice)
+        // 2026-12-03 — the run ended with a failed step or on an error: its
+        // reason stays on the top line until the next run, not "no plan".
+        : startAt == null && simpleRunEndedWithErrors(info)
+        ? MonitorVerdict(simpleRunNeverBegan(info) ? MonitorVerdictKind.runNeverBegan : MonitorVerdictKind.runHadErrors,
+            MonitorStatus.fault, text: info!.reasonText)
+        // #1901 — it can last all night (a device that stays off), so it hides
+        // neither what went wrong nor a plan that runs.
+        : waitingDevice != null && !active
+        ? MonitorVerdict(MonitorVerdictKind.waitingForDevice, MonitorStatus.changing, device: waitingDevice)
         : startAt != null
         ? MonitorVerdict(MonitorVerdictKind.waitingForDark, MonitorStatus.changing, at: startAt)
         : !active
@@ -814,8 +937,9 @@ class MonitorState extends Notifier<MonitorSnapshot> {
       frameEndsAt: frameEndsAt,
       frameSeconds: frameEndsAt == null ? null : sub,
       countdownTo: waitLeft != null ? now.add(Duration(seconds: waitLeft)) : startAt,
-      instruction: info?.currentInstructionDescription,
-      frame: target == null ? null : done.fold<int>(0, (a, b) => a + b) + (active ? 1 : 0),
+      // The top line has the camera's turn in the app's own words.
+      instruction: info?.cameraTurn == null ? info?.currentInstructionDescription : null,
+      frame: target == null ? null : active ? inHand?.frame : done.fold<int>(0, (a, b) => a + b),
       frames: target == null ? null : simplePlanTotal(target.steps),
       targetSecondsLeft: cur < 0 ? null : leftOn(cur),
       filters: filters,
@@ -830,7 +954,7 @@ class MonitorState extends Notifier<MonitorSnapshot> {
     if (active && target != null) {
       final nextFrame = done.fold<int>(0, (a, b) => a + b) + 2;
       if (nextFrame <= simplePlanTotal(target.steps)) {
-        final nextStep = _currentStep(target, [
+        final nextStep = simpleCurrentStep(target, [
           for (var r = 0; r < done.length; r++) r == step ? done[r] + 1 : done[r],
         ]);
         if (nextStep >= 0) {
@@ -861,7 +985,8 @@ class MonitorState extends Notifier<MonitorSnapshot> {
     final darkKey = (site, now.millisecondsSinceEpoch ~/ 60000);
     if (darkKey != _darkKey) {
       _darkKey = darkKey;
-      _dark = monitorDarkSpan(site, now.toUtc());
+      final span = darkSpan(site, now);
+      _dark = (span.start?.toLocal(), span.end?.toLocal());
     }
     final (darkStart, darkEnd) = _dark!;
 
@@ -869,27 +994,20 @@ class MonitorState extends Notifier<MonitorSnapshot> {
     MonitorTarget? targetTile;
     if (target != null) {
       // The curve changes only with the Target or the night.
-      final curveKey = (target.raDeg, target.decDeg, site.latitudeDeg, site.longitudeDeg, darkStart, darkEnd);
+      final curveKey = (target.raDeg, target.decDeg, site?.latitudeDeg, site?.longitudeDeg, darkStart, darkEnd);
       if (curveKey != _curveKey) {
         _curveKey = curveKey;
-        final points = <double>[];
-        double? top;
-        DateTime? at;
-        if (darkStart != null && darkEnd != null && (site.latitudeDeg != 0 || site.longitudeDeg != 0)) {
-          const n = 48;
-          final span = darkEnd.difference(darkStart);
-          for (var i = 0; i <= n; i++) {
-            final t = darkStart.add(span * (i / n));
-            final alt = altitudeDegAt(target.raDeg, target.decDeg,
-                latitudeDeg: site.latitudeDeg, longitudeDeg: site.longitudeDeg, utc: t.toUtc());
-            points.add(alt);
-            if (top == null || alt > top) {
-              top = alt;
-              at = t;
-            }
-          }
-        }
-        _curve = (curve: points, max: top, transit: at);
+        final track = site == null || darkStart == null || darkEnd == null
+            ? null
+            : targetTrack(
+                site, target.raDeg, target.decDeg,
+                from: darkStart, to: darkEnd, intervals: 48,
+              );
+        _curve = (
+          curve: track?.samples.map((sample) => sample.altitudeDeg).toList() ?? [],
+          max: track?.peak?.altitudeDeg,
+          transit: track?.peak?.utc.toLocal(),
+        );
       }
       final (:curve, max: maxAlt, :transit) = _curve!;
       final spent = doneOn(cur);
@@ -965,6 +1083,8 @@ class MonitorState extends Notifier<MonitorSnapshot> {
           ? (MonitorGuiderWord.disconnected, MonitorStatus.fault)
           : !guider.isConnected
           ? (MonitorGuiderWord.disconnected, MonitorStatus.off)
+          : guider.cameraGone
+          ? (MonitorGuiderWord.cameraGone, MonitorStatus.fault)
           : starLost
           ? (MonitorGuiderWord.starLost, MonitorStatus.warning)
           : guider.isCorrecting
@@ -972,12 +1092,14 @@ class MonitorState extends Notifier<MonitorSnapshot> {
           : guider.isBusy
           ? (MonitorGuiderWord.working, MonitorStatus.changing)
           : (MonitorGuiderWord.idle, MonitorStatus.normal);
+      // The phase can still say guiding for a moment after the camera went.
+      final corrects = guider.isCorrecting && !guider.cameraGone;
       guiderTile = MonitorGuider(
         status: gStatus,
         word: gWord,
-        rms: guider.isCorrecting ? guider.rmsTotalArcsec : null,
-        ra: guider.isCorrecting ? guider.rmsRaArcsec : null,
-        dec: guider.isCorrecting ? guider.rmsDecArcsec : null,
+        rms: corrects ? guider.rmsTotalArcsec : null,
+        ra: corrects ? guider.rmsRaArcsec : null,
+        dec: corrects ? guider.rmsDecArcsec : null,
         trace: [
           for (final s in steps.length > 100 ? steps.sublist(steps.length - 100) : steps)
             if (s.raArcsec != null && s.decArcsec != null) (ra: s.raArcsec!, dec: s.decArcsec!),
@@ -1059,8 +1181,10 @@ class MonitorState extends Notifier<MonitorSnapshot> {
 
 final monitorProvider = NotifierProvider.autoDispose<MonitorState, MonitorSnapshot>(MonitorState.new);
 
+const _stopping = MonitorVerdict(MonitorVerdictKind.stopping, MonitorStatus.changing);
+
 /// A sticky failure: a stop that failed a rung or never reached the rig.
-bool monitorFailedSticky(SimpleMessage m) => m.sticky && m.kind == SimpleMessageKind.error;
+bool monitorFailedSticky(SimpleMessage m) => m.sticky && m.kind == SimpleMessageKind.error && !m.fromRig;
 
 /// A message on the top line: red for an error, amber otherwise.
 MonitorVerdict monitorMessageVerdict(SimpleMessage m) => MonitorVerdict(MonitorVerdictKind.message,
@@ -1094,40 +1218,4 @@ List<double> _rmsPerFrame(
       : all.length > frames
       ? all.sublist(all.length - frames)
       : all;
-}
-
-/// The row of [t]'s plan the next frame comes from: the first not yet full.
-int _currentStep(SimpleTarget t, List<int> done) {
-  if (t.steps.isEmpty) return -1;
-  for (var r = 0; r < t.steps.length; r++) {
-    if (done[r] < t.steps[r].frameCount) return r;
-  }
-  return math.max(0, t.steps.length - 1);
-}
-
-/// Tonight's dark at [site] (local): from the sun going below its twilight
-/// line to it coming back. While it is dark, the dark in progress. Nulls with
-/// no site set, or when it doesn't get dark within a day.
-(DateTime?, DateTime?) monitorDarkSpan(SiteSettings site, DateTime nowUtc) {
-  if (site.latitudeDeg == 0 && site.longitudeDeg == 0) return (null, null);
-  final line = twilightSunAltitudeDeg(site.twilightDefinition);
-  bool dark(DateTime t) => sunMoonAltitudeDeg(t, site.latitudeDeg, site.longitudeDeg).sunAltDeg < line;
-  final now = DateTime.utc(nowUtc.year, nowUtc.month, nowUtc.day, nowUtc.hour, nowUtc.minute);
-  DateTime? start;
-  if (dark(now)) {
-    start = now;
-    for (var m = 1; m <= 24 * 60 && dark(now.subtract(Duration(minutes: m))); m++) {
-      start = now.subtract(Duration(minutes: m));
-    }
-  } else {
-    for (var m = 1; m <= 24 * 60; m++) {
-      final t = now.add(Duration(minutes: m));
-      if (dark(t)) {
-        start = t;
-        break;
-      }
-    }
-  }
-  if (start == null) return (null, null);
-  return (start.toLocal(), nightEnd(site, start)?.toLocal());
 }

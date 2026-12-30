@@ -30,10 +30,9 @@ namespace OpenAstroAra.Server.Services;
 /// Its lifecycle (generation supersede, §32.4 background-refresh cache, Halt-before-disconnect, the §42.3
 /// probe and read health) is the shared <see cref="DeviceLifecycle{TDevice}"/> (ADR 0011). Capabilities are
 /// static, so they are read once (lazily) and cached separately from the runtime.
-/// REST-only for now — the <c>IFocuserMediator</c> unification (MoveFocuser/autofocus
-/// instructions) is the follow-up.
+/// The Sequencer and autofocus use the same service through <see cref="IFocuserPort"/> (ADR 0023).
 /// </summary>
-public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSource, IRecoverableDevice, IDisposable {
+public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSource, IRecoverableDevice, IBootConnectSource, IDisposable {
 
     private static readonly FocuserStateDto IdleRuntime = new("idle", null, null, false);
 
@@ -52,15 +51,18 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
     private Func<DiscoveredDeviceDto, IFocuserDevice> _createDevice = AlpacaFocuserDevice.Create;
     // Guarded by the lifecycle's gate, like the connection state.
     private FocuserCapabilitiesDto? _capabilities;
-    private FocuserStateDto _runtime = IdleRuntime;
+    private FocuserStateDto _runtime = IdleRuntime; // as read; what clients see is Shown
     // #1541 — direction (+1 out / -1 in) of the last move, 0 until one is made on this connection; and whether a
-    // compensated move is in flight (reported as `backlash_compensating` until a refresh reads IsMoving false). Both under _gate.
+    // compensated move is in flight (reported as `backlash_compensating` until a read after it says IsMoving false). Both under _gate.
     private int _lastDirection;
     // Sum of the backlash steps added so far (absolute focusers): hardware position = reported position + this.
     private int _backlashOffset;
     private bool _compensating;
     // Odd while a compensated Move call is in flight: only a read that starts and commits on one even value may clear the flag.
     private int _moveSequence;
+    // Goes up when a move was sent, when a move that the caller waits for has settled, and at a new zero. A runtime read
+    // that began before the last of these holds an old position, and _backlashOffset may no longer fit it: it is dropped.
+    private int _positionChanges;
 
     public FocuserService(ILogger<FocuserService>? logger = null, EquipmentEventPublisher? events = null,
             IEquipmentFaultSink? faults = null, IProfileStore? profiles = null) {
@@ -73,6 +75,9 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
     }
 
     private object _gate => _lifecycle.Gate;
+
+    // The runtime as clients see it. Caller holds the gate.
+    private FocuserStateDto Shown => FocuserBacklash.Report(_runtime, _compensating);
 
     // #1265 — bench-test knob: re-arms the refresh timer at a shorter cadence. Init-only, never used by the daemon.
     internal TimeSpan RefreshPeriod { init => _lifecycle.RefreshPeriod = value; }
@@ -93,6 +98,8 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
 
     public bool TryRecover(DiscoveredDeviceDto device) => _lifecycle.TryRecover(device);
 
+    IBootConnect? IBootConnectSource.BootConnectFor(DiscoveredDeviceDto device) => _lifecycle;
+
     public Task<FocuserDto?> GetAsync(CancellationToken ct) {
         lock (_gate) {
             ObjectDisposedException.ThrowIf(_lifecycle.IsDisposed, this);
@@ -102,9 +109,9 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
             }
             var state = _lifecycle.State;
             var connected = state == EquipmentConnectionState.Connected;
-            var runtime = connected ? _runtime : IdleRuntime;
+            var runtime = connected ? Shown : IdleRuntime;
             var caps = connected ? _capabilities : null;
-            return Task.FromResult<FocuserDto?>(new FocuserDto(device.UniqueId, device.Name, state, caps, runtime));
+            return Task.FromResult<FocuserDto?>(new FocuserDto(device.UniqueId, device.Name, state, caps, runtime, WaitingForDevice: _lifecycle.IsWaitingForDevice));
         }
     }
 
@@ -136,6 +143,7 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
             throw new InvalidOperationException("focuser is not connected");
         }
         await Task.Run(() => client.Halt(), CancellationToken.None).ConfigureAwait(false);
+        _lifecycle.RequestRefresh();
         return Accepted("focuser.halt", idempotencyKey);
     }
 
@@ -158,7 +166,7 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
             ObjectDisposedException.ThrowIf(_lifecycle.IsDisposed, this);
             client = _lifecycle.ConnectedDevice();
             caps = _capabilities;
-            runtime = _runtime;
+            runtime = Shown;
         }
         if (client is null) {
             throw new InvalidOperationException("focuser is not connected");
@@ -173,9 +181,12 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
         await Task.Run(() => client.Action(action, string.Empty), CancellationToken.None).ConfigureAwait(false);
         if (action == SetZeroAction) {
             // The hardware's count starts again at 0: no backlash steps are in it any more.
-            lock (_gate) { _backlashOffset = 0; }
+            lock (_gate) {
+                _backlashOffset = 0;
+                _positionChanges++;
+            }
         }
-        _lifecycle.Refresh();
+        _lifecycle.RequestRefresh();
         return Accepted(operationType, idempotencyKey);
     }
 
@@ -214,7 +225,7 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
                 try { client.TempComp = tc; } catch (Exception ex) { LogTempCompIgnored(ex); }
             }
             MoveCompensated(client, target);
-            _lifecycle.Refresh(); // surface IsMoving/Position promptly
+            _lifecycle.RequestRefresh(); // surface IsMoving/Position promptly
         } catch (Exception ex) {
             LogMoveFailed(ex, target);
         }
@@ -223,10 +234,11 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
     // The runtime read the lifecycle runs each tick; capabilities are read here too until they are known.
     private DeviceRead ReadRuntime(IFocuserDevice client) {
         FocuserCapabilitiesDto? knownCaps;
-        int sequence;
+        int sequence, changes;
         lock (_gate) {
             knownCaps = _capabilities;
             sequence = _moveSequence;
+            changes = _positionChanges;
         }
         var runtime = ReadRuntime(client, out var readError);
         var caps = knownCaps is null ? ReadCapabilities(client) : null;
@@ -237,13 +249,16 @@ public sealed partial class FocuserService : IFocuserService, IRetainedDeviceSou
         // drivers answer with a plain error instead): only an absolute focuser's Position is essential.
         var essential = (knownCaps?.AbsoluteFocuser ?? true) ? readError : null;
         return new DeviceRead(essential, CommitLocked: () => {
-            if (runtime.State != "moving" && sequence == _moveSequence && sequence % 2 == 0) {
-                _compensating = false; // the compensated move has settled (this read started after its dispatch)
-            }
-            _runtime = FocuserBacklash.Report(runtime with { Position = runtime.Position - _backlashOffset }, _compensating);
             if (caps is not null) {
                 _capabilities = caps;
             }
+            if (changes != _positionChanges) {
+                return; // read before the last change: the refresh after it tells
+            }
+            if (runtime.State != "moving" && sequence == _moveSequence && sequence % 2 == 0) {
+                _compensating = false; // the compensated move has settled (this read started after its dispatch)
+            }
+            _runtime = runtime with { Position = runtime.Position - _backlashOffset };
         });
     }
 

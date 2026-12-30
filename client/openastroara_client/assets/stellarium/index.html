@@ -33,43 +33,84 @@
     font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Roboto, "Segoe UI", sans-serif;
     color: var(--txt); -webkit-font-smoothing: antialiased; font-size: 13px; }
   #stel-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  /* Dark until the first sky has drawn (araFirstSky): the engine opens on a
+     bright blue day sky and fades the stars in. */
+  :root:not(.drawn) #stel-canvas { opacity: 0; }
+  #stel-canvas { transition: opacity .25s ease-out; }
+  @media (prefers-reduced-motion: reduce) { #stel-canvas { transition: none; } }
   .ui { position: absolute; z-index: 10; }
   /* ?bare=1 (Simple Mode): sky only, the app's own panels float over it. The
-     one exception is the framing box's own controls (#f-bare, #frame). */
-  .bare .ui:not(#frame):not(#f-bare) { display: none !important; }
-  /* Clear of Simple Mode's own chrome: the device strip (16 + 56 px from the top)
-     and the right rail (16 + 72 px from the right), each plus a 16 px gap. */
-  .bare #frame { left: auto; right: 104px; top: 136px; }
+     exceptions are the page's own controls Simple Mode has: Layers and Framing
+     (#bare-tools) with their cards (#l-card, #frame), and the time bar with its
+     line saying the sky is not now (#timebar, #t-note). */
+  .bare .ui:not(#frame):not(#bare-tools):not(#l-card):not(#timebar):not(#t-note) { display: none !important; }
+  /* Simple Mode's own panel scrim (AraColors.overlayScrim): the text reads
+     over a bright nebula in a sky photo too. */
+  :root.bare:not(.no-glass) { --mat: rgba(26,26,26,0.90); }
+  /* What both of Simple Mode's layouts share. Where things stand is further down:
+     upright (`.bare:not(.side)`) and sideways (`.bare.side`). The app says which
+     one it shows, never this page's own size (setSide). */
   .bare #frame .full-only { display: none; }
-  /* Simple Mode density (DESIGN.md): 44 px targets and 14 px type; the card,
-     padding and border included, stops above the bottom row (16 + 56 px plus
-     a 16 px gap). */
-  .bare #frame { box-sizing: border-box; width: 274px; max-height: calc(100% - 224px); }
-  .bare #frame .card-title, .bare #frame .frow .k, .bare #frame .frow .val, .bare #frame #f-msg { font-size: 14px; }
+  /* Simple Mode density (DESIGN.md): 44 px targets and 14 px type. */
+  .bare #frame .card-title, .bare #frame .frow .k, .bare #frame .frow .val, .bare #frame #f-msg, .bare #frame #f-dss { font-size: 14px; }
   .bare #frame .card-title .close { min-width: 44px; min-height: 44px; }
-  .bare #frame .frot button { width: 44px; height: 44px; }
-  .bare #frame .dial { width: 110px; height: 110px; }
-  .bare #frame .dial-hand { height: 46px; }
-  .bare #f-bare, .bare #frame #f-snap { min-height: 44px; font-size: 14px; }
-  /* An upright phone (the shell's #1775 deck: under 600 px wide, portrait) has
-     no right rail, and the deck and the bottom row (16 + 192 + 8 + 56 + 8 px)
-     leave no room under the box. The card docks as a strip under the status
-     card (88 + 48 + 8 px): the angle beside its title, Snap beside the dial; it
-     stops 16 px short of the view centre, where the box sits. */
-  @media (max-width: 599px) and (orientation: portrait) {
-    .bare #frame { top: 144px; left: 16px; right: 16px; width: auto; max-height: calc(50% - 160px); padding: 4px 12px 10px; }
-    .bare #frame .card-title { margin-bottom: 4px; }
-    .bare #frame .frow { position: absolute; top: 4px; right: 64px; height: 44px; padding: 0; gap: 8px; }
-    .bare #frame .frot { float: left; gap: 8px; padding: 0; }
-    .bare #frame .dial { width: 66px; height: 66px; }
-    .bare #frame .dial-hand { height: 27px; }
-    .bare #frame #f-snap { float: right; width: calc(100% - 178px); min-height: 66px; margin: 0; padding: 8px 10px; }
-    .bare #frame #f-msg { clear: both; }
-  }
-  #f-bare { display: none; left: auto; right: 104px; top: 88px; padding: 8px 14px; background: var(--mat);
+  .bare #bare-tools button, .bare #frame #f-snap { min-height: 44px; font-size: 14px; }
+  /* Simple Mode's mosaic (same steppers as the full UI's): 44 px targets. */
+  .bare #frame .stp button { width: 44px; height: 44px; font-size: 18px; }
+  .bare #frame .stp .val { min-width: 48px; font-size: 14px; }
+  .bare #frame #f-mosaic { font-size: 14px; color: var(--dim); margin-top: 6px; }
+  .bare #frame #f-panels { width: 100%; min-height: 44px; margin-top: 8px; font-size: 14px; font-weight: 600;
+    border-radius: 10px; background: var(--accent); color: #04222e; }
+  .bare #frame #f-panels:disabled { opacity: .4; cursor: default; }
+  #frame .bare-only { display: none; }
+  .bare #frame span.bare-only { display: inline; }
+  .bare #frame div.bare-only, .bare #frame button.bare-only { display: block; }
+  /* Simple Mode's Layers, Framing and Time buttons; Framing only with a picked
+     Target. */
+  #bare-tools { display: none; }
+  .bare #bare-tools { display: flex; }
+  #bare-tools button { min-width: 96px; padding: 8px 14px; background: var(--mat);
     backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur); border: 0.5px solid var(--hair);
     border-radius: 10px; box-shadow: var(--shadow); }
-  #f-bare.on { color: var(--accent); }
+  #f-bare { display: none; }
+  #bare-tools button.on { color: var(--accent); }
+
+  /* Simple Mode's Layers card, in the Framing card's place: Sky (the full UI's
+     Display) and Catalogues (its Catalogs), one set of choices for both looks. */
+  #l-card { display: none; overflow-y: auto;
+    background: var(--mat); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+    border: 0.5px solid var(--hair); border-radius: 14px; box-shadow: var(--shadow); }
+  #l-card .card-title { font-size: 16px; margin-bottom: 6px; }
+  #l-card .card-title .close { min-width: 44px; min-height: 44px; font-size: 16px; }
+  #l-card .l-tabs { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: rgba(255,255,255,0.07); margin-bottom: 4px; }
+  #l-card .l-tabs button { flex: 1; min-height: 44px; font-size: 14px; color: var(--dim); }
+  #l-card .l-tabs button.on { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+  #l-card .cat-group { font-size: 12px; font-weight: 600; color: var(--dim); text-transform: uppercase;
+    letter-spacing: .06em; margin: 10px 0 2px; }
+  #l-card .l-row { display: flex; width: 100%; min-height: 44px; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 0 4px; font-size: 14px; text-align: left; font-weight: 400; }
+  #l-card .l-row .sw { position: relative; flex: 0 0 auto; width: 40px; height: 22px; border-radius: 11px; background: #555; }
+  #l-card .l-row .sw::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+    border-radius: 50%; background: #fff; transition: left .15s ease; }
+  #l-card .l-row.on .sw { background: #1976d2; }
+  #l-card .l-row.on .sw::after { left: 21px; }
+  #l-card .l-note, #l-card #l-cat-msg { font-size: 13px; color: var(--dim); line-height: 1.35; margin: 6px 0; }
+  #l-card #l-cat-msg:empty { display: none; }
+  #l-card [hidden] { display: none; }
+
+  /* Simple Mode's hours are a card, as Layers and Framing are; while the sky
+     shows another hour an amber line says so (#t-note). The hour only moves the
+     drawing (the page's top-line `pinnedMs`). */
+  .bare #timebar button { font-weight: 600; color: var(--txt); }
+  .bare #clock { display: none; }
+  #t-note { display: none; }
+  .bare.pinned #t-note { display: flex; align-items: center; gap: 8px;
+    min-height: 36px; box-sizing: border-box; padding: 6px 12px; border-radius: 10px;
+    background: var(--mat); font-size: 14px; color: #ffd54f; }
+  .bare.pinned #t-note::before { content: ''; flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: #ffb300; }
+  /* While one of the app's own panels or windows is open, the buttons would look
+     out from behind it. */
+  .bare.behind #bare-tools, .bare.behind #timebar, .bare.behind #t-note { visibility: hidden; }
   button { font: inherit; font-size: 13px; font-weight: 500; color: var(--txt); background: transparent;
     border: none; border-radius: 8px; padding: 6px 11px; cursor: pointer;
     transition: background .15s ease, color .15s ease; }
@@ -179,6 +220,206 @@
   .bare #frame #f-snap { display: block; }
   #frame #f-snap:hover { background: rgba(255,255,255,0.14); }
   #frame #f-snap:disabled { opacity: .4; cursor: default; }
+  /* Simple Mode upright, on any device: the app's deck along the bottom. Layers,
+     Framing and Time stand under each other on the right under the app's strip
+     (16 + 56 px, and a 16 px gap), the line of another hour beside them; all of it
+     moves down by what the app's cards take under that strip (--cover). An open
+     card is a sheet over the app's bottom rows (--foot), as the app's own panels
+     are, and the sky over it holds the camera box: at least 120 px of it. The app's
+     column is centred on a wide screen: --left and --right are its margins. */
+  .up-only { display: none; }
+  #f-slide { flex: 1; min-width: 0; height: 44px; margin: 0; background: transparent; -webkit-appearance: none; appearance: none; touch-action: none; }
+  #f-slide::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: rgba(255,255,255,0.25); }
+  #f-slide::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: -11px; border-radius: 50%; background: #1976d2; border: 2px solid #fff; }
+  /* The icons, in both layouts. */
+  #l-bare { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4l9 5-9 5-9-5zM3 14l9 5 9-5'/%3E%3C/svg%3E"); }
+  #f-bare { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 9V5h4M16 5h4v4M20 15v4h-4M8 19H4v-4'/%3E%3C/svg%3E"); }
+  #t-bare { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="dsos"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 5a7 7 0 1 0 0 14 7 7 0 0 0 0-14M2 12h3M19 12h3M12 2v3M12 19v3'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="constellationLines"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 18L9 8l6 4 4-7M5 18h.1M9 8h.1M15 12h.1M19 5h.1'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="constellationArt"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3l2.5 6 6.5 .5-5 4 1.5 6.5-5.5-3.5L6.5 20 8 13.5l-5-4L9.5 9z'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="equatorialGrid"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="azimuthalGrid"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 19h18M5 19a7 7 0 0 1 14 0M12 5v14M8 19a4 7 0 0 1 8 0'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="dss"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 5h16v14H4zM4 15l5-5 5 5 2-2 4 4M15.500 9h.1'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="atmosphere"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8h11a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h8'/%3E%3C/svg%3E"); }
+  #l-sky [data-disp="landscape"] { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 19l6-10 4 6 3-4 7 8z'/%3E%3C/svg%3E"); }
+  :root.bare:not(.side) #bare-tools { left: auto; right: var(--right, 16px); top: calc(88px + var(--cover, 0px)); flex-direction: column; gap: 2px; padding: 4px; border-radius: 14px;
+    background: var(--mat); border: 0.5px solid var(--hair); box-shadow: var(--shadow); }
+  :root.bare:not(.side) #bare-tools button { width: 58px; min-width: 0; min-height: 52px; padding: 5px 0; font-size: 12px; color: var(--dim);
+    background: transparent; border: none; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+  :root.bare:not(.side) #bare-tools button::before { content: ''; display: block; height: 22px; margin-bottom: 3px; background: currentColor;
+    -webkit-mask: var(--i) center / 22px no-repeat; mask: var(--i) center / 22px no-repeat; }
+  :root.bare:not(.side) #bare-tools button.on { background: #1976d2; color: #fff; }
+  :root.bare:not(.side) #bare-tools #t-bare { display: block; }
+  :root.bare:not(.side) #frame, :root.bare:not(.side) #l-card, :root.bare:not(.side) #timebar { box-sizing: border-box; top: auto !important; left: var(--left, 16px); right: var(--right, 16px); bottom: var(--foot, 152px);
+    width: auto; max-height: max(calc(100% - 208px - var(--cover, 0px) - var(--foot, 152px)), 120px); overflow-y: auto; padding: 0 12px 12px;
+    border-radius: 14px; }
+  :root.bare:not(.side) .up-only { display: block; }
+  :root.bare:not(.side) #frame .card-title, :root.bare:not(.side) #l-card .card-title, :root.bare:not(.side) #timebar .card-title { position: sticky; top: 0; z-index: 2; box-sizing: border-box;
+    min-height: 48px; margin: 0 -12px; padding: 4px 6px 4px 16px; font-size: 17px; font-weight: 600; background: rgb(26,26,26); }
+  /* Framing: the angle, the mosaic and the overlap as rows of one group. */
+  :root.bare:not(.side) #frame .rot-set, :root.bare:not(.side) #frame .mos-size, :root.bare:not(.side) #frame .mos-over { background: rgba(255,255,255,0.06); padding: 0 12px; }
+  :root.bare:not(.side) #frame .rot-set { display: grid; grid-template-columns: 1fr auto; align-items: center; border-radius: 12px 12px 0 0; padding-bottom: 2px; }
+  :root.bare:not(.side) #frame .rot-set .frow { order: 1; justify-content: flex-start; gap: 10px; min-height: 44px; padding: 0; }
+  :root.bare:not(.side) #frame .rot-set .val { font-size: 16px; font-weight: 600; }
+  :root.bare:not(.side) #frame .k, :root.bare:not(.side) #frame .mos-head { color: var(--txt); font-size: 14px; }
+  :root.bare:not(.side) #frame .mos-head { font-size: 15px; }
+  :root.bare:not(.side) #frame .frot { display: none; }
+  :root.bare:not(.side) #frame #f-slide-row { order: 3; grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; }
+  :root.bare:not(.side) #frame #f-slide-row button { width: 44px; height: 44px; padding: 0; font-size: 20px; }
+  :root.bare:not(.side) #frame #f-snap { order: 2; width: auto; margin: 0; padding: 0 0 0 8px; border: none; background: transparent; color: #90caf9; font-size: 0; text-align: right; }
+  :root.bare:not(.side) #frame #f-snap::after { content: attr(data-short); font-size: 14px; }
+  :root.bare:not(.side) #frame #f-snap[data-short=""] { display: none; }
+  :root.bare:not(.side) #frame .mos-size { display: flex; align-items: center; min-height: 52px; border-top: 0.5px solid var(--hair); }
+  :root.bare:not(.side) #frame .mos-size .frow { padding: 0; }
+  :root.bare:not(.side) #frame .mos-head { flex: 1; margin: 0; font-weight: 400; letter-spacing: 0; text-transform: none; }
+  :root.bare:not(.side) #frame .mos-size .k { display: none; }
+  :root.bare:not(.side) #frame .mos-size .mos + .mos::before { content: '×'; margin: 0 6px; color: var(--dim); }
+  :root.bare:not(.side) #frame .mos-size .stp .val { min-width: 20px; }
+  :root.bare:not(.side) #frame .mos-over { min-height: 52px; border-top: 0.5px solid var(--hair); border-radius: 0 0 12px 12px; }
+  :root.bare:not(.side) #frame .mos-over .stp .val { min-width: 40px; }
+  /* A single frame: the row stays, so the sheet keeps its height. */
+  :root.bare:not(.side) #frame.one .mos-over .stp { display: none; }
+  :root.bare:not(.side) #frame.one .mos-over::after { content: 'one panel'; font-size: 15px; color: var(--dim); }
+  :root.bare:not(.side) #frame #f-mosaic { min-height: 18px; margin: 8px 4px 0; }
+  :root.bare:not(.side) #frame #f-mosaic:empty::before { content: attr(data-one); }
+  :root.bare:not(.side) #frame #f-panels { display: block !important; min-height: 50px; font-size: 16px; background: #1976d2; color: #fff; }
+  /* Layers: a tile each, and one height for both tabs. */
+  :root.bare:not(.side) #l-card { height: 296px; }
+  :root.bare:not(.side) #l-card .l-tabs button.on { background: #1976d2; color: #fff; }
+  :root.bare:not(.side) #l-sky:not([hidden]) { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
+  :root.bare:not(.side) #l-sky .cat-group, :root.bare:not(.side) #l-sky .sw, :root.bare:not(.side) #l-sky .l-row > span:first-child { display: none; }
+  :root.bare:not(.side) #l-sky .l-row { flex-direction: column; justify-content: center; gap: 6px; min-height: 76px; padding: 6px 2px; border-radius: 12px;
+    background: rgba(255,255,255,0.09); }
+  :root.bare:not(.side) #l-sky .l-row::before { content: ''; width: 24px; height: 24px; background: currentColor;
+    -webkit-mask: var(--i) center / 24px no-repeat; mask: var(--i) center / 24px no-repeat; }
+  :root.bare:not(.side) #l-sky .l-row::after { content: attr(data-short); font-size: 13px; }
+  :root.bare:not(.side) #l-sky .l-row.on { background: #1976d2; color: #fff; }
+  /* Time: an hour back, the hour, an hour on, which fill a row; then Tonight and Now. */
+  :root.bare:not(.side) #timebar { display: none !important; }
+  :root.bare:not(.side).timed #timebar { display: flex !important; flex-wrap: wrap; gap: 8px; transform: none; }
+  :root.bare:not(.side) #timebar .card-title { flex: 1 0 100%; order: 0; display: flex; }
+  :root.bare:not(.side) #timebar button { width: auto; min-width: 0; min-height: 50px; padding: 6px 4px; font-size: 16px; border-radius: 12px; background: rgba(255,255,255,0.09); }
+  :root.bare:not(.side) #timebar .card-title .close { min-width: 44px; min-height: 40px; background: transparent; }
+  :root.bare:not(.side) #timebar #t-1h { order: 1; flex: 0 0 72px; }
+  :root.bare:not(.side) #timebar #t-big { order: 2; flex: 1 1 calc(100% - 170px); align-self: center; text-align: center; font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  :root.bare:not(.side) #timebar #t-big small { display: block; font-size: 13px; font-weight: 400; color: var(--dim); }
+  :root.bare:not(.side) #timebar #t\+1h { order: 3; flex: 0 0 72px; }
+  :root.bare:not(.side) #timebar #t-tonight, :root.bare:not(.side) #timebar #t-now { order: 4; flex: 1 1 40%; }
+  :root.bare:not(.side) #timebar #t-now { background: #1976d2; color: #fff; }
+  :root.bare:not(.side) #timebar #t-now.on { background: rgba(255,255,255,0.05); color: var(--dim); box-shadow: none; }
+  :root.bare:not(.side).pinned #t-note { top: calc(88px + var(--cover, 0px)); left: var(--left, 16px); right: calc(var(--right, 16px) + 82px); max-width: none; width: fit-content; }
+  :root.bare:not(.side).behind #frame, :root.bare:not(.side).behind #l-card { visibility: hidden; }
+  /* Simple Mode sideways, on any device: the app says so with the room that its own controls
+     take (the `side` class and --left, --top, --right, set by setSide). The page
+     runs to the edges of the screen, under them. Layers, Framing and Time stand
+     in a column at the left under the app's banner, SIDE_TOOLS wide with the gap
+     beside it; a card stands in the bottom right corner beside the app's bar, one
+     at a time, in the place of the app's own card of the picked object. */
+  #side-tip, #f-about { display: none; }
+  :root.bare.side { --mat: rgba(26,26,26,0.94); }
+  :root.bare.side.no-glass { --mat: rgb(26,26,26); }
+  :root.bare.side #bare-tools { left: var(--left); right: auto; top: var(--top); flex-direction: column; gap: 2px; padding: 3px;
+    box-sizing: border-box; width: 60px; border-radius: 16px; background: var(--mat); border: 1px solid #404040; }
+  :root.bare.side #bare-tools button { display: block !important; width: 100%; min-width: 0; height: 54px; min-height: 0; padding: 4px 0 2px; font-size: 11.5px;
+    font-weight: 600; line-height: 16px; white-space: nowrap; border: none; border-radius: 12px; background: transparent; box-shadow: none;
+    backdrop-filter: none; -webkit-backdrop-filter: none; }
+  :root.bare.side #bare-tools button::before { content: ''; display: block; height: 22px; margin-bottom: 4px; background: currentColor;
+    -webkit-mask: var(--i) center / 22px no-repeat; mask: var(--i) center / 22px no-repeat; }
+  :root.bare.side #bare-tools button.on { background: #1976d2; color: #fff; }
+  :root.bare.side #bare-tools button:disabled, :root.bare.side.held #bare-tools button { opacity: .4; cursor: default; }
+  :root.bare.side.held #bare-tools { pointer-events: none; }
+
+  :root.bare.side #frame, :root.bare.side #l-card, :root.bare.side #timebar { box-sizing: border-box; top: auto !important; left: auto;
+    right: var(--right); bottom: var(--foot); width: 300px; max-height: calc(100% - var(--top) - var(--foot)); overflow-y: auto; padding: 0 9px 9px;
+    border-radius: 16px; background: rgb(26,26,26); border: 1px solid #404040; }
+  :root.bare.side #frame .card-title, :root.bare.side #l-card .card-title, :root.bare.side #timebar .card-title { position: sticky; top: 0; z-index: 2;
+    box-sizing: border-box; display: flex; height: 44px; margin: 0 -9px; padding: 0 0 0 14px; font-size: 17px; font-weight: 700; background: rgb(26,26,26); }
+  :root.bare.side #frame .close, :root.bare.side #l-card .close, :root.bare.side #timebar .close { flex: 0 0 auto; width: 44px; min-width: 0; height: 44px; min-height: 0; margin: 0 0 0 auto;
+    padding: 0; font-size: 14px; color: var(--txt); background: radial-gradient(circle, #333 14.5px, transparent 15px); }
+
+  /* Framing: each row 44 px; a mosaic's third stepper scrolls, its button stays. */
+  :root.bare.side #f-about { display: block; flex: 1; min-width: 0; padding: 0 6px 0 12px; overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 13px; font-weight: 400; letter-spacing: 0; color: #b4b4b4; }
+  :root.bare.side #frame[style*="block"] { display: flex !important; flex-direction: column; }
+  :root.bare.side #frame > * { flex: 0 0 auto; }
+  :root.bare.side #frame .rot-set, :root.bare.side #frame .mos-size, :root.bare.side #frame .mos-over { background: #262626; }
+  :root.bare.side #frame .rot-set { display: grid; grid-template-columns: 1fr auto; align-items: center; border-radius: 12px 12px 0 0; }
+  :root.bare.side #frame .frow { box-sizing: border-box; height: 44px; padding: 0 0 0 12px; }
+  :root.bare.side #frame .frow .k { font-size: 15px; color: var(--txt); }
+  :root.bare.side #frame .rot-set .frow { justify-content: flex-start; gap: 10px; }
+  :root.bare.side #frame .rot-set .val { font-size: 15px; color: #b4b4b4; }
+  :root.bare.side #frame .rot-set .k { font-size: 0; }
+  :root.bare.side #frame .rot-set .k::after { content: 'Angle'; font-size: 15px; }
+  :root.bare.side #frame .frot, :root.bare.side #frame .mos-head, :root.bare.side #frame #f-mosaic { display: none; }
+  :root.bare.side #frame #f-snap { grid-column: 2; grid-row: 1; width: auto; height: 44px; margin: 0; padding: 0 12px 0 8px; border: none; border-radius: 0; background: transparent;
+    color: #90caf9; font-size: 0; }
+  :root.bare.side #frame #f-snap::after { content: attr(data-side); font-size: 15px; font-weight: 400; }
+  :root.bare.side #frame #f-snap[data-side=""] { display: none; }
+  :root.bare.side #frame #f-slide-row { grid-column: 1 / -1; display: flex; align-items: center; height: 44px; border-top: 1px solid #3a3a3a; }
+  :root.bare.side #frame #f-slide-row button { width: 44px; height: 44px; padding: 0; font-size: 20px; border-radius: 0; background: transparent; touch-action: none; }
+  :root.bare.side #f-slide::-webkit-slider-thumb { background: #fff; }
+  :root.bare.side #frame .mos-size .frow, :root.bare.side #frame .mos-over { border-top: 1px solid #3a3a3a; }
+  :root.bare.side #frame .mos-size .k .bare-only { font-size: 0; }
+  :root.bare.side #frame .mos-size .k .bare-only::after { content: 'Panels across'; font-size: 15px; }
+  :root.bare.side #frame .mos-size .mos + .mos .k .bare-only::after { content: 'Panels down'; }
+  :root.bare.side #frame .stp { padding: 0; border-radius: 0; background: transparent; }
+  :root.bare.side #frame .stp button { width: 44px; height: 43px; border-radius: 10px; font-size: 20px; background: #333; }
+  :root.bare.side #frame .stp .val { min-width: 34px; font-size: 15px; font-weight: 600; }
+  :root.bare.side #frame .mos-over { border-radius: 0 0 12px 12px; }
+  :root.bare.side #frame.one .mos-over { display: none; }
+  :root.bare.side #frame.one .mos-size { border-radius: 0 0 12px 12px; }
+  :root.bare.side #frame #f-msg, :root.bare.side #frame #f-dss { margin: 8px 4px 0; font-size: 13px; }
+  :root.bare.side #frame #f-panels { order: 1; position: sticky; bottom: 0; display: block !important; height: 44px; min-height: 0; margin: 8px 0 0; padding: 0; font-size: 15px;
+    border-radius: 12px; background: #1976d2; color: #fff; box-shadow: 0 0 0 9px rgb(26,26,26); }
+  :root.bare.side #frame #f-panels:disabled { opacity: 1; background: #333; color: #8c8c8c; }
+
+  /* Layers: its two tabs in the header, a tile for each layer. */
+  :root.bare.side #l-card { overflow: hidden; }
+  :root.bare.side #l-card .l-tabs { position: absolute; z-index: 3; top: 0; right: 48px; height: 44px; margin: 0; padding: 0; border-radius: 0; background: none; }
+  :root.bare.side #l-card .l-tabs::before { content: ''; position: absolute; inset: 5px 0; border-radius: 10px; background: #262626; }
+  :root.bare.side #l-card .l-tabs button { position: relative; flex: 0 0 auto; height: 44px; min-height: 0; padding: 0 13px; border: solid transparent; border-width: 5px 0;
+    border-radius: 10px / 15px; background-clip: padding-box; font-weight: 600; color: #b4b4b4; }
+  :root.bare.side #l-card .l-tabs button.on { background-color: #1976d2; color: #fff; }
+  :root.bare.side #l-sky, :root.bare.side #l-cat { max-height: calc(100vh - var(--top) - var(--foot) - 55px); overflow-y: auto; }
+  :root.bare.side #l-sky:not([hidden]) { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+  :root.bare.side #l-sky .cat-group, :root.bare.side #l-sky .sw, :root.bare.side #l-sky .l-row > span:first-child { display: none; }
+  :root.bare.side #l-sky .l-row { flex-direction: column; justify-content: center; gap: 4px; height: 66px; min-height: 0; padding: 0; border-radius: 12px; background: #333; }
+  :root.bare.side #l-sky .l-row::before { content: ''; width: 24px; height: 24px; background: currentColor;
+    -webkit-mask: var(--i) center / 24px no-repeat; mask: var(--i) center / 24px no-repeat; }
+  :root.bare.side #l-sky .l-row::after { content: attr(data-short); font-size: 12px; font-weight: 600; }
+  :root.bare.side #l-sky .l-row.on { background: #1976d2; color: #fff; }
+  :root.bare.side #l-cat .l-note { margin: 0 4px 6px; }
+  :root.bare.side #l-cat-list { border-radius: 12px; background: #262626; }
+  :root.bare.side #l-cat .cat-group { margin: 0; padding: 10px 12px 2px; }
+  :root.bare.side #l-cat .l-row { padding: 0 12px; font-size: 15px; }
+
+  /* Time: an hour back, the hour, an hour on; then Tonight and Now. */
+  :root.bare.side #timebar { display: none !important; }
+  :root.bare.side.timed #timebar { display: flex !important; flex-flow: row wrap; gap: 0 8px; transform: none; }
+  :root.bare.side #timebar::before { content: ''; position: absolute; z-index: -1; left: 9px; right: 9px; top: 44px; height: 76px; border-radius: 12px; background: #262626; }
+  :root.bare.side #timebar .card-title { flex: 1 0 calc(100% + 18px); order: 0; }
+  :root.bare.side #timebar button:not(.close) { box-sizing: border-box; width: auto; height: 44px; min-height: 0; padding: 0 16px; border-radius: 12px; font-size: 15px; font-weight: 600; background: #333; }
+  :root.bare.side #timebar #t-1h, :root.bare.side #timebar #t\+1h { flex: 0 0 72px; height: 52px; margin: 12px 0; padding: 0; }
+  :root.bare.side #timebar #t-1h { order: 1; margin-left: 10px; }
+  :root.bare.side #timebar #t\+1h { order: 3; margin-right: 10px; }
+  :root.bare.side #timebar #t-big { display: block; order: 2; flex: 1; align-self: center; text-align: center; font-size: 27px; line-height: 32px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  :root.bare.side #timebar #t-big.long { margin: 0 -6px; font-size: 23px; }
+  :root.bare.side #timebar #t-big small { display: block; font-size: 13px; line-height: 18px; font-weight: 400; color: #b4b4b4; }
+  :root.bare.side #timebar #t-tonight { order: 4; margin-top: 8px; }
+  :root.bare.side #timebar #t-now, :root.bare.side #timebar #t-now.on { order: 5; flex: 1; margin-top: 8px; background: #1976d2; color: #fff; box-shadow: none; }
+
+  /* One line at the foot of the free sky: what to do here, or that the sky is
+     of another hour. */
+  :root.bare.side #side-tip, :root.bare.side.pinned #t-note { position: absolute; z-index: 10; box-sizing: border-box; top: auto; bottom: calc(var(--foot) + 4px);
+    left: calc(var(--left) + 68px); right: var(--right); width: fit-content; max-width: none; min-height: 32px; margin: 0 auto; padding: 6px 15px; border-radius: 16px;
+    font-size: 13.5px; line-height: 18px; background: var(--mat); border: 1px solid #404040; }
+  :root.bare.side #side-tip { display: block; left: var(--left); color: #d0d0d0; pointer-events: none; }
+  :root.bare.side.pinned #t-note { display: flex !important; }
+  :root.bare.side.pinned.carded #t-note, :root.bare.side.pinned.timed #t-note, :root.bare.side.pinned.picked #t-note, :root.bare.side.pinned.filled #t-note { right: calc(var(--right) + 8px + var(--corner, 300px)); }
+  :root.bare.side.carded #side-tip, :root.bare.side.timed #side-tip, :root.bare.side.picked #side-tip, :root.bare.side.filled #side-tip, :root.bare.side.quiet #side-tip, :root.bare.side.pinned #side-tip, :root.bare.side.behind #side-tip { display: none; }
+  :root.bare.side.behind #frame, :root.bare.side.behind #l-card, :root.bare.side.behind #timebar,
+  :root.bare.side.held #frame, :root.bare.side.held #l-card, :root.bare.side.held #timebar { visibility: hidden; }
   /* A short view (a laptop window): tighter rows and a smaller dial so the
      card fits without scrolling. */
   @media (max-height: 560px) {
@@ -188,8 +429,6 @@
     #frame .frot { padding: 0 0 2px; }
     #frame .dial { width: 44px; height: 44px; }
     #frame .dial-hand { height: 17px; }
-    .bare #frame .dial { width: 66px; height: 66px; }
-    .bare #frame .dial-hand { height: 27px; }
     #frame #f-msg, #frame #f-dss { margin-top: 6px; }
     #frame #f-add { margin-top: 8px; padding: 7px 0; }
     #frame #f-rotcam { margin-top: 6px; padding: 6px 0; }
@@ -238,13 +477,41 @@
 
 <div id="searchmsg" class="ui"></div>
 
-<!-- Simple Mode (?bare=1) only: Framing Off/On for the picked Target (#1899). -->
-<button id="f-bare" class="ui" title="Camera box on the picked Target" aria-pressed="false">Framing</button>
+<!-- Simple Mode (?bare=1) only: its Layers card, and Framing Off/On for the
+     picked Target (#1899). -->
+<div id="bare-tools" class="ui">
+  <button id="l-bare" title="Sky layers and catalogue rings" aria-pressed="false">Layers</button>
+  <button id="f-bare" disabled title="Camera box on the picked Target" aria-pressed="false">Framing</button>
+  <button id="t-bare" class="up-only" title="The hour the sky shows" aria-pressed="false">Time</button>
+</div>
+
+<!-- Simple Mode's Layers card: the same switches as the full UI's Display and
+     Catalogs below, and the same choices (one sky for both looks). -->
+<div id="l-card" class="ui" role="region" aria-label="Layers">
+  <div class="card-title">Layers<button class="close" id="l-close" title="Hide">✕</button></div>
+  <div class="l-tabs">
+    <button id="l-tab-sky" class="on" aria-pressed="true">Sky</button>
+    <button id="l-tab-cat" aria-pressed="false">Catalogues</button>
+  </div>
+  <div id="l-sky"></div>
+  <div id="l-cat" hidden>
+    <div class="l-note">Rings on the sky for every object of a catalogue.</div>
+    <div id="l-cat-list"></div>
+    <div id="l-cat-msg"></div>
+  </div>
+</div>
+
+<!-- Simple Mode only: the sky shows another hour than now. -->
+<div id="t-note" class="ui" role="status"></div>
+<!-- Simple Mode sideways, while nothing is open. -->
+<div id="side-tip">Tap an object, or search</div>
 
 <div id="timebar" class="ui" style="display:none; top: 10px;">
+  <div class="card-title up-only">Time<button class="close" id="t-close" title="Hide">✕</button></div>
   <button id="t-1h">−1h</button>
   <button id="t+1h">+1h</button>
   <span id="clock">—</span>
+  <div id="t-big" class="up-only"><span id="t-at"></span><small id="t-from"></small></div>
   <button id="t-tonight">Tonight</button>
   <button id="t-now" class="on">Now</button>
 </div>
@@ -287,30 +554,42 @@
      and an N×M mosaic, then adds it to the sequence. Simple Mode (?bare=1)
      hides the .full-only parts; its own Add to queue takes the framing. -->
 <div id="frame" class="ui">
-  <div class="card-title">Framing<button class="close" id="f-close" title="Hide">✕</button></div>
+  <div class="card-title">Framing<span id="f-about"></span><button class="close" id="f-close" title="Hide">✕</button></div>
   <div class="frow full-only"><span class="k">RA</span><span class="val" id="f-ra">—</span></div>
   <div class="frow full-only"><span class="k">Dec</span><span class="val" id="f-dec">—</span></div>
+  <div class="rot-set">
   <div class="frow"><span class="k">Rotation</span><span class="val" id="f-rot">0°</span></div>
   <div class="frot">
     <button id="f-rot-" title="−1°">−</button>
     <div id="f-dial" class="dial" title="Drag to rotate"><div class="dial-hand"></div></div>
     <button id="f-rot+" title="+1°">+</button>
   </div>
+  <div id="f-slide-row" class="up-only">
+    <button id="f-slide-" aria-label="One degree less">−</button>
+    <input id="f-slide" type="range" min="0" max="359" step="1" value="0" aria-label="Rotation">
+    <button id="f-slide+" aria-label="One degree more">+</button>
+  </div>
   <button id="f-snap" title="Turn the box so its long side lies along this object's catalogue position angle">Snap to catalogue angle</button>
-  <div class="frow full-only"><span class="k">Columns</span>
-    <div class="stp"><button id="f-col-">−</button><span class="val" id="f-col">1</span><button id="f-col+">+</button></div>
   </div>
-  <div class="frow full-only"><span class="k">Rows</span>
-    <div class="stp"><button id="f-row-">−</button><span class="val" id="f-row">1</span><button id="f-row+">+</button></div>
+  <div class="mos-size">
+  <div class="mos-head bare-only">Mosaic</div>
+  <div class="frow mos"><span class="k"><span class="full-only">Columns</span><span class="bare-only">Across</span></span>
+    <div class="stp"><button id="f-col-" aria-label="One panel less across">−</button><span class="val" id="f-col">1</span><button id="f-col+" aria-label="One panel more across">+</button></div>
   </div>
-  <div class="frow full-only"><span class="k">Overlap</span>
-    <div class="stp"><button id="f-ov-">−</button><span class="val" id="f-ov">10%</span><button id="f-ov+">+</button></div>
+  <div class="frow mos"><span class="k"><span class="full-only">Rows</span><span class="bare-only">Down</span></span>
+    <div class="stp"><button id="f-row-" aria-label="One panel less down">−</button><span class="val" id="f-row">1</span><button id="f-row+" aria-label="One panel more down">+</button></div>
   </div>
+  </div>
+  <div class="frow mos mos-over"><span class="k">Overlap</span>
+    <div class="stp"><button id="f-ov-" aria-label="Less overlap">−</button><span class="val" id="f-ov">10%</span><button id="f-ov+" aria-label="More overlap">+</button></div>
+  </div>
+  <div id="f-mosaic" class="bare-only"></div>
+  <button id="f-panels" class="bare-only">Add the panels to the plan</button>
   <div class="frow full-only"><span class="k">Field</span><span id="f-fov">—</span></div>
   <button id="f-add" class="full-only">Create Run</button>
   <button id="f-rotcam" class="full-only" title="Plate-solve the camera against this framing angle so you can turn it by hand">Rotate camera by hand</button>
   <div id="f-msg"></div>
-  <div id="f-dss" class="full-only" hidden></div>
+  <div id="f-dss" hidden></div>
 </div>
 
 
@@ -340,6 +619,7 @@
 // only once the first sky has drawn, so the tiles are loaded before it stops.
 var araSky = {
   hidden: false, ready: false, awakeUntil: 0, held: [],
+  loading: 0, loadedAt: 0, lastFrame: 0, drewMs: 0,
   raf: window.requestAnimationFrame.bind(window),
   now: function () { return Date.now(); }
 };
@@ -371,6 +651,54 @@ function araSkySetHidden(s, hidden) {
   s.hidden = hidden;
   if (!hidden) araSkyRun(s);
 }
+
+// Whether the first sky has drawn, asked on every frame until it says yes: the
+// engine's opening fades have run and every file it asked for has come. Counted
+// in time spent drawing (a frame counts 100 ms at most), not on the clock: a
+// slow page says so later, and a hidden one, which draws no frame, never.
+function araFirstSky(s, now) {
+  if (s.lastFrame) s.drewMs += Math.min(now - s.lastFrame, 100);
+  s.lastFrame = now;
+  if (s.loading > 0) s.loadedAt = s.drewMs;
+  return (s.drewMs >= 600 && s.drewMs - s.loadedAt >= 150) || s.drewMs >= 4000;
+}
+
+// Sky photos (DSS2) take at most [max] of the six connections the browser
+// opens to this server: one is the command poll, which is held open. At a dark
+// site a tile that is not on disk can hang for seconds, and six of them held up
+// the command poll (a search, a goto) and the star tiles with it. The engine loads every tile through XMLHttpRequest.
+// Only the photo route has '/dss-' in its path (DSS_BASE below), so nothing else
+// waits; [s] counts those others in `loading`.
+function araPhotoLanes(proto, max, s) {
+  var open = proto.open, send = proto.send, abort = proto.abort;
+  var loading = 0, waiting = [];
+  function next() {
+    while (loading < max && waiting.length) {
+      loading++;
+      var xhr = waiting.shift();
+      xhr.addEventListener('loadend', function () { loading--; next(); });
+      send.call(xhr, null);
+    }
+  }
+  proto.open = function (method, url) {
+    this.araPhoto = String(url).indexOf('/dss-') >= 0;
+    return open.apply(this, arguments);
+  };
+  proto.send = function () {
+    if (!this.araPhoto) {
+      s.loading++;
+      this.addEventListener('loadend', function () { s.loading--; });
+      return send.apply(this, arguments);
+    }
+    waiting.push(this);
+    next();
+  };
+  proto.abort = function () {
+    waiting = waiting.filter(function (x) { return x !== this; }, this);
+    return abort.call(this);
+  };
+}
+araPhotoLanes(XMLHttpRequest.prototype, 3, araSky);
 </script>
 <script src="./stellarium-web-engine.js"></script>
 <script>
@@ -380,48 +708,44 @@ var D2R = Math.PI / 180.0;
 function mjdFromUnixMs(ms) { return ms / 86400000.0 + 40587.0; }
 function qp(name, dflt) { var v = new URLSearchParams(location.search).get(name); return v === null ? dflt : v; }
 if (qp('bare', '0') === '1') document.documentElement.classList.add('bare');
-// Simple Mode draws a dark star chart (applyChartPreset) and never writes the
-// Full UI's saved layer toggles back (postDisplayPrefs, the dss goto flag).
+// Simple Mode: the app's own cards, pick, search and framing flow, and of the
+// page's panels only its own few (Layers, Framing, the time bar). The sky it
+// draws is the full UI's, with the same saved layer choices, which its Layers
+// card changes for both looks. (The name is from the dark chart it drew until
+// 2026-12-16.) The URL holds the look the page loads
+// in; Switch look changes it here (setLook), the page stays.
 var CHART = document.documentElement.classList.contains('bare');
-
-// The Simple Mode chart: layers only, on the engine's default black sky, over
-// the ground so the horizon shows.
-function applyChartPreset(core) {
-  core.atmosphere.visible = false;
-  core.landscapes.visible = true;
-  core.milkyway.visible = false;
-  core.dss.visible = false;
-  core.constellations.images_visible = false;
-  core.constellations.lines_visible = true;
-  core.constellations.labels_visible = true;
-  core.lines.equatorial.visible = true;
-  core.lines.azimuthal.visible = false;
-  core.dsos.visible = true;
-  core.dsos.hints_visible = true;
-}
+var LOOK_TURN = +qp('turn', '0') || 0;      // the app counts the switches; this is the last one seen here
 
 // Config from the URL (the Flutter app injects these when it loads the page).
 var LAT = parseFloat(qp('lat', '0'));
 var LON = parseFloat(qp('lon', '0'));
 var ELEV = parseFloat(qp('elev', '0'));
+var SITES = +qp('sites', '0') || 0;             // the app counts the sites it says; this is the last one seen here
 // daemon base, e.g. http://127.0.0.1:5555 or a LAN host the Flutter app picked.
 // Validate the scheme (http/https only) so a malformed or externally-influenced
 // query value can't turn a mount-control fetch into a javascript:/data: deputy.
 // NB: we deliberately do NOT pin to localhost — the daemon is commonly on the LAN.
-var API = (function () {
-  var raw = qp('api', '');
+function apiBase(raw) {
   if (!raw) return '';
   try {
     var u = new URL(raw);
     return (u.protocol === 'http:' || u.protocol === 'https:') ? raw : '';
   } catch (e) { return ''; }
-})();
+}
+var API = apiBase(qp('api', ''));
 
 // Per-run secret the loopback server (StellariumServer) baked into our page URL.
 // It's required as the X-Ara-Token header on the /araevent + /aracmd control
 // channels, so a DNS-rebinding or other same-machine page that can reach the
 // loopback port but can't read our URL can't forge a mount-slewing event.
 var ARA_TOKEN = qp('token', '');
+// Which page of the app's this is: when another one has its place, this one is
+// told nothing more and not believed.
+var ARA_PAGE = qp('page', '');
+// The one sentence of the app's that this page says itself, about a mount move: that
+// the app did not answer.
+var NO_ANSWER = qp('noAnswer', '{what}');
 // The DSS2 tile route carries the token in its PATH: the engine's HiPS loader
 // cannot set a header, so the per-run prefix is what keeps a rebinding page
 // from driving or reading the tile cache (#1143). No trailing slash — see the
@@ -430,7 +754,7 @@ var DSS_BASE = './dss-' + ARA_TOKEN;
 // Headers for the loopback control channels: always carry the token; callers
 // merge in Content-Type when POSTing a body.
 function araHeaders(extra) {
-  var h = { 'X-Ara-Token': ARA_TOKEN };
+  var h = { 'X-Ara-Token': ARA_TOKEN, 'X-Ara-Page': ARA_PAGE };
   if (extra) { for (var k in extra) h[k] = extra[k]; }
   return h;
 }
@@ -447,28 +771,46 @@ var pinnedMs = null;
 // at 2 s it was 30 GETs a minute against the daemon for as long as the
 // Planning tab was open (#1111).
 function loadSite() {
-  if (!API || !stel) return;
-  fetch(API + '/api/v1/profile/site')
+  if (!API || !stel || araSky.hidden) return;                    // shown again, it asks at once
+  var from = API;
+  fetch(from + '/api/v1/profile/site')
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (s) {
-      if (!s) return;
+      if (!s || from !== API) return;                            // another rig by now
       var la = +s.latitude_deg, lo = +s.longitude_deg, el = +s.elevation_m || 0;
-      if (isNaN(la) || isNaN(lo) || (la === LAT && lo === LON && el === ELEV)) return;
-      LAT = la; LON = lo; ELEV = el;
-      stel.core.observer.latitude = LAT * D2R;
-      stel.core.observer.longitude = LON * D2R;
-      stel.core.observer.elevation = ELEV;
-      setObserverTime();                                         // force the observer to recompute
-      var sel = stel.core.selection; if (sel) renderInfo(sel);   // refresh visibility gate
+      if (!isNaN(la) && !isNaN(lo)) setSite(la, lo, el);
     })
     .catch(function () {});
+}
+// Another place: an edit, another profile's or another rig's.
+function setSite(la, lo, el) {
+  if (la === LAT && lo === LON && el === ELEV) return;
+  dropMove('site');                                              // its horizon check was for the other one
+  LAT = la; LON = lo; ELEV = el;
+  stel.core.observer.latitude = LAT * D2R;
+  stel.core.observer.longitude = LON * D2R;
+  stel.core.observer.elevation = ELEV;
+  setObserverTime();                                             // force the observer to recompute
+  // The view stands still over the ground, so it has another sky now: the box
+  // keeps the place it was composed on, not the view.
+  if (frameOn && frameRaDeg != null) aimAt(frameRaDeg, frameDecDeg);
+  samePick();
 }
 
 function setObserverTime() {
   if (!stel) return;
   var ms = pinnedMs === null ? Date.now() : pinnedMs;
   stel.core.observer.utc = mjdFromUnixMs(ms);
+  // The engine works out a new time or place on its next frame. Here at once:
+  // what is read next (convertFrame) must not be of the last one.
+  stel._observer_update(stel.core.observer.v, true);
   renderClock();
+}
+// The Now button: the sky follows the clock again.
+function goNow() {
+  pinnedMs = null;
+  document.getElementById('t-now').classList.add('on');
+  setObserverTime();
 }
 function renderClock() {
   var el = document.getElementById('clock');
@@ -476,12 +818,38 @@ function renderClock() {
   var d = new Date(ms);
   var s = d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   el.textContent = (pinnedMs === null ? '● ' : '') + s;   // ● = live
+  renderTimeNote();
+}
+// Simple Mode's amber line while the sky shows another hour than now, so nobody
+// takes it for the sky as it is (the `pinned` class shows it).
+function renderTimeNote() {
+  var pinned = pinnedMs !== null;
+  document.documentElement.classList.toggle('pinned', pinned);
+  document.getElementById('t-note').textContent = pinned ? timeNote(pinnedMs, Date.now()) : '';
+  var ms = pinned ? pinnedMs : Date.now();
+  document.getElementById('t-at').textContent = new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  document.getElementById('t-big').classList.toggle('long', document.getElementById('t-at').textContent.length > 5);   // "09:17 AM"
+  document.getElementById('t-from').textContent = hoursFrom(ms, Date.now());
+}
+// How far the hour shown is from now, for the Time sheet: "2 h from now".
+function hoursFrom(ms, now) {
+  var h = Math.round((ms - now) / 360000) / 10, n = Math.abs(h);
+  if (n < 0.1) return 'now';
+  var d = Math.round(n / 24);
+  return (n >= 48 ? d + ' days' : (n >= 10 ? Math.round(n) : n) + ' h') + (h > 0 ? ' from now' : ' ago');
+}
+// "The sky at 01:00, not now"; with the day too when it is a day or more away.
+function timeNote(ms, now) {
+  var d = new Date(ms);
+  var at = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  var day = Math.abs(ms - now) < 86400000 ? '' : ' on ' + d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return 'The sky at ' + at + day + ', not now';
 }
 // Apply a `{layer|cat:id: bool}` map: from the load URL at boot (`boot`: an off
 // catalog needs nothing), or pushed live when another device changed a toggle
 // (an off catalog is switched off; nothing is posted back, the value came from
-// the rig's copy of the same prefs). A pushed toggle never lights the Simple
-// Mode chart: its preset goes back on top, as after the saved toggles at boot.
+// the rig's copy of the same prefs). Both looks draw the same layers, the
+// `cat:` rings too.
 function applyDisplayPrefs(prefs, boot) {
   var core = stel.core;
   Object.keys(prefs).forEach(function (k) {
@@ -491,7 +859,6 @@ function applyDisplayPrefs(prefs, boot) {
     else setLayer(k, on);
   });
   if (boot) return;
-  if (CHART) applyChartPreset(core);
   renderDisplayPanel();
 }
 function setLayer(name, on) {
@@ -516,7 +883,7 @@ var selRaHours = null, selDecDeg = null;   // last selection's JNOW coords, for 
 var selRaJ2000Hours = null, selDecJ2000Deg = null;   // and J2000, for plate-solve centring
 var selVisible = false;                     // does it ever rise above the site horizon?
 var selAltDeg = null;                       // current altitude (deg); ≤0 = below horizon now
-var selRiseStr = null;                      // tonight's rise time, formatted, or null
+var selRiseStr = null;                      // the rise still to come, formatted, or null
 
 function pad2(n) { n = Math.abs(Math.round(n)); return (n < 10 ? '0' : '') + n; }
 function fmtRa(rad) {            // radians → "HHh MMm SSs"
@@ -543,16 +910,59 @@ function bestName(names) {
 }
 
 // Simple Mode (?bare=1) hides this page's own panel and shows the selection in
-// the app's: post it to Flutter instead (null when nothing is selected).
-function postSelection(obj) {
+// the app's: post it to Flutter instead (null when nothing is selected). [again]:
+// nobody picked anything, the same pick stands elsewhere now. The app may have a
+// newer pick of its own, which that must not replace.
+// The hour on the time bar only moves the drawing: the app's card and its Plan
+// and Go to start only what is up, so they get the height of now.
+function postSelection(obj, again) {
   if (!document.documentElement.classList.contains('bare')) return;
-  fetch('/araevent', { method: 'POST', headers: araHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ type: 'selection', object: obj }) }).catch(function () {});
+  if (obj && pinnedMs !== null) obj.altDeg = altitudeAt(obj.raHours, obj.decDeg, Date.now());
+  // The app's card of it takes the sheet's place.
+  if (obj && !again) {
+    if (layersOpen()) hideDisplay();
+    if (timeOpen()) toggleTimeCard(false);
+  }
+  say({ type: 'selection', object: obj, again: again });
+  if (!again) clearOfPick();
+}
+// What is picked, seen from another place or at another hour: its card, and the
+// app's, whose shutter starts only what is up, get the numbers of now.
+function samePick() {
+  var sel = stel.core.selection;
+  if (sel) renderInfo(sel, true);
+  else if (placePick) postSelection(placeSelection(placePick), true);
 }
 
-function renderInfo(sel) {
+// Simple Mode: a picked place the engine has no object for (typed coordinates,
+// a name only Simbad knows). It is posted like an object, so its card opens and
+// Plan takes it; picking an object ends it.
+var placePick = null;
+function placeSelection(c) {
+  var v = stel.s2c(c.raDeg * D2R, c.decDeg * D2R), o = stel.core.observer;
+  var jnow = stel.c2s(stel.convertFrame(o, 'ICRF', 'JNOW', v));
+  var dec = stel.anpm(jnow[1]) / D2R;
+  return {
+    name: c.name, kind: '', place: true,
+    raHours: stel.anp(jnow[0]) * 12 / Math.PI, decDeg: dec,
+    altDeg: stel.anpm(stel.c2s(stel.convertFrame(o, 'ICRF', 'OBSERVED', v))[1]) / D2R,
+    raJ2000Hours: c.raDeg / 15, decJ2000Deg: c.decDeg,
+    maxAltDeg: 90 - Math.abs(LAT - dec), riseMs: null,
+    designations: c.id && c.id !== c.name ? [c.id, c.name] : [c.name],
+  };
+}
+function pickPlace(c) {
+  placePick = CHART && c.name && (c.place || c.select)
+    ? { id: c.id, name: c.name, raDeg: +c.ra, decDeg: +c.dec } : null;
+  if (placePick) postSelection(placeSelection(placePick));
+}
+
+function renderInfo(sel, again) {
   var el = document.getElementById('info');
-  if (!sel) { el.style.display = 'none'; selRaHours = selDecDeg = selAltDeg = null; selRiseStr = null; postSelection(null); return; }
+  // "Slew anyway" is a question about the object it was asked on.
+  if (move && move.armedUntil && move.key !== curKey) dropMove();
+  if (!sel) { el.style.display = 'none'; selRaHours = selDecDeg = selAltDeg = null; selRiseStr = null; postSelection(placePick ? placeSelection(placePick) : null); return; }
+  placePick = null;
   selAltDeg = null; selRiseStr = null;
 
   var names = [];
@@ -576,7 +986,8 @@ function renderInfo(sel) {
     var icrf = stel.c2s(radec);
     selRaJ2000Hours = stel.anp(icrf[0]) * 12 / Math.PI;
     selDecJ2000Deg = stel.anpm(icrf[1]) * 180 / Math.PI;
-    setFrameTarget(stel.anp(icrf[0]) / D2R, stel.anpm(icrf[1]) / D2R, names.length ? names[0] : 'Target', catalogueAngle(sel));
+    // Said again, a box that is on stays where it was composed.
+    if (!again || !frameOn) setFrameTarget(stel.anp(icrf[0]) / D2R, stel.anpm(icrf[1]) / D2R, names.length ? names[0] : 'Target', catalogueAngle(sel));
     var jnow = stel.c2s(stel.convertFrame(stel.core.observer, 'ICRF', 'JNOW', radec));
     var ra = stel.anp(jnow[0]), dec = stel.anpm(jnow[1]);
     selRaHours = ra * 12 / Math.PI;
@@ -608,8 +1019,11 @@ function renderInfo(sel) {
     var vis = sel.computeVisibility();
     if (vis && vis.length && vis[0].rise != null) {
       riseMs = unixMsFromMjd(vis[0].rise);
-      selRiseStr = new Date(unixMsFromMjd(vis[0].rise)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      rows.push(['Rise', selRiseStr]);
+      // The last one, sometimes: nothing to wait for. The app works out the next.
+      if (riseMs <= Date.now()) riseMs = null;
+      var rise = new Date(unixMsFromMjd(vis[0].rise)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      if (riseMs !== null) selRiseStr = rise;
+      rows.push(['Rise', rise]);
       rows.push(['Set', new Date(unixMsFromMjd(vis[0].set)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })]);
     }
   } catch (e) {}
@@ -620,7 +1034,7 @@ function renderInfo(sel) {
     raJ2000Hours: selRaJ2000Hours, decJ2000Deg: selDecJ2000Deg,
     maxAltDeg: 90 - Math.abs(LAT - selDecDeg), riseMs: riseMs,
     designations: names,
-  });
+  }, again);
 
   // Build the rows as DOM nodes with textContent — every value is escaped by
   // construction, so a future row carrying a server-supplied string (object name,
@@ -645,28 +1059,163 @@ function renderInfo(sel) {
   // and pops a clear "why it's blocked" message, so the user understands the gate
   // rather than facing a dead greyed-out button. Stop/Home are mount controls,
   // independent of the selection — available whenever the daemon is reachable.
-  document.getElementById('i-goto').disabled = !(API && selRaHours != null);
-  document.getElementById('i-stop').disabled = !API;
-  document.getElementById('i-home').disabled = !API;
+  renderMountButtons();
   el.style.display = 'block';
+}
+
+function renderMountButtons() {
+  function show(id, word, can) {
+    var btn = document.getElementById(id), m = move;
+    // A move speaks on its own button, and GoTo's only on its object's card.
+    var mine = m && m.button === id && (id !== 'i-goto' || m.key === curKey);
+    btn.textContent = mine && m.text ? m.text : word;
+    btn.disabled = !(API && can) || !!(mine && m.busy);
+  }
+  show('i-goto', 'GoTo', selRaHours != null);
+  show('i-home', 'Home', true);
+  var stop = document.getElementById('i-stop');
+  stop.textContent = stopping ? stopping.text : 'Stop';
+  stop.disabled = !API || !!stopping;
+}
+
+// Another rig, or none: what the page asks and moves is that one from here on.
+function setApi(raw) {
+  var next = apiBase(raw);
+  if (next === API) return;
+  dropMove('rig');
+  API = next;
+  endMove(); stopping = null;               // the buttons are the new rig's
+  renderMountButtons();
+  renderFramePanel();
+  loadSite();
+  if (frameOn) loadOptics();
+}
+
+// Tell the app something; [obj].type says what.
+function say(obj) {
+  return fetch('/araevent', { method: 'POST', headers: araHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(obj) }).catch(function () {});
 }
 
 function unixMsFromMjd(mjd) { return (mjd - 40587.0) * 86400000.0; }
 
 // Is it unsafe to slew the mount to the current selection right now? Returns a
 // human-readable reason if so (target never rises here, or is below the horizon
-// at this moment), or null when it's safe to slew. Drives the GoTo block message.
+// at this moment, whatever hour the sky shows), or null when it's safe to slew.
+// Drives the GoTo block message.
 function horizonBlockReason() {
   var nm = (document.getElementById('i-name').textContent || 'This target').trim();
   if (!selVisible) {
     return '⚠ ' + nm + ' never rises above the horizon from your site — slew blocked.';
   }
-  if (selAltDeg != null && selAltDeg <= 0) {
+  var alt = altitudeAt(selRaHours, selDecDeg, Date.now());
+  if (alt <= 0) {
     var rise = selRiseStr ? ' Rises ~' + selRiseStr + '.' : '';
-    return '⚠ ' + nm + ' is below your horizon now (alt ' + Math.round(selAltDeg) + '°).' + rise
+    return '⚠ ' + nm + ' is below your horizon now (alt ' + Math.round(alt) + '°).' + rise
       + ' Slew blocked — it would point the mount at the ground.';
   }
   return null;
+}
+
+// How high a JNOW place stands at the site at [ms], in degrees, without
+// refraction. The card's own altitude (selAltDeg) is the one at the hour the sky
+// shows, read when the object was picked.
+function altitudeAt(raHours, decDeg, ms) {
+  var siderealDeg = 15 * (18.697374558 + 24.06570982441908 * (mjdFromUnixMs(ms) - 51544.5)) + LON;
+  var h = (siderealDeg - raHours * 15) * D2R, lat = LAT * D2R, dec = decDeg * D2R;
+  return Math.asin(Math.sin(lat) * Math.sin(dec) + Math.cos(lat) * Math.cos(dec) * Math.cos(h)) / D2R;
+}
+
+// ---- Mount moves ----
+// The page outlives a look and a rig, so a move can too. It takes its object and
+// its rig at the press and goes nowhere else. [move] is the last one pressed, the
+// one the GoTo and Home buttons speak for:
+//   api, raHours, decDeg, name     where it goes
+//   button, key, turn, sites       its button, and the object, the look and the
+//                                  app's site it was pressed on
+//   text, busy                     what the button says of it
+//   sent, dropped, armedUntil      how far it came ("Slew anyway" waits to be
+//                                  pressed until then)
+//   id, told                       its number, and the app's hearing of it
+// Only one waits to be sent: a newer press and Stop take it away, Switch look and
+// another rig or site too, and then the person is told, by the app, since the page
+// shows no message in Simple Mode. The app knows which one waits and for how long, so
+// it can tell also when this page ends with it, says when it has waited too long, and
+// is asked before anything is sent.
+var move = null, moveTimer = null, moveCount = 0;
+function pressMove(button) {
+  dropMove();
+  endMove();
+  move = {
+    id: ++moveCount, button: button, key: curKey, turn: LOOK_TURN, sites: SITES, api: API, raHours: selRaHours, decDeg: selDecDeg,
+    name: button === 'i-goto' ? document.getElementById('i-name').textContent : '',
+    text: '', busy: false, sent: false, dropped: false, armedUntil: 0
+  };
+  move.told = sayMove('move', move);
+  return move;
+}
+function moveWord(m) { return m.button === 'i-goto' ? 'GoTo' : 'Home'; }
+function sayMove(type, m, why) {
+  return say({ type: type, id: m.id, what: moveWord(m), name: m.name,
+    turn: m.turn, sites: m.sites, api: m.api, why: why });
+}
+// The buttons speak for no move any more; one that was sent goes on.
+function endMove() {
+  if (moveTimer) { clearTimeout(moveTimer); moveTimer = null; }
+  if (move && move.armedUntil) hideSearchMsg();
+  move = null;
+  renderMountButtons();
+}
+// Takes [m], the last one pressed, away if it was not sent. [why] is for the
+// person; without it they did it themselves.
+function dropMove(why, m) {
+  m = m || move;
+  if (!m || m.sent || m.dropped) return;
+  m.dropped = true;
+  if (m === move) endMove();
+  sayMove(why ? 'moveDropped' : 'moveOver', m, why);
+}
+// Stop, this page's or the app's: nothing waits any more, and a refusal of what
+// was sent already asks nothing.
+function stopMoves() {
+  dropMove();
+  if (move) move.dropped = true;
+  endMove();
+}
+// Whether [m] may go to the mount now: its unpark (`unparkNow`), then the move
+// itself (`moveNow`). The app has the last word: it knows of another look, rig or
+// site or an Emergency Stop before this page has read of it,
+// and a page that slept or was replaced must not wake up and move a mount. With no
+// clear answer in 5 s there is no move, and this page says so: the app may hear
+// nothing of it.
+function mayMove(m, what) {
+  if (m.dropped) return Promise.resolve(false);
+  return new Promise(function (done) {
+    var asked = Date.now(), wait = setTimeout(noAnswer, 5000);
+    function over(yes) { clearTimeout(wait); done(yes && !m.dropped); }
+    function noAnswer() {
+      if (!m.dropped) {
+        dropMove('', m);
+        showSearchMsg('⚠ ' + NO_ANSWER.replace('{what}', function () { return (moveWord(m) + ' ' + m.name).trim(); }), 6000);
+      }
+      over(false);
+    }
+    m.told.then(function (r) {
+      return r && r.ok ? say({ type: what, id: m.id }) : r;
+    }).then(function (r) {
+      // By the clock too: a page that hung reads the old yes before its timer runs.
+      if (r && r.ok && Date.now() - asked <= 5000) over(true);
+      else if (r && r.status === 409) return r.json().then(function (no) { dropMove(no.why, m); over(false); });
+      else if (r && r.status === 410) { dropMove('', m); over(false); }       // another page has the place of this one
+      else noAnswer();
+    }).catch(noAnswer);
+  });
+}
+function sayOnButton(m, text, busy, forMs) {
+  if (m !== move) return;
+  m.text = text; m.busy = busy;
+  if (forMs) moveTimer = setTimeout(endMove, forMs);
+  renderMountButtons();
 }
 
 // Is a sequence run in progress? cb(true|false). Asked BEFORE the unpark + slew
@@ -676,9 +1225,9 @@ function horizonBlockReason() {
 // parked awaiting the user counts; an aborting one, anything else, or no
 // daemon does not. Reads the first page of sequences (newest first); a run on
 // a sequence past it is caught by the daemon's own 409, which arms the button
-// the same way (see the GoTo handler).
-function runInProgress(cb) {
-  fetch(API + '/api/v1/sequences?limit=50')
+// the same way (see pressGoto).
+function runInProgress(api, cb) {
+  fetch(api + '/api/v1/sequences?limit=50')
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (page) {
       var items = page && page.items ? page.items : [];
@@ -688,21 +1237,43 @@ function runInProgress(cb) {
     .catch(function () { cb(false); });
 }
 
-// Unpark then slew the mount to a JNOW RA/Dec, reporting a short status string via
-// cb. A parked mount silently ignores slews, so unpark first. Daemon JSON is
-// snake_case (SnakeCaseLower policy). Used by the object panel's GoTo. `force`
-// repeats a slew the daemon refused with 409 run_in_progress after the user
-// said yes (the GoTo button armed as "Slew anyway").
-function slewMount(raHours, decDeg, cb, force) {
-  fetch(API + '/api/v1/equipment/telescope/unpark', { method: 'POST' })
-    .catch(function () {})
-    .then(function () {
-      return fetch(API + '/api/v1/equipment/telescope/slew', {
+// Unparks the mount of [m].api and says whether [m] may follow. A rig that does
+// not answer the unpark is asked for the move all the same.
+function unparkFor(m) {
+  return mayMove(m, 'unparkNow').then(function (yes) {
+    return yes && fetch(m.api + '/api/v1/equipment/telescope/unpark', { method: 'POST' })
+      .catch(function () {})
+      .then(function () { return mayMove(m, 'moveNow'); });
+  });
+}
+
+// Unpark then slew the mount of [m].api to [m]'s JNOW RA/Dec, reporting a short
+// status string via cb. A parked mount silently ignores slews, so unpark first; a
+// move dropped meanwhile ends there, with no word. Daemon JSON is snake_case
+// (SnakeCaseLower policy). `force` repeats a slew the daemon refused with 409
+// run_in_progress after the user said yes (the GoTo button armed as "Slew anyway").
+// It passes nothing else, so any other refusal says the daemon's reason.
+function slewMount(m, cb, force) {
+  unparkFor(m)
+    .then(function (yes) {
+      if (!yes) return;
+      m.sent = true;
+      return fetch(m.api + '/api/v1/equipment/telescope/slew', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ right_ascension_hours: raHours, declination_degrees: decDeg, sync: false, force: !!force }),
+        body: JSON.stringify({ right_ascension_hours: m.raHours, declination_degrees: m.decDeg, sync: false, force: !!force }),
       });
     }).then(function (r) {
-      if (r.status === 409) { cb('Run in progress', true, true); return; }
+      if (!r) return;
+      if (r.status === 409) {
+        return r.json().catch(function () { return {}; }).then(function (no) {
+          if (no.title !== 'run_in_progress' && no.detail) {
+            if (m === move) showSearchMsg('⚠ ' + no.detail, 10000);
+            cb('Not sent', true);
+            return;
+          }
+          m.sent = false; cb('Run in progress', true, true);
+        });
+      }
       if (!r.ok) { cb(r.status === 500 ? 'No mount' : 'Slew failed', true); return; }
       // The daemon answers 202 the moment the slew is QUEUED (TelescopeService
       // runs it in the background), so "✓" here would claim a slew that hasn't
@@ -710,9 +1281,95 @@ function slewMount(raHours, decDeg, cb, force) {
       // tracking / idle — the daemon has no 'unparking') until a slew has
       // come and gone, then report the outcome.
       cb('Slewing…', false);
-      waitForSlewEnd(function (outcome) { cb(outcome, true); });
+      waitForSlewEnd(m.api, function (outcome) { cb(outcome, true); });
     }).catch(function () {
       cb('No mount', true);
+    });
+}
+
+function pressGoto() {
+  if (!API || selRaHours == null) return;
+  // Safety gate: never slew to a target at or below the horizon — the mount
+  // would swing to point at (or into) the ground, risking a pier/tripod strike.
+  // Block with a clear reason instead of slewing.
+  var block = horizonBlockReason();
+  if (block) { showSearchMsg(block, 6000); return; }
+  if (move && Date.now() < move.armedUntil) {
+    var yes = move;
+    hideSearchMsg();
+    yes.armedUntil = 0;
+    if (moveTimer) { clearTimeout(moveTimer); moveTimer = null; }
+    sendGoto(yes, true);
+    return;
+  }
+  var m = pressMove('i-goto');
+  sayOnButton(m, 'Slewing…', true);          // from the press: the rig may take a while to answer
+  runInProgress(m.api, function (running) {
+    if (m.dropped) return;
+    if (running) armGoto(m); else sendGoto(m, false);
+  });
+}
+// A GoTo during a sequence run asks first: the button arms as "Slew anyway" for
+// ten seconds (the page has no dialogs), a second press slews with force, and
+// the run then parks awaiting the user as the daemon's own rule says. The
+// question is about one object: with another one picked by now it is not asked.
+function armGoto(m) {
+  // The daemon's 409 can come late: after another rig, after Stop, after a newer press.
+  if (m.api !== API) { dropMove('rig', m); return; }
+  if (m !== move) return;
+  if (m.turn !== LOOK_TURN) { dropMove('look'); return; }
+  if (m.key !== curKey) {
+    dropMove();
+    showSearchMsg('⚠ No slew to ' + m.name + ': a sequence run is in progress.', 10000);
+    return;
+  }
+  showSearchMsg('⚠ A sequence run is in progress: slewing now stops guiding and pauses the run awaiting you. Press "Slew anyway" within 10 s to go ahead.', 10000);
+  m.armedUntil = Date.now() + 10000;
+  m.told = sayMove('move', m);              // it waits, again if the daemon refused it
+  sayOnButton(m, 'Slew anyway', false);
+  moveTimer = setTimeout(function () { dropMove(); }, 10000);
+}
+function sendGoto(m, force) {
+  sayOnButton(m, 'Slewing…', true);
+  slewMount(m, function (text, done, refusedForRun) {
+    // The daemon's own 409 (a run the pre-check did not see) arms the button the same way.
+    if (refusedForRun) { armGoto(m); return; }
+    // Interim "Slewing…": the button stays disabled until the mount settles.
+    sayOnButton(m, text, true, done ? 2200 : 0);
+  }, force);
+}
+
+// Stop: the mount of the rig that is there now. What its button says is of this
+// press; another rig's button is free at once (setApi).
+var stopping = null;
+function pressStop() {
+  if (!API) return;
+  var mine = stopping = { text: 'Stopping…' };
+  stopMoves();
+  function says(text) { mine.text = text; renderMountButtons(); }
+  fetch(API + '/api/v1/equipment/telescope/abort', { method: 'POST' })
+    .then(function (r) { says(r.ok ? 'Stopped ✓' : 'No mount'); })
+    .catch(function () { says('No mount'); })
+    .then(function () {
+      setTimeout(function () { if (stopping === mine) { stopping = null; renderMountButtons(); } }, 2200);
+    });
+}
+
+// Home: send the mount to its home position. Unpark first (a parked mount
+// ignores the command), then FindHome.
+function pressHome() {
+  if (!API) return;
+  var m = pressMove('i-home');
+  sayOnButton(m, 'Homing…', true);
+  unparkFor(m)
+    .then(function (yes) {
+      if (!yes) return;
+      m.sent = true;
+      return fetch(m.api + '/api/v1/equipment/telescope/home', { method: 'POST' });
+    }).then(function (r) {
+      if (r) sayOnButton(m, r.ok ? 'Homing ✓' : (r.status === 500 ? 'No mount' : 'Not supported'), true, 2200);
+    }).catch(function () {
+      sayOnButton(m, 'No mount', true, 2200);
     });
 }
 
@@ -729,10 +1386,10 @@ function slewMount(raHours, decDeg, cb, force) {
 // ends on "Slew sent", never a false ✓. A mount that ends parked is reported
 // as such. Bounded (~2 min) and a failed poll falls
 // back to "Slew sent" rather than inventing a result.
-function waitForSlewEnd(cb) {
+function waitForSlewEnd(api, cb) {
   var tries = 0, sawSlewing = false;
   function tick() {
-    fetch(API + '/api/v1/equipment/telescope')
+    fetch(api + '/api/v1/equipment/telescope')
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (t) {
         var st = t && t.runtime ? t.runtime.state : null;
@@ -763,8 +1420,7 @@ function updateStarScale() {
   // NB: the fov attribute lives on core — a bare `stel.fov` is undefined, which
   // silently turned this whole function into NaN math (and garbage attr writes).
   var fovDeg = stel.core.fov / D2R;
-  // The chart holds the crisp-point end (0) at every field of view.
-  var t = CHART ? 0 : Math.max(0, Math.min(1, (fovDeg - 4) / (15 - 4))); // 0 ≤4° … 1 ≥15°
+  var t = Math.max(0, Math.min(1, (fovDeg - 4) / (15 - 4))); // 0 ≤4° … 1 ≥15°
   // core.fov can read NaN for the first frames after load; setting a NaN scale
   // reaches the engine as JSON null, which its float parser can't take (debug
   // builds assert in args_vget; release builds store an undefined value).
@@ -775,21 +1431,93 @@ function updateStarScale() {
   stel.core.star_relative_scale = 0.6 + (1.1 - 0.6) * t;
 }
 
+var curKey = ' ';
+function selKey(sel) {
+  if (!sel) return null;
+  // Key on the whole designation list so two different objects whose first
+  // designation happens to be blank still count as distinct (re-render).
+  try { var d = sel.designations(); return (d && d.length) ? d.join('|') : 'obj'; } catch (e) { return 'obj'; }
+}
+// Re-render the info panel only when the selection actually differs (cheap key
+// compare avoids per-frame churn).
+function syncSelection() {
+  var sel = stel.core.selection || null;
+  var k = selKey(sel);
+  if (k !== curKey) { curKey = k; renderInfo(sel); }
+}
+
+// Switch look: the same sky at the same place, zoom and layers, under the other
+// look's controls. What was being done there ends there:
+// - the hour chosen on the time bar: a sky of another hour, seen in a look
+//   that did not choose it, would show an object as up that is not.
+// - the framing box is put away. Simple Mode's Add to queue takes the box that
+//   is on, so a box or a mosaic left on by the full UI would turn or shift a
+//   Target nobody framed. Framing opens a new one.
+// - Simple Mode's pick is what its Plan shutter starts, so it stays its own: it
+//   is still the one to frame on the way back, and a pick made in the full UI
+//   meanwhile is put down.
+var simplePick = { key: null, place: null, frame: { name: '' } };
+// What there is to frame: the box's centre, and the object it was opened on.
+function frameTarget() {
+  return { ra: frameRaDeg, dec: frameDecDeg, name: frameTargetName,
+    objRa: frameTargetRaDeg, objDec: frameTargetDecDeg, pa: frameCatPaDeg };
+}
+function frameAgain(t) {
+  function or0(v) { return v == null ? null : v; }
+  frameRaDeg = or0(t.ra); frameDecDeg = or0(t.dec); frameTargetName = t.name;
+  frameTargetRaDeg = or0(t.objRa); frameTargetDecDeg = or0(t.objDec); frameCatPaDeg = or0(t.pa);
+}
+// Marks the object of [key] (selKey) again. One the engine finds no more stays
+// unmarked; the app has it, and works out itself where it stands.
+function markAgain(key) {
+  var o = null;
+  (key || '').split('|').some(function (name) {
+    try { o = name ? stel.getObj(name) : null; } catch (e) {}
+    return !!o;
+  });
+  stel.core.selection = o || 0;
+  curKey = o ? selKey(o) : null;
+}
+// [turn] counts the app's switches. The app keeps only its last word, so a page that
+// could not read for a while may be told the look it has: there and back, then, as
+// the app went, which has ended what was going on as well.
+function setLook(bare, turn) {
+  if (bare === CHART && turn === LOOK_TURN) return;
+  dropMove('look');
+  LOOK_TURN = turn;
+  if (bare === CHART) changeLook(!bare);
+  changeLook(bare);
+}
+function changeLook(bare) {
+  goNow();
+  if (frameOn) toggleFrame(false);
+  frameRotDeg = 0; frameCols = frameRows = 1; frameOverlap = 10;
+  hideDisplay(); hideCatalogs(); hideSearchMsg();
+  syncSelection();
+  if (!bare) {
+    simplePick = { key: curKey, place: placePick, frame: frameTarget() };
+    placePick = null;
+  } else {
+    if (curKey !== simplePick.key) {
+      curKey = null;
+      stel.core.selection = 0;
+      renderInfo(null);                     // still the full UI here: nothing is posted
+      markAgain(simplePick.key);
+    }
+    placePick = simplePick.place;
+    frameAgain(simplePick.frame);
+  }
+  if (timeOpen()) toggleTimeCard(false);
+  _cardPosted = '';
+  CHART = bare;
+  document.documentElement.classList.toggle('bare', bare);
+  placeFrame();                             // the full UI's sky stands in the middle
+  renderFramePanel();
+  samePick();                               // each look's card on it, as it stands now
+  araIdleThrottle.wake();
+}
+
 function wireSelection() {
-  var curKey = ' ';
-  function selKey(sel) {
-    if (!sel) return null;
-    // Key on the whole designation list so two different objects whose first
-    // designation happens to be blank still count as distinct (re-render).
-    try { var d = sel.designations(); return (d && d.length) ? d.join('|') : 'obj'; } catch (e) { return 'obj'; }
-  }
-  // Re-render the info panel only when the selection actually differs (cheap key
-  // compare avoids per-frame churn).
-  function syncSelection() {
-    var sel = stel.core.selection || null;
-    var k = selKey(sel);
-    if (k !== curKey) { curKey = k; renderInfo(sel); }
-  }
   // stel.change fires for JS-side state changes (e.g. selecting via the search bar
   // sets core.selection in JS) — that path shows the panel fine. But when you CLICK
   // a star/object the ENGINE sets core.selection internally, which does not reliably
@@ -813,81 +1541,13 @@ function wireSelection() {
   document.getElementById('i-center').onclick = function () {
     if (stel.core.selection) stel.pointAndLock(stel.core.selection, 0.5);
   };
-  // A GoTo during a sequence run asks first: the button arms as "Slew anyway" for
-  // ten seconds (the page has no dialogs), a second press slews with force, and
-  // the run then parks awaiting the user as the daemon's own rule says.
-  var gotoArmedUntil = 0, gotoArmTimer = null;
-  function disarmGoto(btn) {
-    gotoArmedUntil = 0;
-    if (gotoArmTimer) { clearTimeout(gotoArmTimer); gotoArmTimer = null; }
-    btn.textContent = 'GoTo'; btn.disabled = !(API && selRaHours != null);
-  }
-  document.getElementById('i-goto').onclick = function () {
-    if (!API || selRaHours == null) return;
-    // Safety gate: never slew to a target at or below the horizon — the mount
-    // would swing to point at (or into) the ground, risking a pier/tripod strike.
-    // Block with a clear reason instead of slewing.
-    var block = horizonBlockReason();
-    if (block) { showSearchMsg(block, 6000); return; }
-    var btn = document.getElementById('i-goto');
-    var forced = Date.now() < gotoArmedUntil;
-    function arm() {
-      showSearchMsg('⚠ A sequence run is in progress: slewing now stops guiding and pauses the run awaiting you. Press "Slew anyway" within 10 s to go ahead.', 10000);
-      gotoArmedUntil = Date.now() + 10000;
-      btn.textContent = 'Slew anyway'; btn.disabled = false;
-      gotoArmTimer = setTimeout(function () { disarmGoto(btn); }, 10000);
-    }
-    function go(force) {
-      btn.textContent = 'Slewing…'; btn.disabled = true;
-      slewMount(selRaHours, selDecDeg, function (text, done, refusedForRun) {
-        // The daemon's own 409 (a run the pre-check did not see) arms the button the same way.
-        if (refusedForRun) { arm(); return; }
-        btn.textContent = text;
-        if (!done) return; // interim "Slewing…": the button stays disabled until the mount settles
-        setTimeout(function () { disarmGoto(btn); }, 2200);
-      }, force);
-    }
-    if (forced) { disarmGoto(btn); go(true); return; }
-    runInProgress(function (running) {
-      if (running) { arm(); return; }
-      go(false);
-    });
-  };
+  document.getElementById('i-goto').onclick = pressGoto;
 
   // Stop — abort the mount's current slew (halts all axes). Always available when
   // the daemon is reachable; you want to be able to stop regardless of selection.
-  document.getElementById('i-stop').onclick = function () {
-    if (!API) return;
-    var btn = document.getElementById('i-stop');
-    var label = btn.textContent;
-    btn.textContent = 'Stopping…'; btn.disabled = true;
-    fetch(API + '/api/v1/equipment/telescope/abort', { method: 'POST' })
-      .then(function (r) { btn.textContent = r.ok ? 'Stopped ✓' : 'No mount'; })
-      .catch(function () { btn.textContent = 'No mount'; })
-      .then(function () {
-        setTimeout(function () { btn.textContent = label; btn.disabled = !API; }, 2200);
-      });
-  };
+  document.getElementById('i-stop').onclick = pressStop;
 
-  // Home — send the mount to its home position. Unpark first (a parked mount
-  // ignores the command), then FindHome.
-  document.getElementById('i-home').onclick = function () {
-    if (!API) return;
-    var btn = document.getElementById('i-home');
-    var label = btn.textContent;
-    btn.textContent = 'Homing…'; btn.disabled = true;
-    fetch(API + '/api/v1/equipment/telescope/unpark', { method: 'POST' })
-      .catch(function () {})
-      .then(function () {
-        return fetch(API + '/api/v1/equipment/telescope/home', { method: 'POST' });
-      }).then(function (r) {
-        btn.textContent = r.ok ? 'Homing ✓' : (r.status === 500 ? 'No mount' : 'Not supported');
-      }).catch(function () {
-        btn.textContent = 'No mount';
-      }).then(function () {
-        setTimeout(function () { btn.textContent = label; btn.disabled = !API; }, 2200);
-      });
-  };
+  document.getElementById('i-home').onclick = pressHome;
 }
 
 // ---- Search + Tonight's Sky ---------------------------------------------
@@ -898,7 +1558,11 @@ var _msgTimer = null;
 function showSearchMsg(msg, ms) {
   var el = document.getElementById('searchmsg');
   el.textContent = msg; el.style.display = 'block';
-  clearTimeout(_msgTimer); _msgTimer = setTimeout(function () { el.style.display = 'none'; }, ms || 3500);
+  clearTimeout(_msgTimer); _msgTimer = setTimeout(hideSearchMsg, ms || 3500);
+}
+function hideSearchMsg() {
+  clearTimeout(_msgTimer);
+  document.getElementById('searchmsg').style.display = 'none';
 }
 
 // Resolve a typed query to an engine object. Tries the raw text, a "NAME …"
@@ -945,15 +1609,17 @@ function pointRaDec(raDeg, decDeg, name) {
   // arg parser drops a JSON null for a pointer (release builds no-op), so
   // `= null` never actually clears it.
   stel.core.lock = 0;
+  _aimedUntil = Date.now() + 1500;
   stel.lookAt(obs, 0.6);
   stel.zoomTo(FRAME_FOV, 0.6);
   setFrameTarget(raDeg, decDeg, name || '');
 }
 
 // A search in Simple Mode: select the object so its card opens; a goto alone
-// only centres it. An object the engine doesn't know stays a plain goto.
+// only centres it. An object the engine doesn't know, and a `place` (typed
+// coordinates: a name is only a name), go to pickPlace instead.
 function selectForGoto(c) {
-  if (!c.select) return false;
+  if (!c.select || c.place) return false;
   var o = (c.id && resolveQuery(c.id)) || (c.name && resolveQuery(c.name));
   if (!o) return false;
   selectObject(o);
@@ -962,6 +1628,7 @@ function selectForGoto(c) {
 
 function selectObject(o) {
   stel.core.selection = o;
+  _aimedUntil = Date.now() + 1500;
   // While framing we centre WITHOUT locking, so the sky stays pannable and the
   // frame can be nudged off the target to compose.
   if (frameOn) {
@@ -1019,6 +1686,115 @@ function renderDisplayPanel() {
   Array.prototype.forEach.call(document.querySelectorAll('#display .cat-row'), function (row) {
     row.querySelector('.dot').classList.toggle('on', dispState(row.dataset.disp));
   });
+  renderLayerCard();
+}
+
+// ---- Simple Mode's Layers card --------------------------------------------
+// The full UI's Display and Catalogs in Simple Mode's size: a switch per layer
+// on its Sky tab, a switch per catalogue on its Catalogues tab. A switch is the
+// same toggle as the full UI's dot (dispToggle, catToggle), so the choice is
+// saved for both looks.
+function layerSwitch(label, on, press) {
+  var row = document.createElement('button');
+  row.className = on ? 'l-row on' : 'l-row';
+  row.setAttribute('role', 'switch');
+  row.setAttribute('aria-checked', on ? 'true' : 'false');
+  var name = document.createElement('span');
+  name.textContent = label;
+  var sw = document.createElement('span');
+  sw.className = 'sw';
+  row.appendChild(name);
+  row.appendChild(sw);
+  row.onclick = press;
+  return row;
+}
+function layerHead(text) {
+  var h = document.createElement('div');
+  h.className = 'cat-group';
+  h.textContent = text;
+  return h;
+}
+function renderLayerCard() {
+  var sky = document.getElementById('l-sky');
+  sky.textContent = '';
+  // The last is Simple Mode's word, on a tile.
+  [['Sky', [['dsos', 'Deep-sky objects', 'Objects'], ['constellationLines', 'Constellation lines', 'Lines'],
+    ['constellationArt', 'Constellation art', 'Art'], ['equatorialGrid', 'Equatorial grid', 'Eq. grid'],
+    ['azimuthalGrid', 'Azimuthal grid', 'Alt grid']]],
+   ['Picture and horizon', [['dss', 'DSS2 sky survey', 'Survey'], ['atmosphere', 'Atmosphere', 'Air'], ['landscape', 'Landscape', 'Ground']]],
+  ].forEach(function (group) {
+    sky.appendChild(layerHead(group[0]));
+    group[1].forEach(function (layer) {
+      var row = layerSwitch(layer[1], dispState(layer[0]), function () { dispToggle(layer[0]); });
+      row.dataset.disp = layer[0];
+      row.dataset.short = layer[2];
+      row.setAttribute('aria-label', layer[1]);
+      sky.appendChild(row);
+    });
+  });
+}
+function renderLayerCats() {
+  var list = document.getElementById('l-cat-list');
+  list.textContent = '';
+  var lastGroup = null;
+  (catInfos || []).forEach(function (info) {
+    if (info.group !== lastGroup) { lastGroup = info.group; list.appendChild(layerHead(info.group)); }
+    var row = layerSwitch(info.name + (catPending[info.id] ? ' …' : ''), !!catOn[info.id], function () { catToggle(info.id); });
+    row.dataset.cat = info.id;
+    list.appendChild(row);
+  });
+}
+function layersOpen() { return document.getElementById('l-card').style.display === 'block'; }
+// An open card (Framing, Layers) moves the line of another hour out of its way.
+function markCards() {
+  document.documentElement.classList.toggle('carded', !!frameOn || layersOpen());
+  postCard();
+}
+// Simple Mode has no room for a card and the app's own in one place: the app hears
+// which one of this page's is open.
+var _cardPosted = '';
+function postCard() {
+  var open = frameOn ? 'frame' : layersOpen() ? 'layers' : timeOpen() ? 'time' : '';
+  if (!CHART || open === _cardPosted) return;
+  _cardPosted = open;
+  say({ type: 'card', open: open });
+}
+// The hours as a card: Simple Mode's Time button. The full UI's bar shows all the
+// time, and the class does nothing.
+function timeOpen() { return document.documentElement.classList.contains('timed'); }
+function toggleTimeCard(on) {
+  if (on) {                                  // one card at a time
+    if (frameOn) toggleFrame(false);
+    hideDisplay();
+  }
+  document.documentElement.classList.toggle('timed', on);
+  var btn = document.getElementById('t-bare');
+  btn.classList.toggle('on', on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  postCard();
+}
+function toggleLayerCard() {
+  var open = !layersOpen();
+  if (!open) { hideDisplay(); return; }
+  if (frameOn) toggleFrame(false);           // one card at a time
+  if (timeOpen()) toggleTimeCard(false);
+  document.getElementById('l-card').style.display = 'block';
+  var btn = document.getElementById('l-bare');
+  btn.classList.add('on');
+  btn.setAttribute('aria-pressed', 'true');
+  loadCatalogs();
+  renderLayerCard();
+  renderLayerCats();
+  markCards();
+}
+function showLayerTab(cats) {
+  document.getElementById('l-sky').hidden = cats;
+  document.getElementById('l-cat').hidden = !cats;
+  [['l-tab-sky', !cats], ['l-tab-cat', cats]].forEach(function (t) {
+    var b = document.getElementById(t[0]);
+    b.classList.toggle('on', t[1]);
+    b.setAttribute('aria-pressed', t[1] ? 'true' : 'false');
+  });
 }
 
 // Report the full Display state to Flutter, which stores it (keyed locally, not in
@@ -1026,6 +1802,7 @@ function renderDisplayPanel() {
 // toggles are restored via the load URL next launch.
 var DISPLAY_LAYERS = ['dsos', 'constellationLines', 'constellationArt',
   'equatorialGrid', 'azimuthalGrid', 'dss', 'atmosphere', 'landscape'];
+// Both looks make the choices: Simple Mode's Layers card is this same sky's.
 function postDisplayPrefs() {
   var layers = {};
   DISPLAY_LAYERS.forEach(function (k) { layers[k] = dispState(k); });
@@ -1060,9 +1837,15 @@ function dispToggle(name) {
   postDisplayPrefs();
 }
 
+// Simple Mode's Layers card is this drawer in that look, and goes with it.
 function hideDisplay() {
   document.getElementById('display').style.display = 'none';
   document.getElementById('display-btn').classList.remove('on');
+  document.getElementById('l-card').style.display = 'none';
+  var btn = document.getElementById('l-bare');
+  btn.classList.remove('on');
+  btn.setAttribute('aria-pressed', 'false');
+  markCards();
 }
 
 function toggleDisplayPanel() {
@@ -1080,6 +1863,12 @@ function toggleDisplayPanel() {
 function wireDisplay() {
   document.getElementById('display-btn').onclick = function () { toggleDisplayPanel(); };
   document.getElementById('disp-close').onclick = hideDisplay;
+  document.getElementById('l-bare').onclick = function () { toggleLayerCard(); };
+  document.getElementById('l-close').onclick = function () { hideDisplay(); };
+  document.getElementById('t-bare').onclick = function () { toggleTimeCard(!timeOpen()); };
+  document.getElementById('t-close').onclick = function () { toggleTimeCard(false); };
+  document.getElementById('l-tab-sky').onclick = function () { showLayerTab(false); };
+  document.getElementById('l-tab-cat').onclick = function () { showLayerTab(true); };
   Array.prototype.forEach.call(document.querySelectorAll('#display .cat-row'), function (row) {
     row.onclick = function () { dispToggle(row.dataset.disp); };
   });
@@ -1162,6 +1951,8 @@ function updateCatGeo(id) {
 function setCatMsg(text) {
   var el = document.getElementById('cat-msg');
   if (el) el.textContent = text || '';
+  var simple = document.getElementById('l-cat-msg');
+  if (simple) simple.textContent = text || '';
 }
 
 // Toggle one catalog's rings; rows fetch lazily on first enable and cache for
@@ -1258,6 +2049,7 @@ function renderCatPanel() {
     row.onclick = function () { catToggle(info.id); };
     list.appendChild(row);
   });
+  renderLayerCats();
 }
 
 function loadCatalogs() {
@@ -1314,6 +2106,7 @@ function wireCatalogs() {
 var frameOn = false;
 var frameRotDeg = 0, frameCols = 1, frameRows = 1, frameOverlap = 10;
 var frameRaDeg = null, frameDecDeg = null, frameTargetName = '';
+var frameTargetRaDeg = null, frameTargetDecDeg = null;   // the target itself, wherever the box is panned to
 var frameCatPaDeg = null;   // catalogue position angle of the Target, deg east of north, or null
 var optics = null;          // { ok, fovWDeg, fovHDeg } from the profile, or null
 var _frameGeo = null;       // the engine GeoJSON object holding the box/mosaic
@@ -1353,10 +2146,11 @@ var pushedOptics = null;   // a Flutter-pushed `optics` command outranks the URL
 function loadOptics() {
   var fallback = pushedOptics || urlOptics();
   if (!API) return Promise.resolve(applyOptics(fallback));
-  return fetch(API + '/api/v1/profile/optics')
+  var from = API;
+  return fetch(from + '/api/v1/profile/optics')
     .then(function (r) { return r.ok ? r.json() : null; })
-    .then(function (o) { return applyOptics(o || fallback); })
-    .catch(function () { return applyOptics(fallback); });
+    .then(function (o) { return from === API ? applyOptics(o || fallback) : optics; })
+    .catch(function () { return from === API ? applyOptics(fallback) : optics; });
 }
 
 // Remember the target to frame (J2000). Called on every search / selection so
@@ -1371,10 +2165,11 @@ function setFrameTarget(raDeg, decDeg, name, catPaDeg) {
   var next = name || '';
   frameCatPaDeg = catPaDeg == null ? null : catPaDeg;
   if (CHART && next !== frameTargetName) {
-    frameRotDeg = 0;
+    frameRotDeg = 0; frameCols = frameRows = 1;
     if (frameOn) toggleFrame(false);
   }
   frameRaDeg = raDeg; frameDecDeg = decDeg; frameTargetName = next;
+  frameTargetRaDeg = raDeg; frameTargetDecDeg = decDeg;
   if (frameOn) updateFrame(); else if (CHART) renderFramePanel();
 }
 
@@ -1389,12 +2184,12 @@ function catalogueAngle(sel) {
 }
 
 // The dial angle that lays the box's long side along the catalogue position
-// angle, 0 to 179, or null without one. mosaicData puts the box's width axis
-// at position angle 90 − dial and its height axis at −dial.
+// angle, 0 to 179, or null without one. mosaicData puts the box's height (up)
+// axis at position angle dial and its width axis at dial + 90 (#2150).
 function snapDialDeg() {
   if (frameCatPaDeg == null) return null;
   var portrait = !!(optics && optics.ok && optics.fovHDeg > optics.fovWDeg);
-  var turn = (portrait ? 0 : 90) - frameCatPaDeg;
+  var turn = frameCatPaDeg - (portrait ? 0 : 90);
   return ((turn % 180) + 180) % 180;
 }
 
@@ -1453,6 +2248,7 @@ function followFrame() {
   _frameBuildTimer = setTimeout(function () {
     _frameBuildTimer = null;
     rebuildFrameGeo();
+    postFraming();                          // a plan shoots where the box came to rest
   }, 180);
   return c;
 }
@@ -1475,6 +2271,15 @@ function tanToRaDec(xiDeg, etaDeg, ra0Deg, dec0Deg) {
   return [ra / D2R, dec / D2R];
 }
 
+// A point (lx, ly) of a box, in degrees along its width and its height (up),
+// turned into tangent-plane offsets [east, north] for a dial with cosine cosT
+// and sine sinT. The dial is the camera's up axis, east of north (the daemon's
+// meaning, #2150): +ly lands at PA dial, +lx at dial + 90. Every box and panel
+// the page draws or sends turns through here, so they cannot disagree.
+function upAxisTurn(lx, ly, cosT, sinT) {
+  return [lx * cosT + ly * sinT, -lx * sinT + ly * cosT];
+}
+
 // Build the GeoJSON for the box (or mosaic grid). Each panel is a rectangle of the
 // camera FOV, offset on the mosaic grid and rotated by the position angle in the
 // local tangent plane, then deprojected onto the sky with the gnomonic inverse
@@ -1494,9 +2299,8 @@ function mosaicData() {
       var gx = (ix - (frameCols - 1) / 2) * stepW;
       var gy = (iy - (frameRows - 1) / 2) * stepH;
       var ring = corners.map(function (c) {
-        var lx = c[0] + gx, ly = c[1] + gy;
-        var dx = lx * cosT - ly * sinT, dy = lx * sinT + ly * cosT;
-        return tanToRaDec(dx, dy, frameRaDeg, frameDecDeg);
+        var d = upAxisTurn(c[0] + gx, c[1] + gy, cosT, sinT);
+        return tanToRaDec(d[0], d[1], frameRaDeg, frameDecDeg);
       });
       polys.push([ring]); // a polygon = [exterior ring]
     }
@@ -1523,12 +2327,12 @@ function scopeBoxData() {
   var th = scopeBox.paDeg * D2R, cosT = Math.cos(th), sinT = Math.sin(th);
   var hw = scopeBox.fovWDeg / 2, hh = scopeBox.fovHDeg / 2;
   function pt(lx, ly) {
-    var dx = lx * cosT - ly * sinT, dy = lx * sinT + ly * cosT;
-    return tanToRaDec(dx, dy, scopeBox.ra, scopeBox.dec);
+    var d = upAxisTurn(lx, ly, cosT, sinT);
+    return tanToRaDec(d[0], d[1], scopeBox.ra, scopeBox.dec);
   }
   var ring = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh], [-hw, -hh]].map(function (c) { return pt(c[0], c[1]); });
   var tickW = Math.max(hw * 0.02, 0.002), tickH = hh * 0.18;
-  var tick = [[-tickW, -hh], [tickW, -hh], [tickW, -hh + tickH], [-tickW, -hh + tickH], [-tickW, -hh]].map(function (c) { return pt(c[0], c[1]); });
+  var tick = [[-tickW, hh], [tickW, hh], [tickW, hh - tickH], [-tickW, hh - tickH], [-tickW, hh]].map(function (c) { return pt(c[0], c[1]); });
   return { type: 'FeatureCollection', features: [{
     type: 'Feature', geometry: { type: 'MultiPolygon', coordinates: [[ring], [tick]] },
     properties: {
@@ -1549,6 +2353,153 @@ function updateScopeBox() {
   _scopeGeo.data = show ? scopeBoxData() : { type: 'FeatureCollection', features: [] };
 }
 
+// Simple Mode sideways: what the app told of its own controls over this page, in
+// px ({ left, top, right, foot }, and its card of the picked object, `pick` wide
+// and `pickHigh` high in the bottom right corner; `filled`: another of its cards
+// has that corner; `quiet`: one is open beside this page). Null upright, where it
+// tells no `top`: `left` and `right` are the margins of its column there. A switch
+// to the full UI keeps it, since the app does not repeat itself.
+var side = null;
+var SIDE_TOOLS = 68;        // the column of buttons and the gap beside it (the CSS)
+function setSide(c) {
+  var root = document.documentElement, was = side;
+  side = !c || c.top == null ? null : {
+    left: +c.left || 0, top: +c.top || 0, right: +c.right || 0, foot: Math.max(0, +c.foot || 0),
+    pick: +c.pick || 0, pickHigh: +c.pickHigh || 0, behind: !!c.behind,
+  };
+  root.classList.toggle('side', !!side);
+  root.classList.toggle('picked', !!side && side.pick > 0);
+  root.classList.toggle('filled', !!side && c.filled > 0);
+  root.classList.toggle('quiet', !!side && !!c.quiet);
+  // Its card of a Go to stands where this page's cards do, until the mount is there.
+  var held = !!side && !!c.held;
+  root.classList.toggle('held', held);
+  document.getElementById('bare-tools').inert = held;
+  ['left', 'right'].forEach(function (k) { root.style.setProperty('--' + k, (c && c[k] != null ? +c[k] : 16) + 'px'); });
+  if (!side) { _pickAside = false; _pickSeen = null; return; }
+  root.style.setProperty('--top', side.top + 'px');
+  root.style.setProperty('--corner', Math.max(300, side.pick, +c.filled || 0) + 'px');
+  if (!side.pick && !side.behind && !cardOpen()) { _pickAside = false; _pickSeen = null; }
+  if (stel && (side.pickHigh || (was && was.pick))) clearOfPick();
+}
+function cardOpen() { return frameOn || layersOpen() || timeOpen(); }
+
+// Sideways the object's card would lie on the middle of the sky, where a search
+// puts the object. The middle then moves to that of the room beside the card, and
+// an object that was tapped where the card opens comes there too. One that stays
+// in sight leaves the sky as it is.
+var _pickAside = false, _pickSeen = null, _aimedUntil = 0;
+function pickRoom() {
+  if (!CHART || !side || !side.pick || !_pickAside || frameOn) return null;
+  var x = side.left + SIDE_TOOLS;
+  return { x: x, y: 0, w: window.innerWidth - side.right - side.pick - 8 - x, h: window.innerHeight };
+}
+// Where the pick is on the screen, { x, y } in px: the engine's projection is
+// stereographic, and the field of view spans the canvas's short side.
+function pickPlaceOnScreen() {
+  var sel = stel.core.selection, o = stel.core.observer;
+  var v = sel ? sel.getInfo('radec') : placePick ? stel.s2c(placePick.raDeg * D2R, placePick.decDeg * D2R) : null;
+  if (!v) return null;
+  var at = stel.c2s(stel.convertFrame(o, 'ICRF', 'OBSERVED', v)), turn = at[0] - o.yaw;
+  var ahead = Math.sin(at[1]) * Math.sin(o.pitch) + Math.cos(at[1]) * Math.cos(o.pitch) * Math.cos(turn);
+  var right = Math.cos(at[1]) * Math.sin(turn);
+  var up = Math.sin(at[1]) * Math.cos(o.pitch) - Math.cos(at[1]) * Math.sin(o.pitch) * Math.cos(turn);
+  var c = document.getElementById('stel-canvas').getBoundingClientRect();
+  var k = Math.min(c.width, c.height) / 2 / Math.tan(stel.core.fov / 4) / (1 + Math.max(ahead, -0.999));
+  return { x: c.left + c.width / 2 + k * right, y: c.top + c.height / 2 - k * up, v: v };
+}
+// Once for each pick, when its card shows.
+function clearOfPick() {
+  if (!side || !side.pick || !side.pickHigh || side.behind || !stel) return;
+  var sel = stel.core.selection, key = sel ? selKey(sel) : placePick ? placePick.name : null;
+  if (key === null || key === _pickSeen) return;
+  _pickSeen = key;
+  var W = window.innerWidth, H = window.innerHeight, near = 24;
+  if (Date.now() < _aimedUntil) { _pickAside = true; placeFrame(); return; }   // on its way to the middle
+  var at = null;
+  try { at = pickPlaceOnScreen(); } catch (e) { /* no place: nothing to clear */ }
+  if (!at) return;
+  var under = at.x > W - side.right - side.pick - near && at.y > H - side.foot - side.pickHigh - near;
+  var off = at.x < side.left || at.x > W - side.right || at.y < side.top || at.y > H - side.foot;
+  if (!under && !off) return;
+  _pickAside = true;
+  placeFrame();
+  stel.core.lock = 0;
+  stel.lookAt(stel.convertFrame(stel.core.observer, 'ICRF', 'OBSERVED', at.v), 0.3);
+}
+
+// Simple Mode's Framing card can cover the middle of the sky, where the box is. The
+// largest place it leaves free, { x, y, w, h } in px; null in the full UI.
+function frameRoom() {
+  var W = window.innerWidth, H = window.innerHeight;
+  if (!CHART || !frameOn) return null;
+  var card = document.getElementById('frame').getBoundingClientRect();
+  var note = document.getElementById('t-note').getBoundingClientRect();
+  // Sideways everything between the buttons and the card, over the line.
+  if (side) {
+    var x = side.left + SIDE_TOOLS, low = note.height > 0 ? note.top - 8 : H - side.foot;
+    var free = { x: x, y: side.top, w: card.left - 8 - x, h: low - side.top };
+    return Math.min(free.w, free.h) >= 32 ? free : null;
+  }
+  var told = document.documentElement.style;
+  var foot = parseFloat(told.getPropertyValue('--foot')) || 0, cover = parseFloat(told.getPropertyValue('--cover')) || 0;
+  // Clear of the app's strip, what it says is under that, and its bottom rows. On
+  // Linux this page starts under the strip: `cover` is less than nothing there.
+  var bottom = H - foot;
+  var top = Math.max(0, 72 + Math.min(cover, 0), Math.min(72 + cover, bottom - 60));
+  // The card stands on the bottom rows, and the line over the sky.
+  var over = Math.max(top, note.height > 0 && note.bottom <= card.top ? note.bottom : 0);
+  var best = null;
+  [[0, over, W, card.top], [0, top, card.left, bottom], [card.right, top, W, bottom]]
+    .forEach(function (r) {
+      var w = r[2] - r[0], h = r[3] - r[1];
+      if (!best || Math.min(w, h) > Math.min(best.w, best.h)) best = { x: r[0], y: r[1], w: w, h: h };
+    });
+  return Math.min(best.w, best.h) >= 32 ? best : null;
+}
+// Puts the view's centre, and the box with it, in the middle of that place: the
+// sky's canvas grows past the far edge by twice the way. A box too large for the
+// place is zoomed out. A place that is small for a moment (a keyboard, a turn)
+// gives the person's own zoom back; one by hand after it stays.
+var _frameFitted = '';
+var _frameZoom = null;      // { from, to }: the zoom before the page's own, and that one
+function placeFrame() {
+  var room = frameRoom() || pickRoom(), W = window.innerWidth, H = window.innerHeight;
+  var dx = room ? Math.round(room.x + room.w / 2 - W / 2) : 0;
+  var dy = room ? Math.round(room.y + room.h / 2 - H / 2) : 0;
+  var sky = document.getElementById('stel-canvas').style, cross = document.getElementById('f-crosshair').style;
+  function put(style, from, size, d) {
+    style[from] = d < 0 ? 2 * d + 'px' : '';
+    style[size] = d ? 'calc(100% + ' + 2 * Math.abs(d) + 'px)' : '';
+    cross[from] = d ? 'calc(50% + ' + d + 'px)' : '';
+  }
+  put(sky, 'left', 'width', dx);
+  put(sky, 'top', 'height', dy);
+  araIdleThrottle.wake();                   // the engine fits its canvas on the next frame
+  if (!frameOn) _frameZoom = null;
+  if (!room || !frameOn) { _frameFitted = ''; return; }
+  if (!optics || !optics.ok) return;
+  var step = 1 - frameOverlap / 100;
+  // Corner to corner: the box can stand at any angle on the screen.
+  var across = Math.hypot(optics.fovWDeg * (1 + (frameCols - 1) * step), optics.fovHDeg * (1 + (frameRows - 1) * step));
+  // The field of view spans the short side of the canvas.
+  var spans = Math.min(W + 2 * Math.abs(dx), H + 2 * Math.abs(dy)), free = Math.min(room.w, room.h) - 16;
+  var key = [across, spans, free].join();
+  if (key === _frameFitted) return;
+  _frameFitted = key;
+  var now = stel.core.fov, mine = _frameZoom && Math.abs(now / _frameZoom.to - 1) < 1e-3;
+  var from = mine ? _frameZoom.from : now;
+  var to = Math.max(from, Math.min(MAX_FOV, across * D2R * spans / free));
+  _frameZoom = to > from ? { from: from, to: to } : null;
+  if (to !== now) stel.zoomTo(to, 0);
+}
+
+// Sideways the card's header says what is framed: the object, or a mosaic's size.
+function aboutFrame() {
+  document.getElementById('f-about').textContent = frameCols * frameRows > 1
+    ? (document.getElementById('f-mosaic').textContent.split(' · ')[1] || '') : cleanName(frameTargetName);
+}
+
 function updateFrame() {
   // A geojson added straight to core never renders — it has to live inside a
   // `layer` (whose render explicitly draws its children). Setting `.data` runs
@@ -1561,6 +2512,8 @@ function updateFrame() {
   var show = frameOn && optics && optics.ok && frameRaDeg != null;
   _frameGeo.data = show ? mosaicData() : { type: 'FeatureCollection', features: [] };
   renderFramePanel();
+  aboutFrame();
+  placeFrame();
   postFraming();
 }
 
@@ -1573,10 +2526,13 @@ function updateFrame() {
 var _framingPosted = '', _framingTimer = null;
 function framingPayload() {
   return {
-    type: 'framing', on: !!frameOn,
+    type: 'framing', on: !!frameOn, turn: LOOK_TURN,
     raDeg: frameRaDeg == null ? null : +frameRaDeg.toFixed(3),
     decDeg: frameDecDeg == null ? null : +frameDecDeg.toFixed(3),
     rotationDeg: frameRotDeg, name: cleanName(frameTargetName) || '',
+    // Two places can share a name (typed coordinates), so say which it is.
+    targetRaDeg: frameTargetRaDeg == null ? undefined : +frameTargetRaDeg.toFixed(3),
+    targetDecDeg: frameTargetDecDeg == null ? undefined : +frameTargetDecDeg.toFixed(3),
   };
 }
 function postFraming() {
@@ -1617,6 +2573,7 @@ function setFrameCoordText() {
 
 function renderFramePanel() {
   document.getElementById('f-rot').textContent = frameRotDeg + '°';
+  document.getElementById('f-slide').value = frameRotDeg;
   var _hand = document.querySelector('#f-dial .dial-hand');
   if (_hand) _hand.style.transform = 'rotate(' + frameRotDeg + 'deg)';
   document.getElementById('f-col').textContent = frameCols;
@@ -1657,11 +2614,35 @@ function renderFramePanel() {
   var snapBtn = document.getElementById('f-snap');
   snapBtn.textContent = 'Snap to catalogue angle' + (frameCatPaDeg == null ? '' : ' (' + snapDialDeg() + '°)');
   snapBtn.disabled = !snapEnabled();
+  // Simple Mode's words for it; none without an angle, and no button.
+  snapBtn.setAttribute('aria-label', snapBtn.textContent);
+  snapBtn.setAttribute('data-short', frameCatPaDeg == null ? '' : 'Line up · ' + snapDialDeg() + '°');
+  snapBtn.setAttribute('data-side', frameCatPaDeg == null ? '' : 'Line up with it ' + snapDialDeg() + '°');
   var bareBtn = document.getElementById('f-bare');
   bareBtn.style.display = CHART && frameRaDeg != null ? 'block' : 'none';
+  bareBtn.disabled = frameRaDeg == null;    // sideways it keeps its place, greyed out
   bareBtn.classList.toggle('on', frameOn);
   bareBtn.setAttribute('aria-pressed', frameOn ? 'true' : 'false');
   document.getElementById('f-add').disabled = !(frameRaDeg != null && optics && optics.ok);
+  // Simple Mode's mosaic: how many panels and the sky they cover, and the
+  // button that adds them to its plan (a single frame is Plan's own Image this).
+  var panels = frameCols * frameRows, okOptics = !!(optics && optics.ok);
+  var deg = function (x) { return x >= 1 ? x.toFixed(1) + '°' : Math.round(x * 60) + "'"; };
+  var cover = '';
+  if (okOptics) {
+    var step = 1 - frameOverlap / 100;
+    cover = ' · covers ' + deg(optics.fovWDeg * (1 + (frameCols - 1) * step)) + ' × '
+      + deg(optics.fovHDeg * (1 + (frameRows - 1) * step));
+  }
+  document.getElementById('frame').classList.toggle('one', panels === 1);
+  var mosaicEl = document.getElementById('f-mosaic');
+  mosaicEl.textContent = panels > 1 ? panels + ' panels' + cover : '';
+  mosaicEl.setAttribute('data-one', cover.replace(' · c', 'C'));
+  var panelsBtn = document.getElementById('f-panels');
+  panelsBtn.style.display = panels > 1 ? '' : 'none';
+  // One panel: Simple Mode's card has the app's Image this on it.
+  panelsBtn.textContent = panels > 1 ? 'Add ' + panels + ' panels to the plan' : 'Image this';
+  panelsBtn.disabled = !(frameOn && frameRaDeg != null && (panels > 1 ? okOptics : frameTargetRaDeg != null));
   // The readout needs the daemon (camera + solver): offline the button stays quiet.
   document.getElementById('f-rotcam').disabled = !(API && frameRaDeg != null);
   setFrameCoordText();
@@ -1698,14 +2679,38 @@ function probeDssPhotos() {
   el.textContent = "Some sky photos for this area aren't cached yet — connect to the Internet once; the areas you view are kept for offline use.";
 }
 
+// Simple Mode's box is the picked object's, and the sky may be elsewhere: the full
+// UI left it there, or the object was tapped at the edge. Within the box's reach it
+// stays, as composed.
+function aimAtTarget() {
+  if (frameTargetRaDeg == null) return;
+  var c = viewCenterRaDec();
+  var reach = optics && optics.ok ? Math.hypot(optics.fovWDeg, optics.fovHDeg) / 2 : 1;
+  var a = c[1] * D2R, b = frameTargetDecDeg * D2R;
+  var cos = Math.sin(a) * Math.sin(b) + Math.cos(a) * Math.cos(b) * Math.cos((c[0] - frameTargetRaDeg) * D2R);
+  if (Math.acos(Math.min(1, cos)) / D2R <= reach) return;
+  aimAt(frameTargetRaDeg, frameTargetDecDeg);
+  stel.zoomTo(FRAME_FOV, 0);
+}
+// The view on a J2000 place, at once.
+function aimAt(raDeg, decDeg) {
+  stel.lookAt(stel.convertFrame(stel.core.observer, 'ICRF', 'OBSERVED', stel.s2c(raDeg * D2R, decDeg * D2R)), 0);
+}
+
 function toggleFrame(on) {
   frameOn = (on == null) ? !frameOn : on;
+  _framingPosted = '';                      // the app may have put the box away itself: say it anew
   if (frameOn) probeDssPhotos();
   document.getElementById('frame-btn').classList.toggle('on', frameOn);
   document.getElementById('f-crosshair').classList.toggle('on', frameOn);
   // Explicit 'block' — these cards default to display:none in CSS, so clearing
   // the inline style to '' would just fall back to hidden.
   document.getElementById('frame').style.display = frameOn ? 'block' : 'none';
+  // An open card moves the line of another hour (markCards).
+  var root = document.documentElement;
+  if (root) root.classList.toggle('carded', frameOn || document.getElementById('l-card').style.display === 'block');
+  if (frameOn && timeOpen()) toggleTimeCard(false);
+  postCard();
   if (frameOn) {
     // Only one left drawer at a time; unlock so the sky can be panned to move
     // the frame, and seed the box on the current view centre. (`= 0`, not
@@ -1713,6 +2718,7 @@ function toggleFrame(on) {
     hideDisplay();
     hideCatalogs();
     stel.core.lock = 0;
+    if (CHART) aimAtTarget();
     var c = viewCenterRaDec();
     // isFinite (not !isNaN): a not-yet-initialised engine can return Infinity, and
     // Infinity passing through here permanently wedges followFrame's `moved` test
@@ -1742,7 +2748,7 @@ function wireFrame() {
   // hundred clicks. One tap = one step.
   function holdRepeat(id, fn) {
     var btn = document.getElementById(id), timer = null, delay = 0;
-    function tick() { fn(); delay = Math.max(45, delay * 0.82); timer = setTimeout(tick, delay); }
+    function tick() { if (!frameOn) { stop(); return; } fn(); delay = Math.max(45, delay * 0.82); timer = setTimeout(tick, delay); }
     function start(e) { e.preventDefault(); stop(); fn(); delay = 340; timer = setTimeout(tick, delay); }
     function stop() { if (timer) { clearTimeout(timer); timer = null; } }
     // Pointer events, so a finger on Simple Mode's iPad repeats like a mouse.
@@ -1766,10 +2772,16 @@ function wireFrame() {
   dial.addEventListener('pointerdown', function (e) {
     dialing = true; dial.setPointerCapture(e.pointerId); setRot(dialAngle(e)); e.preventDefault();
   });
-  dial.addEventListener('pointermove', function (e) { if (dialing) setRot(dialAngle(e)); });
+  dial.addEventListener('pointermove', function (e) {
+    dialing = dialing && frameOn;           // put away with a finger still on it
+    if (dialing) setRot(dialAngle(e));
+  });
   ['pointerup', 'pointercancel'].forEach(function (ev) { dial.addEventListener(ev, function () { dialing = false; }); });
   holdRepeat('f-rot-', function () { setRot(frameRotDeg - 1); });
   holdRepeat('f-rot+', function () { setRot(frameRotDeg + 1); });
+  holdRepeat('f-slide-', function () { setRot(frameRotDeg - 1); });
+  holdRepeat('f-slide+', function () { setRot(frameRotDeg + 1); });
+  document.getElementById('f-slide').addEventListener('input', function (e) { setRot(+e.target.value); });
   document.getElementById('f-col-').onclick = function () { frameCols = Math.max(1, frameCols - 1); updateFrame(); };
   document.getElementById('f-col+').onclick = function () { frameCols = Math.min(8, frameCols + 1); updateFrame(); };
   document.getElementById('f-row-').onclick = function () { frameRows = Math.max(1, frameRows - 1); updateFrame(); };
@@ -1777,10 +2789,17 @@ function wireFrame() {
   holdRepeat('f-ov-', function () { frameOverlap = Math.max(0, frameOverlap - 1); updateFrame(); });
   holdRepeat('f-ov+', function () { frameOverlap = Math.min(50, frameOverlap + 1); updateFrame(); });
   document.getElementById('f-add').onclick = addFrameToSequence;
+  document.getElementById('f-panels').onclick = function () { addMosaicToPlan(); };
   document.getElementById('f-rotcam').onclick = openRotateCamera;
   document.getElementById('f-snap').onclick = snapToCatalogueAngle;
+  // A turned phone tells its new size in steps, and the card grows by a line.
+  if (window.ResizeObserver) {
+    var sizes = new ResizeObserver(function () { if (frameOn) placeFrame(); });
+    sizes.observe(document.documentElement);
+    sizes.observe(document.getElementById('frame'));
+  }
   // Pick up optics edited in Options → Imaging → Optics without reopening Frame.
-  setInterval(function () { if (frameOn) loadOptics(); }, 3000);
+  setInterval(function () { if (frameOn && !araSky.hidden) loadOptics(); }, 3000);
 }
 
 // Add the framed target to the sequence. The page can't build the daemon's NINA
@@ -1792,10 +2811,32 @@ function addFrameToSequence() {
   if (CHART || frameRaDeg == null) return;
   var btn = document.getElementById('f-add');
   btn.disabled = true; btn.textContent = 'Creating…';
-  // Per-panel J2000 centres (row-major), same grid + gnomonic deprojection as
-  // the drawn overlay (`mosaicData`) — so the run's panels are EXACTLY the
-  // rectangles on screen. A 1×1 frame sends a single panel; Flutter treats
-  // that as the ordinary single-target run.
+  var panels = mosaicPanels();
+  fetch('/araevent', {
+    method: 'POST', headers: araHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      type: 'addToSequence', raDeg: frameRaDeg, decDeg: frameDecDeg,
+      rotationDeg: frameRotDeg, name: cleanName(frameTargetName) || 'Target',
+      panels: panels,
+      // #1146 — the grid behind the panels, so Flutter can record the mosaic project.
+      cols: frameCols, rows: frameRows, overlapPercent: frameOverlap,
+      // The look and the rig it was pressed in: for another one it is not made.
+      turn: LOOK_TURN, api: API,
+    }),
+  }).then(function (r) {
+    btn.textContent = r.ok ? (API ? 'Created ✓' : 'Draft saved ✓') : "Couldn't create";
+  }).catch(function () {
+    btn.textContent = "Couldn't create";
+  }).then(function () {
+    setTimeout(function () { renderFramePanel(); }, 1800);
+  });
+}
+
+// Per-panel J2000 centres (row-major), same grid + gnomonic deprojection as
+// the drawn overlay (`mosaicData`) — so the run's panels are EXACTLY the
+// rectangles on screen. A 1×1 frame is a single panel; Flutter treats that as
+// the ordinary single-target run. None without optics.
+function mosaicPanels() {
   var panels = [];
   if (optics && optics.ok) {
     var th = frameRotDeg * D2R, cosT = Math.cos(th), sinT = Math.sin(th);
@@ -1805,28 +2846,29 @@ function addFrameToSequence() {
       for (var ix = 0; ix < frameCols; ix++) {
         var gx = (ix - (frameCols - 1) / 2) * stepW;
         var gy = (iy - (frameRows - 1) / 2) * stepH;
-        var dx = gx * cosT - gy * sinT, dy = gx * sinT + gy * cosT;
-        var c = tanToRaDec(dx, dy, frameRaDeg, frameDecDeg);
+        var d = upAxisTurn(gx, gy, cosT, sinT);
+        var c = tanToRaDec(d[0], d[1], frameRaDeg, frameDecDeg);
         panels.push({ raDeg: c[0], decDeg: c[1] });
       }
     }
   }
-  fetch('/araevent', {
-    method: 'POST', headers: araHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      type: 'addToSequence', raDeg: frameRaDeg, decDeg: frameDecDeg,
-      rotationDeg: frameRotDeg, name: cleanName(frameTargetName) || 'Target',
-      panels: panels,
-      // #1146 — the grid behind the panels, so Flutter can record the mosaic project.
-      cols: frameCols, rows: frameRows, overlapPercent: frameOverlap,
-    }),
-  }).then(function (r) {
-    btn.textContent = r.ok ? (API ? 'Created ✓' : 'Draft saved ✓') : "Couldn't create";
-  }).catch(function () {
-    btn.textContent = "Couldn't create";
-  }).then(function () {
-    setTimeout(function () { renderFramePanel(); }, 1800);
-  });
+  return panels;
+}
+
+// Simple Mode's "Add 4 panels to the plan": the panels drawn on the sky go to
+// the app, which adds them to Simple Mode's plan with its filters and times. For
+// the look and the rig it was pressed in only, as Create Run.
+function addMosaicToPlan() {
+  if (!CHART || !frameOn || frameRaDeg == null) return;
+  if (frameCols * frameRows < 2) { say({ type: 'imageThis', turn: LOOK_TURN }); return; }
+  if (!optics || !optics.ok) return;
+  var btn = document.getElementById('f-panels');
+  btn.disabled = true;
+  say({
+    type: 'addMosaic', name: cleanName(frameTargetName) || 'Target',
+    raDeg: frameRaDeg, decDeg: frameDecDeg, rotationDeg: frameRotDeg, panels: mosaicPanels(),
+    cols: frameCols, rows: frameRows, overlapPercent: frameOverlap, turn: LOOK_TURN, api: API,
+  }).then(function () { setTimeout(function () { renderFramePanel(); }, 1500); });
 }
 
 // On-screen zoom for touch platforms (Android/iOS tablets have no wheel or
@@ -1845,6 +2887,29 @@ function addFrameToSequence() {
 // fought by it — the reported failure was the wide end only.
 var MIN_FOV = 0.05 * D2R, MAX_FOV = 120 * D2R;
 var lastGoodFov = 90 * D2R;
+// How far up the first view looks, so the ground fills only the bottom 30 % of
+// the screen (level, it fills half). The projection is stereographic, and the
+// field of view spans the short side.
+function startPitch(fov, w, h) {
+  var halfHeight = 2 * Math.tan(fov / 4) * (h > w && w > 0 ? h / w : 1);
+  return 2 * Math.atan(halfHeight * (1 - 2 * 0.3) / 2);
+}
+// The first view. It is aimed again at a new size while nobody has moved it: the
+// page can load before it has a size, and a phone stands upright.
+var startView = null;
+function aimStart() {
+  var o = stel.core.observer;
+  o.pitch = startPitch(90 * D2R, window.innerWidth, window.innerHeight);
+  startView = [o.yaw, o.pitch];
+}
+function onResize() {
+  araIdleThrottle.wake();                   // the engine fits its canvas on the next frame
+  if (stel) placeFrame();
+  if (!stel || !startView) return;
+  var o = stel.core.observer;
+  if (Math.abs(o.yaw - startView[0]) > 1e-4 || Math.abs(o.pitch - startView[1]) > 1e-4) startView = null;
+  else aimStart();
+}
 function fovIsUsable(fov) { return isFinite(fov) && fov > 0 && fov <= MAX_FOV; }
 // Diagnostics reach Flutter only when it asked (debug builds pass ?debug=1).
 var DEBUG = qp('debug', '') === '1';
@@ -1908,68 +2973,99 @@ function clampFov() {
 }
 window.onerror = function (msg, src, line) { debugEvent({ error: String(msg), line: line }); };
 
-// Poll the loopback server for Flutter-originated commands (search, Tonight,
-// goto, zoom) and dispatch them. ~3/sec is plenty and stays cheap on loopback.
+// Ask the loopback server for a Flutter-originated command (search, goto, zoom,
+// the look, the rig) and run it. The server holds the question open until it has
+// one, so it arrives at once, also in a hidden page with its timers slowed.
+// Resolves to whether there was one, or to null when another page has the place of
+// this one: it is over, and asks no more.
 function pollCmd() {
-  fetch('/aracmd', { cache: 'no-store', headers: araHeaders() })
-    .then(function (r) { return r.json(); })
+  return fetch('/aracmd?wait=1&page=' + encodeURIComponent(ARA_PAGE), { cache: 'no-store', headers: araHeaders() })
+    .then(function (r) { return r.status === 410 ? null : r.json(); })
     .then(function (c) {
-      if (!c || !c.type) return;
-      debugEvent({ cmd: c.type });
-      if (c.type === 'visibility') { araSkySetHidden(araSky, !!c.hidden); return; }
-      if (araSky.hidden) araSkyWake(araSky, 1500);
-      if (c.type === 'search') doSearch(c.q || '');
-      else if (c.type === 'zoom') zoomBy(c.factor);
-      // Observer site pushed from Flutter: every edit made in this client's
-      // Options arrives here at once, online or offline. loadSite's slow poll
-      // only covers an edit made on another client.
-      else if (c.type === 'site' && isFinite(+c.lat) && isFinite(+c.lon)) {
-        var la = +c.lat, lo = +c.lon, el = +c.elev || 0;
-        if (!(la === LAT && lo === LON && el === ELEV)) {
-          LAT = la; LON = lo; ELEV = el;
-          stel.core.observer.latitude = LAT * D2R;
-          stel.core.observer.longitude = LON * D2R;
-          stel.core.observer.elevation = ELEV;
-          setObserverTime();
-          var sel0 = stel.core.selection; if (sel0) renderInfo(sel0);
-        }
-      }
-      else if (c.type === 'optics') { pushedOptics = c; applyOptics(c); }
-      else if (c.type === 'prefs' && c.prefs && stel) { applyDisplayPrefs(c.prefs, false); }
-      // The daemon's latest solve → the amber scope box ({clear:true} removes it).
-      else if (c.type === 'scopeBox') {
-        scopeBox = c.clear ? null : { ra: +c.ra, dec: +c.dec, paDeg: +c.paDeg || 0, fovWDeg: +c.fovWDeg, fovHDeg: +c.fovHDeg };
-        updateScopeBox();
-      }
-      else if (c.type === 'goto' && c.ra != null) {
-        if (selectForGoto(c)) return;
-        stel.core.selection = 0;
-        // A framing goto (Tonight's Sky row tap) opens the framing overlay so
-        // the box lands ON the object (setFrameTarget inside pointRaDec
-        // replaces the open-seed centre); a plain goto stays centre-only.
-        if (c.frame) toggleFrame(true);
-        // `dss: true` (the session planner's "Show on the planetarium") turns
-        // the DSS2 photo layer on so the user sees the real field; the
-        // Display panel dot + stored prefs follow, same as a manual toggle.
-        if (c.dss && !CHART && !dispState('dss')) { setLayer('dss', true); renderDisplayPanel(); postDisplayPrefs(); }
-        // `rot` (degrees) presets the framing dial — the session planner's
-        // per-slot rotation lands on the box so the user sees the layout
-        // they dialled, and Create Run here carries the same angle.
-        if (c.rot != null && isFinite(+c.rot)) {
-          frameRotDeg = ((Math.round(+c.rot) % 360) + 360) % 360;
-          renderFramePanel();
-        }
-        // A planned mosaic presets the grid the same way (cols/rows 1–8,
-        // overlap 0–50 — the Frame panel's own bounds).
-        if (c.cols != null && c.rows != null) {
-          frameCols = Math.max(1, Math.min(8, Math.round(+c.cols) || 1));
-          frameRows = Math.max(1, Math.min(8, Math.round(+c.rows) || 1));
-          if (c.overlap != null && isFinite(+c.overlap)) frameOverlap = Math.max(0, Math.min(50, Math.round(+c.overlap)));
-        }
-        pointRaDec(c.ra, c.dec, c.name);
-      }
-    })
-    .catch(function () {});
+      if (c === null) { dropMove(); return null; }
+      if (!c || !c.type) return false;
+      runCmd(c);
+      return true;
+    });
+}
+function runCmd(c) {
+  debugEvent({ cmd: c.type });
+  if (c.type === 'visibility') { setHidden(!!c.hidden); return; }
+  if (c.type === 'look') { setLook(!!c.bare, c.turn); return; }
+  // Simple Mode: how far the app's own cards reach down over this page's buttons,
+  // the room its bottom rows take, and whether one of its panels is open. On Linux
+  // `px` is less than nothing: this page's window starts under the app's strip.
+  if (c.type === 'cover') {
+    var root = document.documentElement;
+    root.style.setProperty('--cover', (+c.px || 0) + 'px');
+    root.style.setProperty('--foot', Math.max(0, +c.foot || 0) + 'px');
+    setSide(c);                             // its margins, and more of it sideways
+    if (stel) placeFrame();                 // the card moved with them
+    root.classList.toggle('behind', !!c.behind);
+    return;
+  }
+  if (c.type === 'api') { setApi(c.url); return; }
+  if (c.type === 'stopped') { stopMoves(); return; }   // Emergency Stop, pressed in the app
+  if (c.type === 'late') { if (move && move.id === c.id) dropMove('late'); return; }   // it waited too long
+  if (araSky.hidden) araSkyWake(araSky, 1500);
+  if (c.type === 'search') doSearch(c.q || '');
+  else if (c.type === 'zoom') zoomBy(c.factor);
+  // Observer site pushed from Flutter: every edit made in this client's
+  // Options arrives here at once, online or offline. loadSite's slow poll
+  // only covers an edit made on another client.
+  else if (c.type === 'site' && isFinite(+c.lat) && isFinite(+c.lon)) {
+    setSite(+c.lat, +c.lon, +c.elev || 0);
+    if (isFinite(+c.sites)) SITES = +c.sites;
+  }
+  // Clear framing in Simple Mode's plan: the box goes and its angle with it.
+  else if (c.type === 'frameOff') { frameRotDeg = 0; toggleFrame(false); }
+  else if (c.type === 'optics') { pushedOptics = c; applyOptics(c); }
+  else if (c.type === 'prefs' && c.prefs && stel) { applyDisplayPrefs(c.prefs, false); }
+  // The daemon's latest solve → the amber scope box ({clear:true} removes it).
+  else if (c.type === 'scopeBox') {
+    scopeBox = c.clear ? null : { ra: +c.ra, dec: +c.dec, paDeg: +c.paDeg || 0, fovWDeg: +c.fovWDeg, fovHDeg: +c.fovHDeg };
+    updateScopeBox();
+  }
+  else if (c.type === 'goto' && c.ra != null) {
+    if (selectForGoto(c)) return;
+    stel.core.selection = 0;
+    pickPlace(c);
+    // A framing goto (Tonight's Sky row tap) opens the framing overlay so
+    // the box lands ON the object (setFrameTarget inside pointRaDec
+    // replaces the open-seed centre); a plain goto stays centre-only.
+    if (c.frame) toggleFrame(true);
+    // `dss: true` (the session planner's "Show on the planetarium") turns
+    // the DSS2 photo layer on so the user sees the real field; the
+    // Display panel dot + stored prefs follow, same as a manual toggle.
+    // Not in Simple Mode: it follows the saved choice and cannot make one.
+    if (c.dss && !CHART && !dispState('dss')) { setLayer('dss', true); renderDisplayPanel(); postDisplayPrefs(); }
+    // `rot` (degrees) presets the framing dial — the session planner's
+    // per-slot rotation lands on the box so the user sees the layout
+    // they dialled, and Create Run here carries the same angle.
+    if (c.rot != null && isFinite(+c.rot)) {
+      frameRotDeg = ((Math.round(+c.rot) % 360) + 360) % 360;
+      renderFramePanel();
+    }
+    // A planned mosaic presets the grid the same way (cols/rows 1–8,
+    // overlap 0–50 — the Frame panel's own bounds).
+    if (c.cols != null && c.rows != null) {
+      frameCols = Math.max(1, Math.min(8, Math.round(+c.cols) || 1));
+      frameRows = Math.max(1, Math.min(8, Math.round(+c.rows) || 1));
+      if (c.overlap != null && isFinite(+c.overlap)) frameOverlap = Math.max(0, Math.min(50, Math.round(+c.overlap)));
+    }
+    pointRaDec(c.ra, c.dec, c.name);
+  }
+}
+
+// Put away (the app shows something else there) or shown again: then at once,
+// at the time it is now, from the place the rig has now.
+function setHidden(hidden) {
+  var was = araSky.hidden;
+  araSkySetHidden(araSky, hidden);
+  if (hidden || !was) return;
+  araIdleThrottle.wake();
+  if (pinnedMs === null && !frameOn) setObserverTime();
+  loadSite();
 }
 
 // Take over touch delivery to the engine. Its own glue forwards each touch's
@@ -2023,17 +3119,41 @@ function wireTouch() {
 }
 
 function wireCmds() {
-  setInterval(pollCmd, 350);
+  (function next() {
+    var asked = Date.now();
+    function later() { setTimeout(next, 350); }
+    pollCmd().then(function (had) { if (had === null) return; if (had || Date.now() - asked > 1000) next(); else later(); }, later);
+  })();
+}
+
+// The first sky: show it, and tell the app, once it has really drawn. A page
+// that gets no frame (hidden, not on a screen yet) has nothing to wait for: it
+// says so after a moment, and stays dark until it has drawn.
+function watchFirstSky() {
+  function ready() {
+    if (araSky.ready) return;
+    araSky.ready = true;
+    say({ type: 'ready' });
+  }
+  (function watch() {
+    if (!araFirstSky(araSky, performance.now())) {
+      araIdleThrottle.wake();               // at full rate until it is there
+      window.requestAnimationFrame(watch);
+      return;
+    }
+    document.documentElement.classList.add('drawn');
+    document.getElementById('status').style.display = 'none';
+    ready();
+  })();
+  setTimeout(function () { if (!araSky.drewMs) ready(); }, 1500);
 }
 
 function wireControls() {
   ['timebar', 'layers'].forEach(function (id) { document.getElementById(id).style.display = ''; });
-  document.getElementById('status').style.display = 'none';
 
   var nowBtn = document.getElementById('t-now');
-  function setNow() { pinnedMs = null; nowBtn.classList.add('on'); setObserverTime(); }
   function pin(ms) { pinnedMs = ms; nowBtn.classList.remove('on'); setObserverTime(); }
-  document.getElementById('t-now').onclick = setNow;
+  nowBtn.onclick = goNow;
   document.getElementById('t-1h').onclick = function () { pin((pinnedMs === null ? Date.now() : pinnedMs) - 3600000); };
   document.getElementById('t+1h').onclick = function () { pin((pinnedMs === null ? Date.now() : pinnedMs) + 3600000); };
   document.getElementById('t-tonight').onclick = function () {
@@ -2263,8 +3383,9 @@ StelWebEngine({
     // failed boot-time fetch reverts the toggle honestly and the merge-save keeps
     // the stored key for the next launch).
     try { applyDisplayPrefs(JSON.parse(qp('prefs', '{}')), true); } catch (e) {}
-    if (CHART) applyChartPreset(core);   // over the saved toggles
     s.zoomTo(90 * D2R, 0);
+    aimStart();
+    window.addEventListener('resize', onResize);
 
     // Self-init the observer from the URL params, then start the clock + controls.
     core.observer.latitude = LAT * D2R;
@@ -2280,16 +3401,14 @@ StelWebEngine({
     wireCatalogs();
     loadSite();                              // pull the real site from the daemon
     setInterval(loadSite, 30000);            // slow net for edits made on another client
-    // Tell the app the sky has drawn, so Simple Mode shows it only now and never
-    // the tiles filling in. A timer, not frames: a hidden web view (Simple Mode
-    // loads it offstage) may run no animation frames.
-    // shortcut: a fixed 800 ms settle, not the engine's tile queue; read the
-    // queue if pop-in still shows on a slow device.
-    setTimeout(function () {
-      araSky.ready = true;
-      fetch('/araevent', { method: 'POST', headers: araHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ type: 'ready' }) }).catch(function () {});
-    }, 800);
+    // The graphics of a page can be taken away while it lives (low memory, a
+    // driver reset) and the engine can't go on: the app loads the page again.
+    document.getElementById('stel-canvas').addEventListener('webglcontextlost', function () {
+      if (move) { move.dropped = true; endMove(); }     // the app knows of it, and tells
+      say({ type: 'lost' });
+    });
+    say({ type: 'up' });
+    watchFirstSky();
   }
 });
 </script>

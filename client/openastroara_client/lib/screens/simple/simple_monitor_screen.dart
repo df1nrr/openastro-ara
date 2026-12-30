@@ -1,25 +1,31 @@
 import 'dart:math' as math;
 
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../models/guider_status.dart' show guideCameraLostWhy;
 import '../../services/monitor_device_service.dart';
 import '../../state/night_mode_state.dart';
-import '../../state/simple_mode_state.dart' show companionModeProvider;
 import '../../state/simple_messages_state.dart';
+import '../../state/simple_mode_state.dart';
 import '../../state/simple_monitor_state.dart';
+import '../../state/simple_run_state.dart';
+import '../../state/sequencer/sequence_list_state.dart'
+    show sequenceRunStateProvider;
 import '../../theme/ara_colors.dart';
 import '../../theme/ara_metrics.dart';
-import '../../widgets/emergency_stop_button.dart';
+import '../../widgets/camera_turn_page.dart' show cameraTurnWords;
 import '../../widgets/equipment/equipment_glyphs.dart' show EquipmentGlyph;
 import '../../widgets/status_indicator.dart';
+import 'phone_page.dart';
+import 'phone_sheet.dart' show kPhoneText;
 import 'simple_device_windows.dart' show simpleClockTime, simpleWeatherBreachText;
+import 'simple_monitor_sideways.dart';
 import 'simple_plan_panel.dart' show simpleRunDuration;
 import 'simple_preview_panel.dart' show simpleCountdown;
-import 'simple_shell.dart' show kSimpleStopSize, simpleRailScale;
 
 /// The window a tile's long press opens: Monitor closes and the shell opens
 /// the window or panel that owns the thing (#1724, #2014).
@@ -37,27 +43,33 @@ enum MonitorDestination {
 
 /// Below this width the grid needs more room than it has: Monitor lays its
 /// tiles in one column under a verdict on a line of its own (#1775). Monitor
-/// is offered at every width.
+/// is offered at every width. Standard only: an upright page of Simple Mode has
+/// the column at every width.
 const double kMonitorMinWidth = 900;
 
 /// The two right columns keep this width; extra width goes to the left two.
 const double _kSide = 244;
 const double _kGap = 8;
 
-/// The grid's least height: the fixed rows (170 + 108) and room for the
-/// tiles above them; below it the grid scrolls.
-const double _kGridMinHeight = 560;
+/// The grid's least height, below which it scrolls: the smallest laptop window
+/// (1280x668), less Standard's status bar, still shows every tile whole. Up to
+/// [_kGridRoomy] the timeline is lower, so the graphs above it keep their lines.
+const double _kGridMinHeight = 540;
+const double _kGridRoomy = 560;
 
 /// The Now tile's height with its busiest content, and the least the Guider
 /// beside the right columns keeps below it.
 const double _kNowBusy = 296;
 const double _kGuiderLeast = 200;
 
-/// Monitor (#1724): Simple Mode's full-screen, read-only view of the Session.
+/// Monitor (#1724): the full-screen, read-only view of the Session, in both looks.
 /// It renders [monitorProvider] and nothing else; the safety alarm's layer
 /// sits above every route, so it still covers this one.
 class SimpleMonitorScreen extends ConsumerStatefulWidget {
-  const SimpleMonitorScreen({super.key, required this.onOpen});
+  const SimpleMonitorScreen({
+    super.key,
+    required this.onOpen,
+  });
 
   /// A tile was long-pressed: the shell closes Monitor and opens what owns it.
   final ValueChanged<MonitorDestination> onOpen;
@@ -98,47 +110,97 @@ class _SimpleMonitorScreenState extends ConsumerState<SimpleMonitorScreen> {
       _big = null;
     }
     final clock = ref.watch(monitorClockProvider);
-    final phone = ref.watch(companionModeProvider);
-    // The iPad's 108 pt Stop; a phone's is the 60 px square of every phone
-    // screen (board pick, 2026-11-12, #1775), growing with the text as the
-    // deck's does.
-    final stop = phone ? kSimpleStopSize * simpleRailScale(context) : 108.0;
-    return Scaffold(
+    final sideways = phonePageSideways(context);
+    return PhonePageTools(
+      tools: sideways ? _tools(context) : const [],
+      child: Scaffold(
       key: const Key('simple-monitor'),
       backgroundColor: AraColors.bgPrimary,
-      body: SafeArea(
+      // The tiles work out their widths from the page's: less a camera cutout.
+      body: _LessCutouts(
         child: Padding(
-          padding: const EdgeInsets.all(AraSpace.s12),
-          child: Stack(
+          padding: sideways
+              // Level with the bar at the bottom.
+              ? EdgeInsets.only(
+                  bottom:
+                      phonePageFoot(context) -
+                      MediaQuery.paddingOf(context).bottom,
+                )
+              : EdgeInsets.symmetric(
+            horizontal: AraSpace.s12,
+            vertical: phonePageOf(context) ? AraSpace.s12 : AraSpace.s8,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _TopLine(s: s, clock: clock),
-                  const SizedBox(height: _kGap),
-                  // Frozen, the tiles say Last known with grey dots; no dimming,
-                  // which took the last known values under 3:1.
-                  Expanded(
-                    child: _Grid(
-                      s: s,
-                      onOpen: widget.onOpen,
-                      stop: stop,
-                      big: _big,
-                      onBig: (id) => setState(() => _big = id),
-                    ),
-                  ),
-                ],
-              ),
-              Positioned(
-                right: 0,
-                bottom: 0,
-                width: stop,
-                height: stop,
-                child: EmergencyStopButton(large: !phone, compact: phone),
+              _TopLine(s: s, clock: clock),
+              if (!sideways) const SizedBox(height: _kGap),
+              // Frozen, the tiles say Last known with grey dots; no dimming,
+              // which took the last known values under 3:1.
+              Expanded(
+                child: _Grid(
+                  s: s,
+                  onOpen: widget.onOpen,
+                  big: _big,
+                  onBig: (id) => setState(() => _big = id),
+                ),
               ),
             ],
           ),
         ),
+      ),
+      ),
+    );
+  }
+
+  /// Sideways the bar has room: Pause while a plan images, by the shutter's
+  /// own rules, and Plan. A paused plan goes on from Plan, not from here:
+  /// going on moves the mount.
+  List<PhoneTool> _tools(BuildContext context) {
+    final l10n = context.l10n;
+    final run = ref.watch(simpleRunProvider);
+    final phase = simpleRunPhase(
+      run,
+      ref.watch(sequenceRunStateProvider).value,
+    );
+    final pausingNow =
+        phase == SimpleRunPhase.pausing && !run.pausingAfterFrame;
+    return [
+      if (phase == SimpleRunPhase.imaging || phase == SimpleRunPhase.pausing)
+        PhoneTool(
+          key: const Key('simple-monitor-pause'),
+          icon: Icons.pause,
+          label: pausingNow ? l10n.planPausingLabel : l10n.planPauseNow,
+          onTap: pausingNow || run.busy
+              ? null
+              : ref.read(simpleRunProvider.notifier).pause,
+        ),
+      PhoneTool(
+        key: const Key('simple-monitor-plan'),
+        icon: Icons.playlist_play,
+        label: l10n.previewPlan,
+        onTap: () => widget.onOpen(MonitorDestination.queue),
+      ),
+    ];
+  }
+}
+
+/// A [SafeArea] whose child reads the width it really has as the screen's:
+/// beside the bar, or a column in a wide window.
+class _LessCutouts extends StatelessWidget {
+  const _LessCutouts({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final screen = MediaQuery.of(context);
+    return LayoutBuilder(
+      builder: (context, page) => MediaQuery(
+        data: screen.copyWith(
+          size: Size(page.maxWidth - screen.padding.horizontal, screen.size.height),
+        ),
+        child: SafeArea(child: child),
       ),
     );
   }
@@ -169,7 +231,9 @@ class _TopLine extends ConsumerWidget {
     };
     final question = v.kind == MonitorVerdictKind.question ? v.question : null;
     final message = v.kind == MonitorVerdictKind.message ? v.message : null;
-    final narrow = MediaQuery.sizeOf(context).width < kMonitorMinWidth;
+    final narrow =
+        phonePageOf(context) ||
+        MediaQuery.sizeOf(context).width < kMonitorMinWidth;
     // Shown whole: a question to answer, or a stop's outcome to read; on a
     // phone every verdict, which two lines cannot hold (#1775).
     final whole = question != null || message != null || narrow;
@@ -243,10 +307,10 @@ class _TopLine extends ConsumerWidget {
             if (message != null)
               Padding(
                 padding: const EdgeInsets.only(top: AraSpace.s8, bottom: AraSpace.s8),
-                child: TextButton(
-                  key: const Key('simple-monitor-dismiss'),
-                  onPressed: () => ref.read(simpleMessagesProvider.notifier).dismiss(message.id),
-                  child: Text(l10n.pillsDismiss),
+                child: Wrap(
+                  spacing: AraSpace.s8,
+                  runSpacing: AraSpace.s8,
+                  children: _messageActions(ref, l10n, message),
                 ),
               ),
             // A question's answers: the only controls besides Stop, Night
@@ -287,6 +351,30 @@ class _TopLine extends ConsumerWidget {
         onPressed: () => ref.read(nightModeProvider.notifier).set(!night),
       ),
     ];
+    if (phonePageSideways(context)) return _sideways(context, ref, head, reason, colour);
+    if (phonePageOf(context)) {
+      return ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height / 2,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // The body's own margin is there already.
+            Transform.translate(
+              offset: const Offset(-AraSpace.s12, 0),
+              child: PhonePageHeader(
+                backKey: const Key('simple-monitor-back'),
+                title: l10n.monitorTitle,
+                titleKey: const Key('simple-monitor-title'),
+              ),
+            ),
+            Flexible(child: Row(children: words)),
+          ],
+        ),
+      );
+    }
     // 64 pt, growing with the user's text size up to half the screen; past
     // that it scrolls, so a question's answers stay reachable at 2x text.
     return ConstrainedBox(
@@ -330,6 +418,156 @@ class _TopLine extends ConsumerWidget {
             ),
     );
   }
+
+  /// A phone held sideways: the verdict in the header while all is well;
+  /// anything else on a row under it, with why, and its answers.
+  Widget _sideways(
+    BuildContext context,
+    WidgetRef ref,
+    String head,
+    String? reason,
+    Color colour,
+  ) {
+    final l10n = context.l10n;
+    final v = s.verdict;
+    final well =
+        v.kind == MonitorVerdictKind.allGood ||
+        v.kind == MonitorVerdictKind.noPlan;
+    final large = MediaQuery.textScalerOf(context).scale(1) > 1.3;
+    final verdict = Text(
+      head,
+      key: const Key('simple-monitor-verdict'),
+      style: kPhoneText.copyWith(
+        fontWeight: FontWeight.w600,
+        color: colour,
+      ),
+    );
+    final actions = [
+      if (v.kind == MonitorVerdictKind.message && v.message != null)
+        ..._messageActions(ref, l10n, v.message!),
+      // The same actions as its pill, which Monitor doesn't draw.
+      if (v.kind == MonitorVerdictKind.question && v.question != null)
+        for (final (i, a) in v.question!.actions.indexed)
+          (i == v.question!.actions.length - 1
+              ? FilledButton.new
+              : TextButton.new)(
+            onPressed: () {
+              ref
+                  .read(simpleMessagesProvider.notifier)
+                  .dismiss(v.question!.id);
+              a.onPressed();
+            },
+            child: Text(a.label),
+          ),
+    ];
+    // A message's own two share one row: a second one would leave its words no
+    // height on a small phone at large text (#1911).
+    final answers = v.kind == MonitorVerdictKind.message
+        ? FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: AlignmentDirectional.centerStart,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: AraSpace.s8,
+              children: actions,
+            ),
+          )
+        : Wrap(
+            spacing: AraSpace.s8,
+            runSpacing: AraSpace.s8,
+            children: actions,
+          );
+    // One short answer stands beside the words; more go under them.
+    final beside = !large && actions.length == 1;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Announced once per state, without the countdown that the visible
+        // words may carry.
+        Semantics(
+          liveRegion: true,
+          label: monitorVerdictAnnouncement(l10n, s, head),
+          child: const SizedBox.shrink(),
+        ),
+        PhonePageHeader(
+          backKey: const Key('simple-monitor-back'),
+          title: l10n.monitorTitle,
+          titleKey: const Key('simple-monitor-title'),
+          about: well
+              ? Text(
+                  '$head · ${simpleClockTime(clock)}',
+                  key: const Key('simple-monitor-verdict'),
+                )
+              : Text(simpleClockTime(clock)),
+        ),
+        if (!well)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: 44,
+                maxHeight: MediaQuery.sizeOf(context).height / 2 - 44,
+              ),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: AraColors.bgPanel,
+                  borderRadius: BorderRadius.circular(AraRadius.pill),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    children: [
+                      if (_dot(v.status) case final dot?) ...[
+                        dot,
+                        const SizedBox(width: AraSpace.s12),
+                      ],
+                      Expanded(
+                        // The words scroll past the cap; the answers stay.
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Flexible(
+                              child: SingleChildScrollView(
+                                child: Wrap(
+                                  spacing: AraSpace.s12,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    verdict,
+                                    if (reason != null)
+                                      Text(reason, style: kSimpleUnit),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (actions.isNotEmpty && !beside)
+                              Padding(
+                                padding: const EdgeInsets.only(
+                                  top: AraSpace.s8,
+                                ),
+                                child: answers,
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (beside) ...[
+                        const SizedBox(width: AraSpace.s8),
+                        answers,
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 }
 
 class _Battery extends StatelessWidget {
@@ -361,15 +599,26 @@ class _Battery extends StatelessWidget {
 /// enlarged one; a long press opens [window]'s window (#2014).
 class _Ctl {
   const _Ctl({
+    required this.simple,
     required this.big,
     required this.onTap,
     required this.onOpen,
     required this.window,
   });
 
+  /// Simple has the cards that it has sideways, without a hairline.
+  final bool simple;
   final bool big;
   final VoidCallback onTap;
   final VoidCallback onOpen;
+
+  Color get fill => simple ? AraColors.bgPanel : AraColors.tileFill;
+
+  /// The outline of a tile in the colour of its state.
+  BorderSide side(Color color, double width) =>
+      simple && color == AraColors.border
+      ? BorderSide.none
+      : BorderSide(color: color, width: width);
 
   /// The window's name, for a screen reader's "Open ..." action.
   final String window;
@@ -379,11 +628,10 @@ class _Ctl {
 /// flexible left columns and two fixed right ones, Safety a strip over them.
 /// Without it, four equal columns. A tile for gear the rig lacks is not
 /// built and the grid reflows (#1875); on a phone, one column.
-class _Grid extends StatelessWidget {
+class _Grid extends ConsumerWidget {
   const _Grid({
     required this.s,
     required this.onOpen,
-    required this.stop,
     required this.big,
     required this.onBig,
   });
@@ -391,17 +639,16 @@ class _Grid extends StatelessWidget {
   final MonitorSnapshot s;
   final ValueChanged<MonitorDestination> onOpen;
 
-  /// Stop's side: the phone column's end scrolls clear of it.
-  final double stop;
-
   /// The enlarged tile's id.
   final String? big;
   final ValueChanged<String?> onBig;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
+    final simple = ref.watch(simpleModeActiveProvider);
     _Ctl ctl(String id, MonitorDestination to, String window) => _Ctl(
+      simple: simple,
       big: big == id,
       onTap: () => onBig(big == id ? null : id),
       onOpen: () => onOpen(to),
@@ -425,6 +672,7 @@ class _Grid extends StatelessWidget {
         'safety': _SafetyTile(
           s: s,
           ctl: _Ctl(
+            simple: simple,
             big: false,
             onTap: () => onOpen(MonitorDestination.safety),
             onOpen: () => onOpen(MonitorDestination.safety),
@@ -470,22 +718,31 @@ class _Grid extends StatelessWidget {
         ctl: ctl('night', MonitorDestination.queue, l10n.previewPlan),
       ),
     };
-    final narrow = MediaQuery.sizeOf(context).width < kMonitorMinWidth;
+    final sideways = phonePageSideways(context);
+    final narrow =
+        phonePageOf(context) ||
+        MediaQuery.sizeOf(context).width < kMonitorMinWidth;
     final enlarged = tiles[big];
     if (enlarged != null) {
-      // Over the grid, Stop's corner kept clear.
-      return Padding(
+      // Over the grid.
+      return KeyedSubtree(
         key: const Key('simple-monitor-enlarged'),
-        padding: EdgeInsets.only(
-          right: narrow ? 0 : stop + _kGap,
-          bottom: narrow ? stop + _kGap : 0,
-        ),
         child: enlarged,
       );
     }
 
-    // A phone (#1775): one column that scrolls, each tile at a fixed height;
-    // the end scrolls clear of Stop in the corner.
+    // Held sideways it is one page beside the bar.
+    if (sideways) {
+      return MonitorSideways(
+        s: s,
+        onBig: onBig,
+        onOpen: onOpen,
+        conditionsTo: conditionsTo,
+        altitude: tiles['alt']!,
+      );
+    }
+
+    // A phone (#1775): one column that scrolls, each tile at a fixed height.
     if (narrow) {
       const heights = {
         'now': 440.0,
@@ -500,7 +757,7 @@ class _Grid extends StatelessWidget {
       };
       return ListView(
         key: const Key('simple-monitor-column'),
-        padding: EdgeInsets.only(bottom: stop + _kGap),
+        padding: EdgeInsets.zero,
         children: [
           for (final e in tiles.entries)
             Padding(
@@ -513,14 +770,12 @@ class _Grid extends StatelessWidget {
 
     // Short of room (a question stacked on the top line, large text), the
     // grid keeps its least height and scrolls rather than crushing tiles.
+    const least = _kGridMinHeight;
     return LayoutBuilder(
-      builder: (context, box) => box.maxHeight >= _kGridMinHeight
+      builder: (context, box) => box.maxHeight >= least
           ? _wide(tiles, box.maxHeight)
           : SingleChildScrollView(
-              child: SizedBox(
-                height: _kGridMinHeight,
-                child: _wide(tiles, _kGridMinHeight),
-              ),
+              child: SizedBox(height: least, child: _wide(tiles, least)),
             ),
     );
   }
@@ -535,7 +790,9 @@ class _Grid extends StatelessWidget {
   );
 
   Widget _wide(Map<String, Widget> t, double height) {
-    const strip = 56.0, night = 108.0;
+    const strip = 56.0;
+    // A low window's timeline gives way.
+    final night = height < _kGridRoomy ? 104.0 : 108.0;
     final safety = t['safety'], cond = t['cond'], guide = t['guide'];
     // With no Guider, HFR and Stars take its two columns.
     final frameGraphs = Row(
@@ -545,11 +802,6 @@ class _Grid extends StatelessWidget {
         const SizedBox(width: _kGap),
         Expanded(child: t['stars']!),
       ],
-    );
-    // The timeline leaves Stop its corner.
-    final nightRow = Padding(
-      padding: const EdgeInsets.only(right: night + _kGap),
-      child: t['night'],
     );
     if (cond != null) {
       // One row of the right columns: three of them above the timeline.
@@ -626,7 +878,7 @@ class _Grid extends StatelessWidget {
             ),
           ),
           const SizedBox(height: _kGap),
-          SizedBox(height: night, child: nightRow),
+          SizedBox(height: night, child: t['night']),
         ],
       );
     }
@@ -675,16 +927,13 @@ class _Grid extends StatelessWidget {
         const SizedBox(height: _kGap),
         SizedBox(
           height: night,
-          child: Padding(
-            padding: const EdgeInsets.only(right: night + _kGap),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(child: t['night']!),
-                const SizedBox(width: _kGap),
-                Expanded(child: t['flip']!),
-              ],
-            ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: t['night']!),
+              const SizedBox(width: _kGap),
+              Expanded(child: t['flip']!),
+            ],
           ),
         ),
       ],
@@ -773,10 +1022,10 @@ class _Tile extends StatelessWidget {
       },
       child: Material(
         key: Key('simple-monitor-$tileKey'),
-        color: AraColors.tileFill,
+        color: ctl.fill,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AraRadius.simplePanel),
-          side: BorderSide(color: outline, width: outline == AraColors.border ? 1 : 1.5),
+          side: ctl.side(outline, outline == AraColors.border ? 1 : 1.5),
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -831,6 +1080,32 @@ class _Tile extends StatelessWidget {
   }
 }
 
+/// A message's Dismiss and, for a stop that failed, its Send again (#1911).
+List<Widget> _messageActions(
+  WidgetRef ref,
+  AppLocalizations l10n,
+  SimpleMessage message,
+) {
+  void dismiss() =>
+      ref.read(simpleMessagesProvider.notifier).dismiss(message.id);
+  return [
+    TextButton(
+      key: const Key('simple-monitor-dismiss'),
+      onPressed: dismiss,
+      child: Text(l10n.pillsDismiss),
+    ),
+    if (monitorFailedSticky(message))
+      for (final action in message.actions)
+        FilledButton(
+          onPressed: () {
+            dismiss();
+            action.onPressed();
+          },
+          child: Text(action.label),
+        ),
+  ];
+}
+
 /// The top line's words: the headline and the reason under it.
 (String, String?) monitorVerdictText(AppLocalizations l10n, MonitorSnapshot s, DateTime clock) {
   final v = s.verdict;
@@ -842,13 +1117,18 @@ class _Tile extends StatelessWidget {
         MonitorDevice.safetyMonitor => l10n.shellSafetyMonitor,
         MonitorDevice.weather => l10n.shellWeather,
       };
-  String c(double v) => '${v.toStringAsFixed(1)} °C';
+  String c(double v) => '${l10n.decimal(v, 1)} °C';
   return switch (v.kind) {
+    MonitorVerdictKind.stopping => (l10n.estopLabel, l10n.estopUnderWay),
     MonitorVerdictKind.linkLost => (
         l10n.monitorLinkLost(_age(clock.difference(v.at ?? clock))),
         l10n.monitorLinkLostReason,
       ),
+    MonitorVerdictKind.rigShutsDown => (l10n.shutdownGoing, null),
+    MonitorVerdictKind.rigRestarts => (l10n.shutdownRestarting, null),
+    MonitorVerdictKind.rigUpdates => (l10n.softwareUpdating, null),
     MonitorVerdictKind.deviceDropped => (l10n.monitorDeviceDropped(device(v.device!)), l10n.monitorDeviceDroppedReason),
+    MonitorVerdictKind.guideCameraGone => (l10n.guiderStateCameraGone, guideCameraLostWhy(l10n, v.text)),
     MonitorVerdictKind.unsafe => (
         v.breach == null ? l10n.deviceUnsafe : '${l10n.deviceUnsafe} · ${simpleWeatherBreachText(l10n, v.breach!)}',
         l10n.monitorUnsafeReason,
@@ -870,11 +1150,17 @@ class _Tile extends StatelessWidget {
         l10n.monitorWaitingForFlipReason,
       ),
     MonitorVerdictKind.paused => (l10n.monitorPaused, v.text),
-    MonitorVerdictKind.waitingForYou => (l10n.monitorWaitingForYou, v.text),
+    MonitorVerdictKind.waitingForYou => (
+        l10n.monitorWaitingForYou,
+        v.turn == null ? v.text : cameraTurnWords(l10n, v.turn!).ask,
+      ),
+    MonitorVerdictKind.waitingForDevice => (l10n.equipmentWaiting(v.device!.name), l10n.equipmentWaitingDetail),
     MonitorVerdictKind.waitingForDark => (
         l10n.monitorWaitingForDark(simpleClockTime(v.at!)),
         l10n.monitorWaitingForDarkReason,
       ),
+    MonitorVerdictKind.runHadErrors => (l10n.planSomeStepsFailed, v.text),
+    MonitorVerdictKind.runNeverBegan => (l10n.planNeverBegan, v.text),
     MonitorVerdictKind.noPlan => (l10n.monitorNoPlan, l10n.monitorNoPlanReason),
     MonitorVerdictKind.allGood => (
         l10n.monitorAllGood(v.target ?? ''),
@@ -900,7 +1186,8 @@ String _age(Duration d) {
   return simpleRunDuration(sec.toDouble());
 }
 
-String _n(double? v, [int digits = 1]) => v == null ? '—' : v.toStringAsFixed(digits);
+String _n(AppLocalizations l10n, double? v, [int digits = 1]) =>
+    v == null ? '—' : l10n.decimal(v, digits);
 
 /// A filter name worth showing: a camera with no filter wheel has none.
 bool _named(String? f) => f != null && f.trim().isNotEmpty;
@@ -927,7 +1214,7 @@ class _NowTile extends StatelessWidget {
     };
     final task = n.target == null
         ? l10n.monitorNothingRunning
-        : [n.target!, if (_named(n.filter)) n.filter!, if (n.subSeconds != null) '${_n(n.subSeconds, 0)} s'].join(' · ');
+        : [n.target!, if (_named(n.filter)) n.filter!, if (n.subSeconds != null) '${_n(l10n, n.subSeconds, 0)} s'].join(' · ');
     // The frame in hand, else a wait counted down, else the state in words.
     final end = n.frameEndsAt ?? n.countdownTo;
     final left = end?.difference(s.asOf).inSeconds;
@@ -998,8 +1285,14 @@ class _NowTile extends StatelessWidget {
     // The tile's width as the grid lays it out: no LayoutBuilder here, as the
     // tile's IntrinsicHeight cannot ask one for its height.
     final screenWidth = MediaQuery.sizeOf(context).width;
+    final sideways = phonePageSideways(context);
+    // A phone's column; held sideways the enlarged tile has the page's width.
+    final narrow =
+        !sideways && (phonePageOf(context) || screenWidth < kMonitorMinWidth);
     final tileWidth =
-        (s.conditions != null
+        (sideways
+            ? screenWidth
+            : s.conditions != null
             ? screenWidth - 24 - _kGap - (2 * _kSide + _kGap)
             : (screenWidth - 24 - _kGap) / 2) -
         24 -
@@ -1033,7 +1326,7 @@ class _NowTile extends StatelessWidget {
         // A phone's busy tile has no height to spare: with named filters the
         // counts under it say what is saved, so the line is only the frame.
         if (sub != null)
-          MediaQuery.sizeOf(context).width < kMonitorMinWidth && named
+          narrow && named
               ? Text(sub, style: _dim)
               : Row(children: [
                   Expanded(child: Text(sub, style: _dim)),
@@ -1044,7 +1337,7 @@ class _NowTile extends StatelessWidget {
         // A phone (#1915): Up next goes under the state block, so the countdown
         // and the state word keep the tile's whole width.
         Expanded(
-          child: MediaQuery.sizeOf(context).width < kMonitorMinWidth
+          child: narrow
               ? Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -1084,7 +1377,7 @@ class _NowTile extends StatelessWidget {
         ],
         if (named) ...[
           const SizedBox(height: AraSpace.s8),
-          MediaQuery.sizeOf(context).width < kMonitorMinWidth
+          narrow
               // A phone (#1942): a count is never scaled below the 14 px floor
               // and a name keeps at least a glyph. Up to four filters wrap, each
               // as wide as its name and count; more take a grid of four columns
@@ -1327,7 +1620,7 @@ class _TargetTile extends StatelessWidget {
     }
     final lines = [
       if (t.imagingTo != null) l10n.monitorImagingTo(simpleClockTime(t.imagingTo!)),
-      if (t.maxAltitudeDeg != null) l10n.monitorMaxAltitude(_n(t.maxAltitudeDeg, 0)),
+      if (t.maxAltitudeDeg != null) l10n.monitorMaxAltitude(_n(l10n, t.maxAltitudeDeg, 0)),
     ].join(' · ');
     final lines2 = [
       if (t.transit != null) l10n.monitorTransits(simpleClockTime(t.transit!)),
@@ -1461,16 +1754,16 @@ class _SafetyTile extends StatelessWidget {
       onTap: ctl.onTap,
       child: Material(
         key: const Key('simple-monitor-safety'),
-        color: AraColors.tileFill,
+        color: ctl.fill,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AraRadius.simplePanel),
-          side: BorderSide(
-            color: switch (safety.status) {
+          side: ctl.side(
+            switch (safety.status) {
               MonitorStatus.warning => AraColors.accentWarning,
               MonitorStatus.fault => AraColors.accentError,
               _ => AraColors.border,
             },
-            width: safety.status == MonitorStatus.normal ? 1 : 1.5,
+            safety.status == MonitorStatus.normal ? 1 : 1.5,
           ),
         ),
         clipBehavior: Clip.antiAlias,
@@ -1545,29 +1838,29 @@ class _ConditionsTile extends StatelessWidget {
     (String, String, String) cell(
       ({MonitorWeatherCell cell, double value, double? overLimit}) c,
     ) => switch (c.cell) {
-      MonitorWeatherCell.cloud => (_n(c.value, 0), '%', l10n.monitorCloud),
+      MonitorWeatherCell.cloud => (_n(l10n, c.value, 0), '%', l10n.monitorCloud),
       MonitorWeatherCell.skyQuality => (
-        _n(c.value, 2),
+        _n(l10n, c.value, 2),
         '',
         l10n.monitorSkyQuality,
       ),
-      MonitorWeatherCell.air => (_n(c.value), '°C', l10n.monitorAir),
-      MonitorWeatherCell.dewMargin => (_n(c.value), '°', l10n.monitorDewMargin),
+      MonitorWeatherCell.air => (_n(l10n, c.value), '°C', l10n.monitorAir),
+      MonitorWeatherCell.dewMargin => (_n(l10n, c.value), '°', l10n.monitorDewMargin),
       MonitorWeatherCell.humidity => (
-        _n(c.value, 0),
+        _n(l10n, c.value, 0),
         '%',
         l10n.monitorHumidity,
       ),
-      MonitorWeatherCell.rain => (_n(c.value), 'mm/h', l10n.monitorRain),
+      MonitorWeatherCell.rain => (_n(l10n, c.value), 'mm/h', l10n.monitorRain),
       MonitorWeatherCell.wind => (
-        _n(c.value, 0),
+        _n(l10n, c.value, 0),
         'km/h',
         [
           l10n.monitorWind,
           if (w?.windDeg != null)
             compass[((w!.windDeg! % 360) / 45).round() % 8],
-          if (c.overLimit != null) l10n.monitorLimit(_n(c.overLimit, 0)),
-          if (w?.gustKmh != null) l10n.monitorGusts(_n(w!.gustKmh, 0)),
+          if (c.overLimit != null) l10n.monitorLimit(_n(l10n, c.overLimit, 0)),
+          if (w?.gustKmh != null) l10n.monitorGusts(_n(l10n, w!.gustKmh, 0)),
         ].join(' · '),
       ),
     };
@@ -1575,21 +1868,21 @@ class _ConditionsTile extends StatelessWidget {
     final gear = <(String, String, String)>[
       if (rig?.sensorC != null)
         (
-          _n(rig!.sensorC),
+          _n(l10n, rig!.sensorC),
           '°C',
           rig.sensorTargetC == null
               ? l10n.monitorSensor
-              : '${l10n.monitorSensor} · ${_n(rig.sensorTargetC, 0)}',
+              : '${l10n.monitorSensor} · ${_n(l10n, rig.sensorTargetC, 0)}',
         ),
       if (rig?.coolerPowerPct != null)
-        (_n(rig!.coolerPowerPct, 0), '%', l10n.monitorCoolerPower),
+        (_n(l10n, rig!.coolerPowerPct, 0), '%', l10n.monitorCoolerPower),
       if (rig?.focuserC != null)
-        (_n(rig!.focuserC), '°C', l10n.monitorFocuserTemp),
+        (_n(l10n, rig!.focuserC), '°C', l10n.monitorFocuserTemp),
       if (rig?.autofocusAt case final at?)
         rig!.tempSinceAutofocus == null
             ? ('—', '', l10n.monitorAutofocusAt(simpleClockTime(at)))
             : (
-                '${rig.tempSinceAutofocus! >= 0 ? '+' : '−'}${rig.tempSinceAutofocus!.abs().toStringAsFixed(1)}',
+                '${rig.tempSinceAutofocus! >= 0 ? '+' : '−'}${l10n.decimal(rig.tempSinceAutofocus!.abs(), 1)}',
                 '°C',
                 l10n.monitorAutofocusAt(simpleClockTime(at)),
               ),
@@ -1736,7 +2029,7 @@ class _GuiderTile extends StatelessWidget {
       children: [
         Text.rich(
           TextSpan(
-            text: _n(v, 2),
+            text: _n(l10n, v, 2),
             style: _big,
             children: [TextSpan(text: ' ″', style: kSimpleUnit)],
           ),
@@ -1753,10 +2046,11 @@ class _GuiderTile extends StatelessWidget {
         MonitorGuiderWord.guiding => l10n.shellGuiding,
         MonitorGuiderWord.starLost => l10n.monitorStarLostWord,
         MonitorGuiderWord.disconnected => l10n.monitorDisconnected,
+        MonitorGuiderWord.cameraGone => l10n.guiderStateCameraGone,
         MonitorGuiderWord.working => l10n.monitorRunning,
         MonitorGuiderWord.idle => l10n.monitorIdle,
       },
-      value: 'RMS ${_n(g.rms, 2)}″, RA ${_n(g.ra, 2)}″, Dec ${_n(g.dec, 2)}″',
+      value: 'RMS ${_n(l10n, g.rms, 2)}″, RA ${_n(l10n, g.ra, 2)}″, Dec ${_n(l10n, g.dec, 2)}″',
       frozen: s.frozen,
       ctl: ctl,
       children: [
@@ -1795,6 +2089,7 @@ class _GuiderTile extends StatelessWidget {
             child: CustomPaint(
               key: const Key('simple-monitor-rms-chart'),
               painter: _SeriesPainter(
+                l10n: l10n,
                 scaler: MediaQuery.textScalerOf(context),
                 values: g.rmsPerFrame,
                 lo: 0,
@@ -1892,7 +2187,7 @@ class _HfrTile extends StatelessWidget {
       status: flagged ? MonitorStatus.warning : MonitorStatus.normal,
       word: flagged ? l10n.monitorDrifting : null,
       value: [
-        '${l10n.monitorHfr} ${_n(f.last?.hfr, 2)}',
+        '${l10n.monitorHfr} ${_n(l10n, f.last?.hfr, 2)}',
         if (flagged) _flagText(l10n, l10n.monitorHfr, dev!),
       ].join(', '),
       frozen: s.frozen,
@@ -1902,9 +2197,9 @@ class _HfrTile extends StatelessWidget {
           crossAxisAlignment: WrapCrossAlignment.center,
           spacing: AraSpace.s8,
           children: [
-            Text(_n(f.last?.hfr, 2), style: _big),
+            Text(_n(l10n, f.last?.hfr, 2), style: _big),
             if (dev != null)
-              Text(l10n.monitorStartedAt(_n(dev.start, 2)), style: kSimpleUnit),
+              Text(l10n.monitorStartedAt(_n(l10n, dev.start, 2)), style: kSimpleUnit),
             if (flagged) _Flag(_flagText(l10n, l10n.monitorHfr, dev!)),
           ],
         ),
@@ -1913,6 +2208,7 @@ class _HfrTile extends StatelessWidget {
             child: CustomPaint(
               key: const Key('simple-monitor-hfr-chart'),
               painter: _SeriesPainter(
+                l10n: l10n,
                 scaler: MediaQuery.textScalerOf(context),
                 values: values,
                 guide: dev == null
@@ -1951,8 +2247,8 @@ class _StarsTile extends StatelessWidget {
     final stars = [for (final x in f.frames) ?x.stars?.toDouble()];
     final sky = [for (final x in f.frames) ?x.background];
     final detail = [
-      if (last?.background != null) '${l10n.monitorSkyBackground} ${_n(last!.background, 0)}',
-      if (last?.clippedShare != null) '${l10n.monitorClippedStars} ${_n(last!.clippedShare! * 100)} %',
+      if (last?.background != null) '${l10n.monitorSkyBackground} ${_n(l10n, last!.background, 0)}',
+      if (last?.clippedShare != null) '${l10n.monitorClippedStars} ${_n(l10n, last!.clippedShare! * 100)} %',
     ].join(' · ');
     return _Tile(
       tileKey: 'stars',
@@ -1986,6 +2282,7 @@ class _StarsTile extends StatelessWidget {
             child: CustomPaint(
               key: const Key('simple-monitor-stars-chart'),
               painter: _SeriesPainter(
+                l10n: l10n,
                 scaler: MediaQuery.textScalerOf(context),
                 values: stars,
                 own: sky.length == stars.length ? sky : null,
@@ -2205,6 +2502,7 @@ class _NightPainter extends CustomPainter {
 /// dot.
 class _SeriesPainter extends CustomPainter {
   _SeriesPainter({
+    required this.l10n,
     required this.scaler,
     required this.values,
     this.lo,
@@ -2216,6 +2514,7 @@ class _SeriesPainter extends CustomPainter {
     this.lastLabel,
   });
 
+  final AppLocalizations l10n;
   final TextScaler scaler;
   final List<double> values;
   final double? lo, guide;
@@ -2231,7 +2530,7 @@ class _SeriesPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (values.length < 2 || size.isEmpty) return;
     final axis = lastLabel == null ? 0.0 : _textSize('1', scaler).height;
-    final left = [30.0, for (final t in ticks) _textSize(t.toStringAsFixed(decimals), scaler).width + 6].reduce(math.max);
+    final left = [30.0, for (final t in ticks) _textSize(l10n.decimal(t, decimals), scaler).width + 6].reduce(math.max);
     final ph = size.height - axis, pw = size.width - left;
     if (ph <= 0) return;
     final all = [...values, ?guide];
@@ -2244,7 +2543,7 @@ class _SeriesPainter extends CustomPainter {
     final grid = Paint()..color = AraColors.border;
     for (final t in ticks.where((t) => t > l && t < h)) {
       canvas.drawLine(Offset(left, y(t)), Offset(size.width, y(t)), grid);
-      _text(canvas, size, t.toStringAsFixed(decimals), Offset(left - 4, y(t)), scaler, align: TextAlign.right, middle: true);
+      _text(canvas, size, l10n.decimal(t, decimals), Offset(left - 4, y(t)), scaler, align: TextAlign.right, middle: true);
     }
     if (guide != null) {
       _line(

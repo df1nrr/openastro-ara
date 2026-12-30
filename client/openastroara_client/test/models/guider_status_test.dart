@@ -31,6 +31,73 @@ void main() {
       expect(s.rmsTotalArcsec, isNull);
     });
 
+    group('a guider without its camera (#1871)', () {
+      GuiderStatus says(String? lost, {String state = 'connected', String runtime = 'calibrating'}) => GuiderStatus.fromJson({
+            'name': 'PHD2',
+            'state': state,
+            'runtime': {'state': runtime, 'calibration_direction': 'North', 'guide_camera_lost': lost},
+          });
+
+      test('each reason of the rig has its own sentence, in English and in Portuguese', () {
+        const tokens = ['not_connected', 'no_pictures', 'bridge_silent', 'keeps_dropping', 'unknown'];
+        for (final locale in const [Locale('en'), Locale('pt', 'BR')]) {
+          final l = lookupAppLocalizations(locale);
+          final said = [for (final t in tokens) guideCameraLostText(l, says(t))!];
+          expect(said.toSet(), hasLength(tokens.length), reason: '$locale');
+        }
+        expect(guideCameraLostText(_en, says('no_pictures')),
+            'The guide camera stopped sending pictures. Check its USB cable and its power.');
+      });
+
+      test('only the screen adds what happens next', () {
+        expect(guideCameraLostText(_en, says('no_pictures')), isNot(contains('by itself')));
+        expect(guideCameraLostText(_en, says('no_pictures'), next: 'Next.'),
+            'The guide camera stopped sending pictures. Check its USB cable and its power. Next.');
+        expect(guideCameraLostText(_en, says(null), next: 'Next.'), isNull);
+      });
+
+      test('a reason of a newer rig reads as disconnected', () {
+        expect(guideCameraLostText(_en, says('eaten_by_a_fox')), 'The guide camera is disconnected.');
+      });
+
+      test('it stands in place of the phase, its calibration leg included', () {
+        expect(says('not_connected').runtimeSummary(_en), 'Guide camera disconnected');
+        expect(says(null).runtimeSummary(_en), 'Calibrating · North');
+      });
+
+      test('nothing is said with the camera there, or with no guider at all', () {
+        expect(guideCameraLostText(_en, says(null)), isNull);
+        expect(guideCameraLostText(_en, null), isNull);
+        expect(guideCameraLostText(_en, says('not_connected', state: 'disconnected')), isNull);
+        expect(says('not_connected', state: 'disconnected').runtimeSummary(_en), 'Not connected');
+      });
+
+      test("the guider's own pages say what becomes of what it ended, and guiding also once the camera is back", () {
+        GuiderStatus after(String? what, {String? lost, String runtime = 'stopped', String state = 'connected'}) => GuiderStatus.fromJson({
+              'name': 'PHD2',
+              'state': state,
+              'runtime': {'state': runtime, 'guide_camera_lost': lost, 'after_camera_drop': what},
+            });
+        final lost = _en.guideCameraLostNotConnected;
+        expect(guideCameraNote(_en, after('live_view_waits', lost: 'not_connected')), '$lost ${_en.guideCameraLostLiveViewWaits}');
+        expect(guideCameraNote(_en, after('guiding_ended', lost: 'not_connected')), '$lost ${_en.guideCameraLostGuidingEnded}');
+        expect(guideCameraNote(_en, after(null, lost: 'not_connected')), lost);
+        expect(guideCameraNote(_en, after('guiding_ended')), _en.guideCameraBackGuidingEnded);
+        expect(guideCameraNote(_en, after('guiding_ended', runtime: 'calibrating')), isNull);
+        expect(guideCameraNote(_en, after('live_view_waits')), isNull, reason: 'it is about to start');
+        expect(guideCameraNote(_en, after('guiding_ended', state: 'disconnected')), isNull);
+        expect(guideCameraNote(_en, null), isNull);
+        expect(after('live_view_waits').liveViewWaits, isTrue);
+        expect(after('live_view_waits', state: 'disconnected').liveViewWaits, isFalse);
+        expect(after('live_view_waits') == after(null), isFalse);
+      });
+
+      test('a camera that goes makes a new status', () {
+        expect(says('not_connected'), isNot(says(null)));
+        expect(says('not_connected'), says('not_connected'));
+      });
+    });
+
     test('parses the guider profile list for the Settings picker', () {
       final s = GuiderStatus.fromJson({
         'device_id': 'PHD2_Single',

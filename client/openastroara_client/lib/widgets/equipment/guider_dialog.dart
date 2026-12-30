@@ -1,16 +1,16 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/equipment_device_status.dart';
 import '../../models/guider_status.dart';
 import '../../state/guider/guider_state.dart';
+import '../../state/settings/equipment_connection_state.dart'
+    show EquipmentDeviceType;
 import '../../l10n/l10n.dart';
 import '../../theme/ara_colors.dart';
 import 'equipment_state_chip.dart';
 import '../adaptive_controls.dart';
-
-/// Human-readable runtime-phase label (one wording for every screen, #1364).
-String guiderRuntimeLabel(AppLocalizations l, GuiderRuntimeState state) => guiderRuntimeText(l, state);
+import '../focus/focus_section.dart' show InlineNotice;
 
 /// The §63 guider link: status rows plus Refresh and Connect/Disconnect. Lives
 /// at the top of the guider's Settings panel, where the top-bar GUIDE chip
@@ -54,6 +54,7 @@ class _GuiderConnectionSectionState extends ConsumerState<GuiderConnectionSectio
     final busy = async.isLoading;
     final status = async.asData?.value;
     final connected = status?.isConnected ?? false;
+    final waiting = status?.connectionState == GuiderConnectionState.waiting;
     final actionsLocked = busy || _refreshing;
     final text = Theme.of(context).textTheme;
 
@@ -77,12 +78,12 @@ class _GuiderConnectionSectionState extends ConsumerState<GuiderConnectionSectio
                       const SizedBox(width: 8),
                       // Don't interpolate the raw error — a DioException can carry URLs/
                       // headers/stack excerpts into a user-visible string.
-                      const Expanded(
-                        child: Text('Could not reach the guider. Check the connection and try again.'),
+                      Expanded(
+                        child: Text(context.l10n.guiderCardUnreachable),
                       ),
                       TextButton(
                         onPressed: actionsLocked ? null : _refresh,
-                        child: _refreshing ? const _BusySpinner() : const Text('Retry'),
+                        child: _refreshing ? const _BusySpinner() : Text(context.l10n.settingsSectionRetry),
                       ),
                     ],
                   )
@@ -92,32 +93,47 @@ class _GuiderConnectionSectionState extends ConsumerState<GuiderConnectionSectio
                       Row(
                         children: [
                           Expanded(
-                            child: Text(status?.name ?? 'OpenAstro Guider', style: text.titleMedium),
+                            child: Text(status?.name ?? 'OpenAstro Guider', style: text.titleMedium), // l10n-ok
                           ),
                           EquipmentStateChip(state: _chipState(status?.connectionState)),
                           if (connected)
                             IconButton(
-                              tooltip: 'Disconnect',
+                              tooltip: context.l10n.shellDisconnect,
                               icon: busy ? const _BusySpinner() : const Icon(Icons.link_off, size: 18),
                               onPressed: actionsLocked ? null : () => notifier.disconnect(),
                             )
-                          else
+                          else ...[
                             IconButton(
-                              tooltip: 'Connect',
+                              tooltip: context.l10n.shellConnect,
                               icon: busy ? const _BusySpinner() : const Icon(Icons.link, size: 18),
                               onPressed: actionsLocked ? null : () => _connect(notifier),
                             ),
+                            if (waiting)
+                              IconButton(
+                                tooltip: context.l10n.equipmentStopWaiting,
+                                icon: const Icon(Icons.close, size: 18),
+                                onPressed: actionsLocked ? null : () => notifier.disconnect(),
+                              ),
+                          ],
                         ],
                       ),
                       const Divider(height: 20, color: AraColors.border),
                       if (status == null)
-                        Text('No guider configured on this server.',
+                        Text(context.l10n.guiderCardNone,
                             style: text.bodySmall?.copyWith(color: AraColors.textSecondary))
+                      else if (waiting)
+                        const EquipmentWaitingNote(EquipmentDeviceType.guider)
                       else if (!connected)
-                        Text('Not connected.',
+                        Text(context.l10n.equipmentNotConnected,
                             style: text.bodySmall?.copyWith(color: AraColors.textSecondary))
-                      else
+                      else ...[
+                        if (guideCameraNote(context.l10n, status) case final lost?)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8, bottom: 8),
+                            child: (status.cameraGone ? InlineNotice.error : InlineNotice.warning)(lost, key: const Key('guide-camera-lost')),
+                          ),
                         _StatusBody(status: status),
+                      ],
                     ],
                   ),
       ),
@@ -128,6 +144,7 @@ class _GuiderConnectionSectionState extends ConsumerState<GuiderConnectionSectio
         GuiderConnectionState.connected => EquipmentConnectionState.connected,
         GuiderConnectionState.connecting => EquipmentConnectionState.connecting,
         GuiderConnectionState.error => EquipmentConnectionState.error,
+        GuiderConnectionState.waiting => EquipmentConnectionState.waiting,
         _ => EquipmentConnectionState.disconnected,
       };
 }
@@ -150,9 +167,9 @@ class _StatusBody extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _row(context, 'State', guiderRuntimeLabel(context.l10n, status.runtimeState)),
-        if (status.currentProfile != null) _row(context, 'Profile', status.currentProfile!),
-        if (rms != null) _row(context, 'RMS', '${rms.toStringAsFixed(2)}"'),
+        _row(context, context.l10n.guiderCardState, status.phaseText(context.l10n)),
+        if (status.currentProfile != null) _row(context, context.l10n.guiderCardProfile, status.currentProfile!),
+        if (rms != null) _row(context, 'RMS', '${context.l10n.decimal(rms, 2)}"'),
       ],
     );
   }

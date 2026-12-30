@@ -3,21 +3,22 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/services/dso_catalog_service.dart';
 import 'package:openastroara/services/tonight_sky_api.dart';
-import 'package:openastroara/state/settings/camera_electronics_state.dart';
 import 'package:openastroara/state/settings/filter_set_state.dart';
-import 'package:openastroara/state/settings/optics_settings_state.dart';
 import 'package:openastroara/state/settings/loaded_section.dart';
 import 'package:openastroara/state/settings/site_settings_state.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:openastroara/state/sky_atlas/tonight_sky_state.dart'
-    show clockProvider, isDarkNow, skyClockProvider, tonightSkyUpNowProvider;
+    show clockProvider, skyClockProvider;
+import 'package:openastroara/state/sky_atlas/tonights_best_list_state.dart';
 import 'package:openastroara/util/imaging_regions.dart';
 import 'package:openastroara/util/tonight_sky_local.dart';
+import '../support/settings_values.dart';
+import '../support/sub_length_rig.dart';
 
 void main() {
   // A mid-northern winter night: Atlanta-ish site, 03:00 UTC on Jan 15
   // (≈ 22:00 local the evening of Jan 14) — Orion territory.
-  const site = SiteSettings(
+  const site = TestSiteSettings(
     siteName: 'test',
     latitudeDeg: 34.0,
     longitudeDeg: -84.0,
@@ -26,29 +27,6 @@ void main() {
     twilightDefinition: TwilightDefinition.astronomical,
     softWarningAltitudeDeg: 30,
   );
-  test('darkStart: the first minute tonight the sun is below the twilight line; null once dark', () {
-    // 20:00 UTC Jan 14 is 15:00 local, daylight at the site.
-    final at = darkStart(site, DateTime.utc(2026, 1, 14, 20))!;
-    double sun(DateTime t) =>
-        sunMoonAltitudeDeg(t, site.latitudeDeg, site.longitudeDeg).sunAltDeg;
-    expect(sun(at), lessThan(-18));
-    expect(
-      sun(at.subtract(const Duration(minutes: 1))),
-      greaterThanOrEqualTo(-18),
-    );
-    expect(
-      at.isAfter(DateTime.utc(2026, 1, 14, 23)) &&
-          at.isBefore(DateTime.utc(2026, 1, 15, 1)),
-      isTrue,
-      reason: 'early evening local: $at',
-    );
-    expect(
-      darkStart(site, DateTime.utc(2026, 1, 15, 3)),
-      isNull,
-      reason: 'already dark',
-    );
-  });
-
   group('Tonight\'s Best for the rest of tonight (#1875 slice 6)', () {
     const catalog = [
       PlanningDso(
@@ -71,27 +49,102 @@ void main() {
     List<TonightSkyObject> rank(DateTime at, {bool rest = true}) =>
         computeTonightSkyLocal(
           site: site,
-          optics: const OpticsSettings(),
+          optics: const TestOpticsSettings(),
           atUtc: at,
           catalog: catalog,
           restOfNight: rest,
         );
 
-    test('hours above 30° from now to dawn lead the order; one that never clears 30° has 0 and goes last', () {
+    test('a Target worth more leads, and one that never clears 30° goes last', () {
       final r = rank(DateTime.utc(2026, 1, 15, 3));
-      final quarters = [for (final o in r) (o.hoursLeft * 4).round()];
-      expect(
-        quarters,
-        [...quarters]..sort((a, b) => b.compareTo(a)),
-        reason: 'most hours left first',
-      );
-      expect(r.first.hoursLeft, greaterThan(3));
+      final scores = [for (final o in r) o.score!];
+      expect(scores, [...scores]..sort((a, b) => b.compareTo(a)));
       expect(r.firstWhere((o) => o.id == 'HIGH').hoursLeft, greaterThan(3));
       expect(r.firstWhere((o) => o.id == 'LOW').hoursLeft, 0);
       expect(
         r.map((o) => o.id).toList().indexOf('HIGH'),
         lessThan(r.map((o) => o.id).toList().indexOf('LOW')),
       );
+    });
+
+    test('a showpiece with fewer hours beats a faint Target that is up all night', () {
+      // The old order put the hours first: in December the top 30 were tiny
+      // circumpolar galaxies, with the Rosette and the Flaming Star left out.
+      List<TonightSkyObject> at(DateTime t) => computeTonightSkyLocal(
+        site: site,
+        optics: const TestOpticsSettings(
+          focalLengthMm: 530,
+          sensorWidthPx: 6248,
+          sensorHeightPx: 4176,
+          pixelSizeUm: 3.76,
+        ),
+        atUtc: t,
+        catalog: const [
+          PlanningDso(
+            id: 'POLE',
+            name: 'Pole',
+            type: 'G',
+            magnitude: 14,
+            raDeg: 90,
+            decDeg: 80,
+            sizeMajArcmin: 1.5,
+            surfaceBrightness: 23.5,
+          ),
+          PlanningDso(
+            id: 'ORION',
+            name: 'Orion',
+            type: 'HII',
+            magnitude: 4,
+            raDeg: 83.8,
+            decDeg: 5,
+            sizeMajArcmin: 80,
+            surfaceBrightness: 18,
+          ),
+        ],
+        restOfNight: true,
+      );
+      TonightSkyObject of(List<TonightSkyObject> l, String id) =>
+          l.firstWhere((o) => o.id == id);
+      final evening = at(DateTime.utc(2026, 1, 15, 3));
+      final orion = of(evening, 'ORION');
+      final pole = of(evening, 'POLE');
+      expect(orion.hoursLeft, lessThan(pole.hoursLeft));
+      expect(orion.score, greaterThan(pole.score!));
+      expect(
+        orion.scoreReasons!.join(' '),
+        contains('left above 30° tonight'),
+      );
+      // About to sink below 30°: it falls back, and says why.
+      final late = at(DateTime.utc(2026, 1, 15, 7));
+      final sinking = of(late, 'ORION');
+      expect(sinking.hoursLeft, inExclusiveRange(0, 0.5));
+      expect(sinking.score, lessThan(of(late, 'POLE').score!));
+      expect(
+        sinking.scoreReasons!.join(' '),
+        contains('under an hour left tonight'),
+      );
+    });
+
+    test('an "Other" row with no figures at all never crowds out real Targets', () {
+      // OpenNGC's "Other" is mostly a few stars that looked like an object:
+      // with nothing known it scored the neutral half of every figure.
+      PlanningDso bare(String id, String type) => PlanningDso(
+        id: id,
+        name: id,
+        type: type,
+        magnitude: null,
+        raDeg: 135.0,
+        decDeg: 41.3,
+      );
+      final r = computeTonightSkyLocal(
+        site: site,
+        optics: const TestOpticsSettings(),
+        atUtc: DateTime.utc(2026, 1, 15, 3),
+        catalog: [bare('OTHER', 'Other'), bare('GALAXY', 'G')],
+        restOfNight: true,
+      );
+      double score(String id) => r.firstWhere((o) => o.id == id).score!;
+      expect(score('OTHER'), closeTo(score('GALAXY') / 2, 0.2));
     });
 
     test('the hours left shrink as the night goes: it is re-ranked from the clock, not from last night', () {
@@ -113,81 +166,10 @@ void main() {
         isTrue,
       );
     });
-
-    test('restOfNightSpan runs from dark (or now) to the site dawn; hoursAboveInSpan counts 5-minute slots', () {
-      final now = DateTime.utc(2026, 1, 15, 3);
-      final span = restOfNightSpan(site, now)!;
-      expect(span.from, now);
-      expect(span.to, nightEnd(site, now));
-      final h = hoursAboveInSpan(span, 135.0, 41.3, site);
-      expect((h * 12) % 1, 0, reason: 'whole 5-minute slots');
-      expect(
-        restOfNightSpan(const SiteSettings(), now),
-        isNull,
-        reason: 'no site',
-      );
-    });
-  });
-
-  group('the dawn stop (#1560)', () {
-    double sun(DateTime t) =>
-        sunMoonAltitudeDeg(t, site.latitudeDeg, site.longitudeDeg).sunAltDeg;
-
-    test('a start in the dark stops at the site\'s dawn; nightEnd is the first minute back above the line', () {
-      final night = DateTime.utc(2026, 1, 15, 3);
-      expect(dawnStopFor(site, night), 'Astronomical Dawn');
-      final end = nightEnd(site, night)!;
-      expect(sun(end), greaterThanOrEqualTo(-18));
-      expect(sun(end.subtract(const Duration(minutes: 1))), lessThan(-18));
-      expect(
-        end.isAfter(DateTime.utc(2026, 1, 15, 10, 30)) &&
-            end.isBefore(DateTime.utc(2026, 1, 15, 12)),
-        isTrue,
-        reason: 'before sunrise local: $end',
-      );
-    });
-
-    test('a start at dusk (Wait for dark) gets it; a start a minute earlier, in daylight, does not', () {
-      final dark = darkStart(site, DateTime.utc(2026, 1, 14, 20))!;
-      expect(dawnStopFor(site, dark), 'Astronomical Dawn');
-      expect(dawnStopFor(site, dark.subtract(const Duration(minutes: 1))), isNull);
-    });
-
-    test('daylight and after dawn: no dawn stop (an indoor test runs on)', () {
-      expect(dawnStopFor(site, DateTime.utc(2026, 1, 14, 20)), isNull);
-      expect(dawnStopFor(site, DateTime.utc(2026, 1, 15, 11, 50)), isNull);
-      expect(nightEnd(site, DateTime.utc(2026, 1, 14, 20)), isNull);
-    });
-
-    test('follows the twilight definition', () {
-      SiteSettings at(TwilightDefinition d) => SiteSettings(
-          latitudeDeg: site.latitudeDeg, longitudeDeg: site.longitudeDeg, twilightDefinition: d);
-      final night = DateTime.utc(2026, 1, 15, 3);
-      expect(dawnStopFor(at(TwilightDefinition.civil), night), 'Civil Dawn');
-      expect(dawnStopFor(at(TwilightDefinition.nautical), night), 'Nautical Dawn');
-    });
-
-    test('no dawn to stop at: a site never astronomically dark (high-latitude summer), or no site', () {
-      const north = SiteSettings(
-          latitudeDeg: 51.477833, longitudeDeg: -0.001500, twilightDefinition: TwilightDefinition.astronomical);
-      expect(dawnStopFor(north, DateTime.utc(2026, 6, 21, 23)), isNull);
-      expect(dawnStopFor(const SiteSettings(), DateTime.utc(2026, 1, 15, 3)), isNull);
-    });
-  });
-
-  test('darkStart: none from the end of the night until sunrise (the daemon reads evening times then as yesterday)', () {
-    // 11:30 UTC Jan 15 is 06:30 local, morning twilight at the Atlanta-ish site (sunrise ~07:40).
-    expect(darkStart(site, DateTime.utc(2026, 1, 15, 11, 30)), isNull);
-    expect(scheduleAllowed(site, DateTime.utc(2026, 1, 15, 11, 30)), isFalse);
-    expect(
-      scheduleAllowed(site, DateTime.utc(2026, 1, 14, 20)),
-      isTrue,
-      reason: 'afternoon',
-    );
   });
 
   // RedCat-51-ish train on an APS-C-ish sensor.
-  const optics = OpticsSettings(
+  const optics = TestOpticsSettings(
     focalLengthMm: 250,
     reducerFactor: 1.0,
     sensorWidthPx: 6248,
@@ -372,7 +354,7 @@ void main() {
     // From lat −35°, M81 (dec +69°) culminates at 90 − |−35−69| = −14° — it
     // can never clear a 20° horizon.
     final southern = rank(
-      s: const SiteSettings(
+      s: const TestSiteSettings(
         siteName: 'south',
         latitudeDeg: -35.0,
         longitudeDeg: 149.0,
@@ -403,7 +385,7 @@ void main() {
     // NGC 7000 (~120' major axis) on a 1000 mm train with a small sensor:
     // single-frame min dimension ≈ 4176·(206.265·3.76/1000)/60 ≈ 54' →
     // ratio ≈ 2.2 → overflows. A 3×3 mosaic triples it → ratio ≈ 0.74 → good.
-    const longFl = OpticsSettings(
+    const longFl = TestOpticsSettings(
       focalLengthMm: 1000,
       reducerFactor: 1.0,
       sensorWidthPx: 6248,
@@ -1234,7 +1216,7 @@ void main() {
     // it; a low southern skyline must keep it.
     final night = DateTime.utc(2026, 10, 15, 5);
     final southern = dso('south', 60, raDeg: 340.0, decDeg: 0.0);
-    const siteWithSkyline = SiteSettings(
+    const siteWithSkyline = TestSiteSettings(
       siteName: 'test',
       latitudeDeg: 34.0,
       longitudeDeg: -84.0,
@@ -1374,40 +1356,27 @@ void main() {
     expect(list.where((o) => o.id == 'REGION-WR134'), hasLength(1));
   });
 
-  test('isDarkNow follows the sun at the site, never for an unset site', () {
-    const belen = SiteSettings(latitudeDeg: 34.67, longitudeDeg: -106.79);
-    // 22:43 MDT on 2026-09-25 = 04:43 UTC on the 26th: well after dusk.
-    expect(isDarkNow(belen, nowUtc: DateTime.utc(2026, 9, 26, 4, 43)), isTrue);
-    // 15:00 MDT = 21:00 UTC: broad daylight.
-    expect(isDarkNow(belen, nowUtc: DateTime.utc(2026, 9, 25, 21, 0)), isFalse);
-    // The (0, 0) "not set" sentinel is never dark.
-    expect(
-      isDarkNow(const SiteSettings(), nowUtc: DateTime.utc(2026, 9, 26, 4, 43)),
-      isFalse,
-    );
-  });
-
   test(
     'a tapped Up-now chip stays pinned when the site changes underneath it',
     () {
       final c = ProviderContainer();
       addTearDown(c.dispose);
       // Unset site → auto = off.
-      expect(c.read(tonightSkyUpNowProvider), isFalse);
-      c.read(tonightSkyUpNowProvider.notifier).set(true);
-      expect(c.read(tonightSkyUpNowProvider), isTrue);
+      expect(c.read(tonightsBestShowProvider), BestShow.allNight);
+      c.read(tonightsBestChoicesProvider.notifier).setShow(BestShow.upNow);
+      expect(c.read(tonightsBestShowProvider), BestShow.upNow);
       // A site edit re-runs build(); the pin must win over the auto rule
       // (daylight at this site would otherwise flip it off).
       c.read(siteSettingsProvider.notifier).setLatitudeDeg(34.0);
       c.read(siteSettingsProvider.notifier).setLongitudeDeg(-106.0);
-      expect(c.read(tonightSkyUpNowProvider), isTrue);
+      expect(c.read(tonightsBestShowProvider), BestShow.upNow);
     },
   );
 
   test(
     'Up now switches itself on when the clock crosses into dark, until pinned',
     () {
-      const belen = SiteSettings(latitudeDeg: 34.67, longitudeDeg: -106.79);
+      const belen = TestSiteSettings(latitudeDeg: 34.67, longitudeDeg: -106.79);
       var now = DateTime.utc(2026, 9, 25, 21, 0); // 15:00 MDT, daylight
       final ticks = StreamController<int>.broadcast();
       addTearDown(ticks.close);
@@ -1419,23 +1388,23 @@ void main() {
         ],
       );
       addTearDown(c.dispose);
-      final keep = c.listen(tonightSkyUpNowProvider, (_, _) {});
+      final keep = c.listen(tonightsBestShowProvider, (_, _) {});
       addTearDown(keep.close);
-      expect(c.read(tonightSkyUpNowProvider), isFalse);
+      expect(c.read(tonightsBestShowProvider), BestShow.allNight);
       // The evening passes; the next tick re-evaluates against the new clock.
       now = DateTime.utc(2026, 9, 26, 4, 43); // 22:43 MDT
       ticks.add(1);
       return Future<void>.delayed(Duration.zero)
           .then((_) {
-            expect(c.read(tonightSkyUpNowProvider), isTrue, reason: 'dark now');
+            expect(c.read(tonightsBestShowProvider), BestShow.upNow, reason: 'dark now');
             // A tap pins it; later ticks leave it alone.
-            c.read(tonightSkyUpNowProvider.notifier).set(false);
+            c.read(tonightsBestChoicesProvider.notifier).setShow(BestShow.allNight);
             now = DateTime.utc(2026, 9, 26, 5, 30);
             ticks.add(2);
             return Future<void>.delayed(Duration.zero);
           })
           .then((_) {
-            expect(c.read(tonightSkyUpNowProvider), isFalse, reason: 'pinned');
+            expect(c.read(tonightsBestShowProvider), BestShow.allNight, reason: 'pinned');
           });
     },
   );
@@ -1447,7 +1416,7 @@ void main() {
       final c = ProviderContainer(
         overrides: [
           clockProvider.overrideWithValue(() => now),
-          siteSettingsProvider.overrideWith(() => _SeededSite(SiteSettings(
+          siteSettingsProvider.overrideWith(() => _SeededSite(TestSiteSettings(
               latitudeDeg: 35.08, longitudeDeg: -106.65, twilightDefinition: twilight))),
         ],
       );
@@ -1456,9 +1425,9 @@ void main() {
     }
 
     final dusk = DateTime.utc(2026, 11, 6, 1, 17);
-    expect(at(TwilightDefinition.astronomical, dusk).read(tonightSkyUpNowProvider), isFalse);
-    expect(at(TwilightDefinition.nautical, dusk).read(tonightSkyUpNowProvider), isTrue);
-    expect(at(TwilightDefinition.astronomical, DateTime.utc(2026, 11, 6, 2, 0)).read(tonightSkyUpNowProvider), isTrue);
+    expect(at(TwilightDefinition.astronomical, dusk).read(tonightsBestShowProvider), BestShow.allNight);
+    expect(at(TwilightDefinition.nautical, dusk).read(tonightsBestShowProvider), BestShow.upNow);
+    expect(at(TwilightDefinition.astronomical, DateTime.utc(2026, 11, 6, 2, 0)).read(tonightsBestShowProvider), BestShow.upNow);
   });
   test('a Wolf-Rayet star never enters the ranked list, however bright', () {
     // Review #1105: a WR* row has no size, so the framing score is the
@@ -1497,7 +1466,7 @@ void main() {
   });
 
   test('#1140 the row carries the whole budget, and the noise-tolerance knob moves the sub', () {
-    const electronics = CameraElectronics(
+    const electronics = TestCameraElectronics(
       readNoiseE: 1.5,
       fullWellE: 50000,
       electronsPerAdu: 0.8,
@@ -1541,6 +1510,33 @@ void main() {
       greaterThan(at5.optimalSubS!),
       reason: 'a tighter tolerance wants longer subs',
     );
+  });
+
+  test('#1532 a ranked row carries the sub a plan takes beside the recommended one', () {
+    final row = computeTonightSkyLocal(
+      site: const TestSiteSettings(latitudeDeg: 34, longitudeDeg: -84, bortleClass: 6),
+      optics: subOptics,
+      electronics: subElectronics,
+      filterSet: const FilterSetSettings(
+        filters: [PlanningFilter(name: 'L', kind: FilterKind.l, bandwidthNm: 100)],
+      ),
+      catalog: const [
+        PlanningDso(
+          id: 'NGC 7000',
+          name: 'North America Nebula',
+          type: 'HII',
+          magnitude: 4.0,
+          raDeg: 314.75,
+          decDeg: 44.33,
+          sizeMajArcmin: 120,
+          sizeMinArcmin: 100,
+          surfaceBrightness: 22,
+        ),
+      ],
+      atUtc: DateTime.utc(2026, 8, 15, 3),
+    ).singleWhere((o) => o.id == 'NGC 7000');
+    expect(row.optimalSubS, 9, reason: 'what the sky asks for');
+    expect(row.plannedSubS, 30, reason: 'the shortest that Ara plans');
   });
 
   test('a ranked row carries its catalog aliases (#1267 item 4)', () {
@@ -1595,6 +1591,67 @@ void main() {
     expect(ids, contains('REGION-SH2-155'));
     expect(ids, contains('NGC7000'));
     expect(out.firstWhere((o) => o.id == 'NGC7000').aliases, ['Sh2-117']);
+  });
+
+  group('one row per target', () {
+    const field = TestOpticsSettings(
+      focalLengthMm: 530,
+      sensorWidthPx: 6248,
+      sensorHeightPx: 4176,
+      pixelSizeUm: 3.76,
+    );
+    PlanningDso row(
+      String id,
+      String name,
+      double raDeg, {
+      double size = 60,
+      List<String> aliases = const [],
+    }) => PlanningDso(
+      id: id,
+      name: name,
+      type: 'HII',
+      magnitude: 6,
+      raDeg: raDeg,
+      decDeg: 5,
+      sizeMajArcmin: size,
+      aliases: aliases,
+    );
+    List<TonightSkyObject> rank(List<PlanningDso> catalog) =>
+        computeTonightSkyLocal(
+          site: site,
+          optics: field,
+          atUtc: DateTime.utc(2026, 1, 15, 3),
+          catalog: catalog,
+        ).where((o) => !o.id.startsWith('REGION-')).toList();
+
+    final rosettes = [
+      row('NGC2238', 'Rosette Nebula', 97.67, size: 5, aliases: ['C 049']),
+      row('NGC2239', 'Rosette Nebula', 97.98, aliases: ['C 050']),
+    ];
+
+    test('two rows of one name and place list once, as the best scored', () {
+      expect(
+        [for (final o in oneRowPerTarget(rank(rosettes))) o.id],
+        ['NGC2239'],
+      );
+    });
+
+    test('the ranking itself keeps both, each with its own place and designations', () {
+      // A pick of NGC 2238 must not be aimed at NGC 2239, 19 arcminutes away.
+      final list = rank(rosettes);
+      expect({for (final o in list) o.id: o.aliases}, {
+        'NGC2239': ['C 050'],
+        'NGC2238': ['C 049'],
+      });
+      expect(list.firstWhere((o) => o.id == 'NGC2238').raDeg, 97.67);
+    });
+
+    test('one name far apart in the sky stays two targets', () {
+      final list = oneRowPerTarget(
+        rank([row('NGC1', 'Twin Nebula', 80), row('NGC2', 'Twin Nebula', 100)]),
+      );
+      expect({for (final o in list) o.id}, {'NGC1', 'NGC2'});
+    });
   });
 }
 

@@ -16,10 +16,8 @@ using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Model.Equipment;
-using OpenAstroAra.Equipment.Equipment.MyFilterWheel;
-using OpenAstroAra.Equipment.Equipment.MyFocuser;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Image.ImageAnalysis;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Contracts.WsEvents;
 using OpenAstroAra.Server.Endpoints;
@@ -39,7 +37,7 @@ namespace OpenAstroAra.Test {
     /// unusable fits, and the profile's restore-on-failure policy.
     /// </summary>
     [TestFixture]
-    public class AutofocusSweepServiceTest {
+    public partial class AutofocusSweepServiceTest {
 
         private const int StartPosition = 10_000;
         private static readonly IProgress<ApplicationStatus> NoProgress = new Progress<ApplicationStatus>();
@@ -57,13 +55,12 @@ namespace OpenAstroAra.Test {
         }
 
         /// <summary>A focuser whose position tracks MoveFocuser calls; records the move history.</summary>
-        private static (Mock<IFocuserMediator> Mock, List<int> Moves) Focuser(bool connected = true, double temperature = double.NaN) {
+        private static (Mock<IFocuserPort> Mock, List<int> Moves) Focuser(bool connected = true, double temperature = double.NaN) {
             var moves = new List<int>();
             var position = StartPosition;
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = connected, Position = position, Temperature = temperature });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position, temperature: temperature, connected: connected);
+            focuser.SetupMoves((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
             return (focuser, moves);
         }
 
@@ -109,8 +106,9 @@ namespace OpenAstroAra.Test {
 
             Assert.That(ok, Is.True);
             // The sweep first overshoots ABOVE the topmost probe so even the first sample is
-            // approached downward (the top is otherwise reached by an upward move from start).
-            Assert.That(moves[0], Is.EqualTo(StartPosition + 500));
+            // approached downward (the top is otherwise reached by an upward move from start). By the half-width
+            // of the sweep: nothing was measured yet that says how much play this focuser has.
+            Assert.That(moves[0], Is.EqualTo(StartPosition + 400 + 400));
             // 9 probe positions, outermost (start+400) first, strictly descending — one approach
             // direction so backlash biases every sample identically.
             var probes = moves.GetRange(1, 9);
@@ -121,6 +119,13 @@ namespace OpenAstroAra.Test {
             Assert.That(position(), Is.EqualTo(StartPosition - 150).Within(30));
             // The final approach came from above (backlash-consistent overshoot step first).
             Assert.That(moves[^2], Is.GreaterThan(moves[^1]));
+        }
+
+        [Test]
+        public void The_current_focus_is_the_focusers_position_and_unknown_without_a_focuser() {
+            Assert.That(Build(Settings(steps: 4, stepSize: 100), bestPosition: StartPosition).Service.CurrentFocus,
+                Is.EqualTo(new OpenAstroAra.Sequencer.SequenceItem.Autofocus.FocusPlace(StartPosition, null)));
+            Assert.That(Build(Settings(steps: 4, stepSize: 100), bestPosition: StartPosition, connected: false).Service.CurrentFocus, Is.Null);
         }
 
         [Test]
@@ -158,23 +163,26 @@ namespace OpenAstroAra.Test {
 
             await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
-            Assert.That(moves[1] - moves[0], Is.EqualTo(100));
+            Assert.That(moves.GetRange(0, 4), Is.EqualTo(Legs([.. FromAbove(400, StartPosition), .. FromAbove(400, StartPosition + 100)])),
+                "the start, then one step up, each entered from the half-width above");
         }
 
         [Test]
         public async Task Coarse_search_expansion_is_capped_to_a_quarter_of_the_focusers_travel() {
             var (focuser, moves) = Focuser();
             int Current() => moves.Count == 0 ? StartPosition : moves[^1];
+            var probed = new List<int>();
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100, restore: true)).Object, focuser.Object, Frames().Object,
-                metric: (_, _) => Result(1.5, 42),
-                coarseMetric: (_, _) => 1e6 + Current(),
+                metric: (_, _) => { probed.Add(Current() - StartPosition); return Result(1.5, 42); },
+                coarseMetric: (_, _) => 4.0 + 0.0185 * Current(),
                 travelRange: _ => Task.FromResult<(int Min, int Max)?>((0, 12000)));
 
             await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
-            var coarseMoves = moves.Take(8).ToList();
-            Assert.That(coarseMoves.Zip(coarseMoves.Skip(1), (a, b) => Math.Abs(b - a)).Max(), Is.LessThanOrEqualTo(3000));
+            // Still far out after ±1 and ±4 steps read within noise of the start, so ±8, then down in doubled steps to the cap.
+            Assert.That(probed.Take(10), Is.EqualTo(Legs(0, 100, -100, 400, -400, 800, -800, -2400, -5400, -8400)));
+            Assert.That(moves.Zip(moves.Skip(1), (a, b) => Math.Abs(b - a)).Take(15).Max(), Is.EqualTo(3000));
         }
 
         [Test]
@@ -218,7 +226,7 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves.GetRange(0, 4), Is.EqualTo(Legs(StartPosition, StartPosition + 20, StartPosition - 20, StartPosition + 100)),
+            Assert.That(moves.GetRange(0, 6), Is.EqualTo(Legs([.. FromAbove(80, StartPosition), .. FromAbove(80, StartPosition + 20), StartPosition - 20, StartPosition + 80 + 80])),
                 "start, both neighbours, then the fine sweep's overshoot around the start: no +80 half-width probe");
         }
 
@@ -245,32 +253,36 @@ namespace OpenAstroAra.Test {
 
         private static int[] Legs(params int[] legs) => legs;
 
+        /// <summary>The two moves that enter a probe from above: past it by the approach, then down onto it.</summary>
+        private static int[] FromAbove(int approach, int position) => [position + approach, position];
+
         [Test]
         public async Task Coarse_search_that_never_brackets_focus_fails_after_its_probe_budget_and_restores() {
             // HFR keeps improving upward forever: the walk must stop at CoarseMaxProbes, fail, and
             // restore, without ever starting the fine sweep.
             var (focuser, moves) = Focuser();
             int Current() => moves.Count == 0 ? StartPosition : moves[^1];
-            var fullResReads = 0;
+            var probed = new List<int>();
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100, restore: true)).Object, focuser.Object, Frames().Object,
-                metric: (_, _) => { fullResReads++; return Result(1.5, 42); },
-                coarseMetric: (_, _) => 1e6 - Current());
+                metric: (_, _) => { probed.Add(Current()); return Result(1.5, 42); },
+                coarseMetric: (_, _) => 1e6 * Math.Exp((StartPosition - Current()) / 1000.0));
 
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.False);
             // #1445 — each coarse probe logs its full-resolution reading beside the binned one; no fine probe ran.
-            Assert.That(fullResReads, Is.EqualTo(AutofocusSweepService.CoarseMaxProbes));
-            var coarseMoves = moves.GetRange(0, moves.Count - 1);
-            Assert.That(coarseMoves, Has.Count.EqualTo(AutofocusSweepService.CoarseMaxProbes));
-            Assert.That(coarseMoves, Is.Ordered.Ascending);
-            Assert.That(coarseMoves.Zip(coarseMoves.Skip(1), (a, b) => b - a).Max(),
+            Assert.That(probed, Has.Count.EqualTo(AutofocusSweepService.CoarseMaxProbes));
+            Assert.That(probed, Is.Ordered.Ascending);
+            Assert.That(probed.Zip(probed.Skip(1), (a, b) => b - a).Max(),
                 Is.EqualTo(400 * AutofocusSweepService.CoarseMaxStepMultiplier), "the step stops growing at the cap");
+            Assert.That(moves.SkipLast(2), Is.EqualTo(probed.SelectMany(p => FromAbove(400, p))), "every probe is entered from above");
+            Assert.That(svc.LastFailure!.Reason, Is.EqualTo(
+                $"focus is further away than the search can reach (it went from {StartPosition} to {probed[^1]}) — move the focuser until the stars look like small dots, then run autofocus again"));
             Assert.That(moves[^1], Is.EqualTo(StartPosition), "restore-on-failure returns to the starting position");
         }
 
-        private static readonly int[] TravelStopMoves = { 500, 600, 400, 200, 900 };
+        private static readonly int[] TravelStopMoves = [.. FromAbove(400, 500), .. FromAbove(400, 600), 400, 200, 800 + 400];
 
         [Test]
         public async Task Coarse_search_treats_the_travel_stop_at_zero_as_the_bracket() {
@@ -279,21 +291,20 @@ namespace OpenAstroAra.Test {
             // down to -200, so its centre is lifted to 400 (lowest probe 0) and no move goes below 0.
             var position = 500;
             var moves = new List<int>();
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100)).Object, focuser.Object, Frames().Object,
                 metric: (_, _) => Result(1.5 + 0.2 * Math.Pow((position - 100) / 100.0, 2), 42),
-                coarseMetric: (_, _) => 1000.0 + position);
+                coarseMetric: (_, _) => 4.0 + 0.0185 * Math.Abs(position - 100));
 
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
             // Coarse: start, +100 (worse), -100 (better), then the doubled step -200; the next (-400) leaves the travel.
-            // Then the fine overshoot above the clamped centre: 400 + 500.
-            Assert.That(moves.GetRange(0, 5), Is.EqualTo(TravelStopMoves));
+            // Then the fine overshoot above the clamped centre: 400 + 400 + 400.
+            Assert.That(moves.GetRange(0, 7), Is.EqualTo(TravelStopMoves));
             Assert.That(moves.Min(), Is.GreaterThanOrEqualTo(0));
             Assert.That(position, Is.EqualTo(100).Within(30));
         }
@@ -308,7 +319,7 @@ namespace OpenAstroAra.Test {
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100)).Object, focuser.Object, Frames().Object,
                 metric: VCurveMetric(Current, 11_700),
-                coarseMetric: (_, _) => 1e6 - Current(),
+                coarseMetric: (_, _) => 4.0 + 0.0185 * Math.Abs(Current() - 11_700),
                 travelRange: _ => Task.FromResult<(int Min, int Max)?>((0, maxPosition)));
 
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
@@ -320,7 +331,7 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public async Task The_sweep_overshoots_by_the_measured_backlash_and_stays_inside_the_travel() {
-            // §59.7 — a calibration that measured 150 steps of backlash: the sweep's entry and its final landing
+            // §59.7 — a calibration that measured and verified 150 steps of backlash: the sweep's entry and its final landing
             // come down from 1.5× that (225) above, and the centre clamp leaves room for it under the travel's
             // top (the overshoot used to be one step, and the clamp reserved one step).
             const int maxPosition = 12_000;
@@ -328,11 +339,11 @@ namespace OpenAstroAra.Test {
             int Current() => moves.Count == 0 ? StartPosition : moves[^1];
             var profiles = Profiles(Settings(steps: 4, stepSize: 100));
             // No samples: the Smart path has no map to run on, so the Classic sweep runs with this backlash.
-            profiles.Setup(p => p.GetFocusCalibration()).Returns(new FocusCalibrationDto([], DateTimeOffset.UnixEpoch, null, null, BacklashUpSteps: 150));
+            profiles.Setup(p => p.GetFocusCalibration()).Returns(new FocusCalibrationDto([], DateTimeOffset.UnixEpoch, null, null, BacklashUpSteps: 150, BacklashVerified: true));
             using var svc = new AutofocusSweepService(
                 profiles.Object, focuser.Object, Frames().Object,
                 metric: VCurveMetric(Current, 11_700),
-                coarseMetric: (_, _) => 1e6 - Current(),
+                coarseMetric: (_, _) => 4.0 + 0.0185 * Math.Abs(Current() - 11_700),
                 travelRange: _ => Task.FromResult<(int Min, int Max)?>((0, maxPosition)));
 
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
@@ -356,13 +367,12 @@ namespace OpenAstroAra.Test {
             const int maxPosition = 1_000;
             var moves = new List<int>();
             var position = 500; // inside the travel
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
             int Current() => position;
             var profiles = Profiles(Settings(steps: 4, stepSize: 100));
-            profiles.Setup(p => p.GetFocusCalibration()).Returns(new FocusCalibrationDto([], DateTimeOffset.UnixEpoch, null, null, BacklashUpSteps: 150));
+            profiles.Setup(p => p.GetFocusCalibration()).Returns(new FocusCalibrationDto([], DateTimeOffset.UnixEpoch, null, null, BacklashUpSteps: 150, BacklashVerified: true));
             using var svc = new AutofocusSweepService(
                 profiles.Object, focuser.Object, Frames().Object,
                 metric: VCurveMetric(Current, 450),
@@ -382,10 +392,9 @@ namespace OpenAstroAra.Test {
             // probes above MaxStep.
             var moves = new List<int>();
             var position = 250;
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
             var tracker = new AutofocusRunTracker();
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100)).Object, focuser.Object, Frames().Object,
@@ -456,12 +465,10 @@ namespace OpenAstroAra.Test {
         [Test]
         public async Task A_failed_run_says_why_through_LastFailure_and_a_later_success_clears_it() {
             // #1892 — RunAutofocus retries, then tells the user what failed.
-            var connected = false;
             var position = StartPosition;
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = connected, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position, connected: false);
+            focuser.SetupMoves((p, _) => { position = p; return Task.FromResult(p); });
             using var svc = new AutofocusSweepService(Profiles(Settings()).Object, focuser.Object, Frames().Object,
                 metric: (_, _) => Result(1.5 + 0.2 * Math.Pow((position - (StartPosition - 150)) / 100.0, 2), 42));
 
@@ -472,7 +479,7 @@ namespace OpenAstroAra.Test {
             Assert.That(svc.LastFailure.AtFocuserLimit, Is.False);
             Assert.That(svc.LastFailure.Cancelled, Is.False);
 
-            connected = true;
+            focuser.SetupReading(() => position);
             Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.True);
             Assert.That(svc.LastFailure, Is.Null);
         }
@@ -482,19 +489,19 @@ namespace OpenAstroAra.Test {
             // #1892 — best focus lies past the travel stop at 0: the sweep clamps there, the sharpest probe is
             // the one at 0 and the fit is out of range, so the failure blames the focuser travel.
             var position = 500;
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; return Task.FromResult(p); });
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100)).Object, focuser.Object, Frames().Object,
                 metric: (_, _) => Result(1.5 + 0.2 * Math.Pow((position + 300) / 100.0, 2), 42),
-                coarseMetric: (_, _) => 1000.0 + position);
+                coarseMetric: (_, _) => 4.0 + 0.0185 * (position + 300));
 
             Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.False);
 
             Assert.That(svc.LastFailure, Is.Not.Null);
-            Assert.That(svc.LastFailure!.Reason, Does.Contain("inRange=False"));
+            Assert.That(svc.LastFailure!.Reason, Is.EqualTo(
+                "the sharpest position is at the end of the focuser's travel (0) and focus is beyond it — re-zero the focuser or move the camera in or out by hand"));
             Assert.That(svc.LastFailure.AtFocuserLimit, Is.True);
         }
 
@@ -536,9 +543,8 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            // Three coarse probes (start, +400, −400), then the overshoot + nine fine probes around the start.
-            Assert.That(moves.GetRange(0, 3), Is.EqualTo(new[] { StartPosition, StartPosition + 100, StartPosition - 100 }));
-            Assert.That(moves[3], Is.EqualTo(StartPosition + 500));
+            // Three coarse probes (start, +100, −100), then the overshoot + nine fine probes around the start.
+            Assert.That(moves.GetRange(0, 6), Is.EqualTo(SharpStartMoves));
             Assert.That(Current(), Is.EqualTo(StartPosition - 50).Within(30));
         }
 
@@ -547,13 +553,15 @@ namespace OpenAstroAra.Test {
             var (focuser, moves) = Focuser();
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(restore: true)).Object, focuser.Object, Frames().Object,
-                metric: (_, _) => Result(1.5, 42),
+                metric: (_, _) => Result(1.5, 42, Enumerable.Repeat(new DetectedStar { HFR = 1.5 }, 42).ToList()),
                 coarseMetric: (_, _) => double.PositiveInfinity);
 
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.False);
-            Assert.That(moves, Has.Count.EqualTo(6), "start, ±one step, ±the half-width, then the restore");
+            Assert.That(moves, Is.EqualTo(Legs([.. FromAbove(400, StartPosition), .. FromAbove(400, StartPosition + 100), StartPosition - 100,
+                .. FromAbove(400, StartPosition + 400), StartPosition - 400, .. FromAbove(400, StartPosition), .. FromAbove(400, StartPosition)])),
+                "start, ±one step, ±the half-width, the start again for one longer frame, then the restore");
             Assert.That(moves[^1], Is.EqualTo(StartPosition));
         }
 
@@ -566,7 +574,7 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves, Has.Member(StartPosition + 900), "the re-sweep overshoots above the new top (edge + 400 + 100)");
+            Assert.That(moves, Has.Member(StartPosition + 1200), "the re-sweep overshoots above the new top (edge + 400 + 400)");
             Assert.That(position(), Is.EqualTo(StartPosition + 550).Within(30));
         }
 
@@ -766,15 +774,15 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public async Task Default_construction_runs_the_coarse_search_first() {
-            // No metric injected = production wiring: the coarse pass probes start, start + Steps*StepSize
-            // and start - Steps*StepSize before any fine-sweep overshoot. The 4x4 blank probe frame has
+            // No metric injected = production wiring: the coarse pass probes start, start + StepSize
+            // and start - StepSize, from above, before any fine-sweep overshoot. The 4x4 blank probe frame has
             // no stars, so the coarse pass gives up and the run restores.
             var (focuser, moves) = Focuser();
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100, restore: true)).Object, focuser.Object, Frames().Object);
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
             Assert.That(ok, Is.False);
-            Assert.That(moves.Take(3), Is.EqualTo(new[] { StartPosition, StartPosition + 100, StartPosition - 100 }));
+            Assert.That(moves.Take(5), Is.EqualTo(SharpStartMoves.Take(5)));
             Assert.That(moves[^1], Is.EqualTo(StartPosition));
         }
 
@@ -789,17 +797,17 @@ namespace OpenAstroAra.Test {
 
         // A cluster of near-centre donut stars each carrying the same shadow-centroid offset (a coherent tilt).
         private static List<DetectedStar> DonutStars(int count, int width, int cx, int cy,
-                double offsetX, double offsetY, double outer = 20.0) {
+                double offsetX, double offsetY, double outer = 20.0, double lopsidedX = 0.0) {
             var list = new List<DetectedStar>(count);
             for (int i = 0; i < count; i++) {
                 int x = cx + ((i % 3) - 1) * 15;
                 int y = cy + ((i / 3) - 1) * 15;
                 list.Add(new DetectedStar {
                     Position = (y * width) + x,
-                    DonutOuterDiameter = outer,
-                    DonutInnerDiameter = 6.0,
+                    DonutOutlineDiameter = outer,
                     DonutCentroidOffsetX = offsetX,
                     DonutCentroidOffsetY = offsetY,
+                    DonutLopsidedX = lopsidedX,
                 });
             }
             return list;
@@ -902,6 +910,28 @@ namespace OpenAstroAra.Test {
             Assert.That(posted[0].Message, Does.Contain("collimate before continuing"));
         }
 
+        // lopsidedX of 1.5 and 2.4 px on 20 px rings: the light says 10.5 % and 16.8 %, and the shadow is hidden.
+        [TestCase(0.0, 1.5, true, "Miscollimation detected, slight or more", "is at least 10.5% of the star's width", "It can be more than slight: check the collimation before you continue.")]
+        [TestCase(0.0, 2.4, true, "Significant miscollimation detected", "is at least 16.8% of the star's width", "Recommended to collimate before continuing.")]
+        [TestCase(2.0, 0.0, false, "Slight miscollimation detected", "is 10% of the star's width", "it can point the other way.")]
+        public async Task A_size_that_is_a_lower_limit_says_so_in_the_event_and_the_notification(
+                double shadowX, double lopsidedX, bool atLeast, string title, string size, string end) {
+            var (ws, events) = CapturingWs();
+            var (notif, posted) = CapturingNotifications();
+            using var svc = SurfacingSvc(ws, notif, DonutStars(8, 200, 100, 100, offsetX: shadowX, offsetY: 0.0, lopsidedX: lopsidedX));
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.True);
+
+            var verdict = events.Single(e => e.Type == WsEventCatalog.AutofocusCollimationVerdict).Payload;
+            Assert.That(posted, Has.Count.EqualTo(1));
+            using (Assert.EnterMultipleScope()) {
+                Assert.That(verdict.GetProperty("at_least").GetBoolean(), Is.EqualTo(atLeast));
+                Assert.That(posted[0].Title, Is.EqualTo(title));
+                Assert.That(posted[0].Message, Does.Contain(size));
+                Assert.That(posted[0].Message, Does.EndWith(end));
+            }
+        }
+
         [Test]
         public async Task A_good_verdict_broadcasts_but_does_not_notify() {
             var (ws, events) = CapturingWs();
@@ -960,6 +990,75 @@ namespace OpenAstroAra.Test {
                 "the verdict must come from the most-defocused probe, not the near-focus concentric ones");
         }
 
+        private static async Task<JsonElement> VerdictOf(int bestPosition, Func<int, IReadOnlyList<DetectedStar>> starsAt) =>
+            (await VerdictsOf(bestPosition, starsAt)).Single();
+
+        /// <summary>What a sweep publishes whose probes see the stars that <paramref name="starsAt"/> gives for a position.</summary>
+        private static async Task<IReadOnlyList<JsonElement>> VerdictsOf(int bestPosition, Func<int, IReadOnlyList<DetectedStar>> starsAt) {
+            var (focuser, moves) = Focuser();
+            var (ws, events) = CapturingWs();
+            using var svc = new AutofocusSweepService(
+                Profiles(Settings(steps: 4, stepSize: 100)).Object, focuser.Object, FramesSized(200, 200).Object,
+                metric: (_, _) => {
+                    var pos = moves.Count == 0 ? StartPosition : moves[^1];
+                    var delta = (pos - bestPosition) / 100.0;
+                    return Result(1.5 + 0.2 * delta * delta, 42, starsAt(pos));
+                },
+                ws: ws.Object);
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.True);
+            return [.. events.Where(e => e.Type == WsEventCatalog.AutofocusCollimationVerdict).Select(e => e.Payload)];
+        }
+
+        [Test]
+        public async Task The_collimation_side_is_read_above_focus_also_when_a_probe_below_is_further_out() {
+            // The shadow changes sides across focus: read now above and now below, the arrow would flip between runs.
+            const int best = StartPosition + 150;
+            var verdict = await VerdictOf(best, pos => DonutStars(8, 200, 100, 100, offsetX: pos > best ? 2.0 : -2.0, offsetY: 0.0));
+            Assert.That(verdict.GetProperty("direction_degrees").GetDouble(), Is.EqualTo(0.0).Within(0.1));
+            Assert.That(verdict.GetProperty("focuser_position").GetInt32(), Is.EqualTo(StartPosition + 400));
+        }
+
+        [Test]
+        public async Task The_next_probe_in_is_read_when_the_outermost_has_too_few_doughnuts() {
+            var verdict = await VerdictOf(StartPosition - 150,
+                pos => DonutStars(pos == StartPosition + 400 ? 3 : 8, 200, 100, 100, offsetX: 4.0, offsetY: 0.0));
+            Assert.That(verdict.GetProperty("severity").GetString(), Is.EqualTo("significant"));
+            Assert.That(verdict.GetProperty("focuser_position").GetInt32(), Is.EqualTo(StartPosition + 300));
+        }
+
+        // The light lies 3 % to one side: too much for "good", too little for an alarm.
+        private static List<DetectedStar> LopsidedStars() => DonutStars(8, 200, 100, 100, offsetX: 0.0, offsetY: 0.0, lopsidedX: 0.6);
+
+        [TestCase(400)]
+        [TestCase(300)]
+        public async Task A_sweep_does_not_say_good_when_one_picture_has_rings_that_are_brighter_on_one_side(int lopsidedAt) {
+            var verdicts = await VerdictsOf(StartPosition - 150,
+                pos => pos == StartPosition + lopsidedAt ? LopsidedStars() : DonutStars(8, 200, 100, 100, offsetX: 0.0, offsetY: 0.0));
+            Assert.That(verdicts, Is.Empty);
+        }
+
+        [Test]
+        public async Task A_smaller_doughnut_still_raises_the_alarm_after_a_wider_one_that_is_brighter_on_one_side() {
+            // Good at +300, off centre at +200: the alarm is read, and the good one before it does not hide it.
+            var verdict = await VerdictOf(StartPosition - 150, pos => pos == StartPosition + 400
+                ? LopsidedStars()
+                : DonutStars(8, 200, 100, 100, offsetX: pos == StartPosition + 200 ? 2.0 : 0.0, offsetY: 0.0));
+            Assert.That(verdict.GetProperty("severity").GetString(), Is.EqualTo("slight"));
+            Assert.That(verdict.GetProperty("focuser_position").GetInt32(), Is.EqualTo(StartPosition + 200));
+        }
+
+        [TestCase(0, 3)]
+        [TestCase(90, 6)]
+        [TestCase(180, 9)]
+        [TestCase(-90, 12)]
+        [TestCase(-179.9, 9)]
+        [TestCase(14.94, 3)]
+        [TestCase(14.96, 4)] // published as 15.0, where the card says 4
+        [TestCase(-14.96, 3)]
+        [TestCase(75, 6)] // 2.5 hours on: half to even would say 5
+        public void The_notification_names_the_hour_that_the_card_names(double degrees, int hour) =>
+            Assert.That(AutofocusSweepService.ClockHour(degrees), Is.EqualTo(hour));
+
         // ---- §59.2 slice B — a successful sweep records the Smart Focus calibration ----
 
         /// <summary>Stars whose per-star metrics all reflect the given HFR, so the probe's
@@ -991,11 +1090,8 @@ namespace OpenAstroAra.Test {
             var (focuser, moves) = Focuser(temperature: focuserTemperature);
             int Current() => moves.Count == 0 ? StartPosition : moves[^1];
 
-            var wheel = new Mock<IFilterWheelMediator>();
-            wheel.Setup(w => w.GetInfo()).Returns(new FilterWheelInfo {
-                Connected = true,
-                SelectedFilter = filter is null ? null! : new FilterInfo(filter, 0, 0),
-            });
+            var wheel = new Mock<IFilterWheelRole>();
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, filter is null ? null : new FilterInfo(filter, 0, 0)));
 
             var svc = new AutofocusSweepService(
                 store, focuser.Object, Frames().Object,
@@ -1039,7 +1135,7 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves[0], Is.EqualTo(StartPosition + 180 + 45), "overshoot one (auto) step above the top probe");
+            Assert.That(moves[0], Is.EqualTo(StartPosition + 180 + 180), "overshoot the (automatic) half-width above the top probe");
             var probes = moves.GetRange(1, 9);
             Assert.That(probes[0], Is.EqualTo(StartPosition + 180));
             Assert.That(probes.Zip(probes.Skip(1), (a, b) => a - b), Has.All.EqualTo(45));
@@ -1058,7 +1154,7 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves[0], Is.EqualTo(StartPosition + 500));
+            Assert.That(moves[0], Is.EqualTo(StartPosition + 400 + 400));
             Assert.That(moves.GetRange(1, 9).Zip(moves.GetRange(2, 8), (a, b) => a - b), Has.All.EqualTo(100));
         }
 
@@ -1122,7 +1218,7 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves[0], Is.EqualTo(StartPosition + 500));
+            Assert.That(moves[0], Is.EqualTo(StartPosition + 400 + 400));
             var snap = tracker.Snapshot();
             Assert.That(snap.StepSize, Is.EqualTo(100));
             Assert.That(snap.StepSizeSource, Is.EqualTo("default"));
@@ -1146,7 +1242,7 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves[0], Is.EqualTo(StartPosition + 4 * 23 + 23));
+            Assert.That(moves[0], Is.EqualTo(StartPosition + 4 * 23 + 4 * 23));
             Assert.That(tracker.Snapshot().StepSize, Is.EqualTo(23));
             Assert.That(tracker.Snapshot().StepSizeSource, Is.EqualTo("cfz"));
         }
@@ -1447,15 +1543,17 @@ namespace OpenAstroAra.Test {
         [Test]
         public async Task Defocused_plateau_from_the_2026_10_17_rig_run_neither_re_centres_into_it_nor_settles_there() {
             var position = 100;
-            var moves = new List<int>();
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var probed = new List<int>();
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; return Task.FromResult(p); });
             var profiles = Profiles(Settings(steps: 15, stepSize: 30, restore: true, stepSizeAuto: false));
             using var svc = new AutofocusSweepService(
                 profiles.Object, focuser.Object, Frames().Object,
-                metric: (_, _) => Rig20261017Fine.TryGetValue(position, out var probe) ? Result(probe.Hfr, probe.Stars) : Result(0, 0),
+                metric: (_, _) => {
+                    probed.Add(position);
+                    return Rig20261017Fine.TryGetValue(position, out var probe) ? Result(probe.Hfr, probe.Stars) : Result(0, 0);
+                },
                 coarseMetric: (_, _) => Rig20261017Coarse(position),
                 travelRange: _ => Task.FromResult<(int Min, int Max)?>((0, 23_000)));
 
@@ -1463,7 +1561,7 @@ namespace OpenAstroAra.Test {
 
             // Even without the plateau the near-focus probes are too noisy for a trustworthy V, so the honest
             // outcome is a loud failure back at the start, not a "completed" run at a defocused position.
-            Assert.That(moves.Max(), Is.LessThanOrEqualTo(930), "no re-sweep into the plateau above the first window (top 900 + overshoot)");
+            Assert.That(probed.Max(), Is.EqualTo(900), "no re-sweep into the plateau above the first window");
             Assert.That(ok, Is.False, "the rig run settled at 1014 with R² 0.59, deep in the defocused plateau");
             Assert.That(position, Is.EqualTo(100), "restore-on-failure returns to the starting position");
             profiles.Verify(p => p.PutFocusCalibration(It.IsAny<FocusCalibrationDto?>()), Times.Never,
@@ -1477,14 +1575,14 @@ namespace OpenAstroAra.Test {
             // defocus there. Dropping those probes leaves the V to the fit.
             const int best = 200;
             var position = 100;
-            var moves = new List<int>();
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var probed = new List<int>();
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; return Task.FromResult(p); });
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 15, stepSize: 30, stepSizeAuto: false)).Object, focuser.Object, Frames().Object,
                 metric: (_, _) => {
+                    probed.Add(position);
                     if (position >= 500) {
                         return Result(1.2, 10);
                     }
@@ -1498,7 +1596,7 @@ namespace OpenAstroAra.Test {
 
             Assert.That(ok, Is.True);
             Assert.That(position, Is.EqualTo(best).Within(30));
-            Assert.That(moves.Max(), Is.LessThanOrEqualTo(930), "no re-sweep toward the plateau");
+            Assert.That(probed.Max(), Is.EqualTo(900), "no re-sweep toward the plateau");
         }
 
         [Test]
@@ -1563,7 +1661,7 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves.GetRange(0, 4), Is.EqualTo(SharpStartMoves),
+            Assert.That(moves.GetRange(0, 6), Is.EqualTo(SharpStartMoves),
                 "start, both neighbours, then the fine sweep's overshoot above a sweep centred on the start");
             Assert.That(Current(), Is.EqualTo(StartPosition).Within(30));
         }
@@ -1594,8 +1692,124 @@ namespace OpenAstroAra.Test {
             Assert.That(Current(), Is.EqualTo(best).Within(30));
         }
 
+        /// <summary>A run whose sky answers (HFR, stars, binned HFR) from the focuser's offset to the start and the
+        /// exposure. Records the exposures and the moves.</summary>
+        private static (AutofocusSweepService Service, List<int> Moves, List<double> Exposures) BuildSky(
+                Func<int, double, (double Hfr, int Stars, double Binned)> sky, int stepSize = 100) {
+            var (focuser, moves) = Focuser();
+            var exposures = new List<double>();
+            var frames = new Mock<IAnalysisFrameSource>();
+            frames.Setup(f => f.CaptureForAnalysisAsync(It.IsAny<double>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .Callback<double, int, CancellationToken>((exposure, _, _) => exposures.Add(exposure))
+                .ReturnsAsync(new AnalysisFrame(new ushort[16], 4, 4, DateTimeOffset.UnixEpoch));
+            (double Hfr, int Stars, double Binned) Now() => sky(moves.Count == 0 ? 0 : moves[^1] - StartPosition, exposures[^1]);
+            var svc = new AutofocusSweepService(
+                Profiles(Settings(steps: 4, stepSize: stepSize, stepSizeAuto: false)).Object, focuser.Object, frames.Object,
+                metric: (_, _) => {
+                    var (hfr, stars, _) = Now();
+                    return Result(hfr, stars, Enumerable.Range(0, stars).Select(_ => new DetectedStar { HFR = hfr }).ToList());
+                },
+                coarseMetric: (_, _) => Now().Binned);
+            return (svc, moves, exposures);
+        }
+
+        private static double V(int offset, int best) => 1.5 + 0.2 * Math.Pow((offset - best) / 100.0, 2);
+
+        [Test]
+        public async Task Coarse_search_centres_on_the_sharpest_full_resolution_read_when_binning_loses_every_star() {
+            // 2026-12-21 22:00: 23 stars at HFR 1.6 one step up and 6 at 3.6 at the far side, yet the search failed with
+            // "no measurable stars", because the binned frame showed none.
+            var (svc, moves, exposures) = BuildSky((offset, _) => (V(offset, 100), Math.Max(6, 23 - Math.Abs(offset - 100) / 20), double.PositiveInfinity));
+            using var _ = svc;
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.True);
+
+            Assert.That(moves[8], Is.EqualTo(StartPosition + 100 + 400 + 400), "start, ±100, ±400 (three of them from above), then the sweep's overshoot above a centre at +100");
+            Assert.That(moves[^1], Is.EqualTo(StartPosition + 100).Within(5));
+            Assert.That(exposures.Count(e => e > 2), Is.EqualTo(1), "a longer frame found no more stars here, so it was tried once");
+        }
+
+        [Test]
+        public async Task Coarse_search_stays_at_focus_when_only_a_far_neighbour_shows_up_binned() {
+            // 2026-12-21 15:50 and 16:09: 70 to 85 stars at the start, all lost by binning, and one binned reading 70
+            // steps below. The search walked down to it and the sweep had to run twice.
+            var (svc, moves, exposures) = BuildSky((offset, _) => (V(offset, 0), 60, offset == -400 ? 7.7 : double.PositiveInfinity));
+            using var _ = svc;
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.True);
+
+            Assert.That(moves[8], Is.EqualTo(StartPosition + 400 + 400), "no walk: the sweep is centred on the start");
+            Assert.That(exposures, Is.All.EqualTo(2.0));
+        }
+
+        [Test]
+        public async Task A_covered_sky_costs_one_longer_frame_and_says_no_measurable_stars() {
+            var (svc, _, exposures) = BuildSky((_, _) => (0, 0, double.PositiveInfinity));
+            using var _ = svc;
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.False);
+
+            Assert.That(string.Join(" ", exposures), Is.EqualTo("2 2 2 2 2 4"));
+            Assert.That(svc.LastFailure!.Reason, Does.StartWith("no measurable stars").And.Contain("up to 4 s"));
+        }
+
+        [TestCase(20, false, Description = "20 stars, equally sharp everywhere: no V to centre on")]
+        [TestCase(8, true, Description = "a V, but on 8 stars")]
+        public async Task A_coarse_search_that_saw_some_stars_does_not_claim_there_were_none(int stars, bool v) {
+            var (svc, _, exposures) = BuildSky((offset, _) => (v ? V(offset, 0) : 2.0, stars, double.PositiveInfinity));
+            using var _ = svc;
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.False);
+
+            Assert.That(svc.LastFailure!.Reason, Does.Contain($"at most {stars} stars").And.Not.Contain("no measurable"));
+            Assert.That(exposures.Count(e => e > 2), Is.EqualTo(1), "one longer frame found no more stars, so it is not tried again");
+        }
+
+        [Test]
+        public async Task A_start_with_no_stars_is_searched_again_when_a_longer_frame_shows_them() {
+            var (svc, moves, exposures) = BuildSky((offset, exposure) =>
+                exposure < 4 ? (0, 0, double.PositiveInfinity) : (V(offset, 0), 40, 2.0 + Math.Abs(offset) / 50.0));
+            using var _ = svc;
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.True);
+
+            Assert.That(exposures.Take(5), Is.All.EqualTo(2.0));
+            Assert.That(exposures.Skip(5), Is.All.EqualTo(4.0), "the search again, the sweep and the confirmation");
+            Assert.That(moves[^1], Is.EqualTo(StartPosition).Within(5));
+        }
+
+        [TestCase(6, "2 2 2 2 2", Description = "big discs at 2 s: no longer frame at all")]
+        [TestCase(0, "2 2 2 2 2 4", Description = "nothing at 2 s: one longer frame, and it shows big discs")]
+        public async Task A_blurred_start_never_runs_the_search_at_a_longer_exposure(int starsInTwoSeconds, string taken) {
+            // HFR 8, and 4 s brings the discs out in the binned frame too: more light, but no less blurred.
+            var (svc, _, exposures) = BuildSky((_, exposure) => exposure < 4
+                ? (starsInTwoSeconds == 0 ? 0 : 8.0, starsInTwoSeconds, double.PositiveInfinity)
+                : (8.0, 12, 20.0));
+            using var _ = svc;
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.False);
+
+            Assert.That(string.Join(" ", exposures), Is.EqualTo(taken));
+        }
+
+        [Test]
+        public async Task A_search_that_ends_on_too_few_stars_finds_the_sweeps_exposure_there() {
+            // The start is far out (big discs, no longer frame), focus is 1200 up with 10 stars in 2 s and 20 in 4 s.
+            var (svc, moves, exposures) = BuildSky((offset, exposure) =>
+                (V(offset, 1200), (int)(5 * exposure), 2.0 + Math.Abs(offset - 1200) / 50.0));
+            using var _ = svc;
+
+            Assert.That(await svc.RunAutofocusAsync(NoProgress, CancellationToken.None), Is.True);
+
+            var first = exposures.IndexOf(4.0);
+            Assert.That(first, Is.GreaterThan(3), "not at the start, nor during the walk");
+            Assert.That(exposures.Skip(first + 1), Is.All.EqualTo(8.0), "4 s, 8 s, then the whole sweep at 8 s");
+            Assert.That(moves[^1], Is.EqualTo(StartPosition + 1200).Within(5));
+        }
+
         private static readonly int[] PlateauDropped = { 796, 760, 724, 688, 652, 616 };
-        private static readonly int[] SharpStartMoves = { StartPosition, StartPosition + 100, StartPosition - 100, StartPosition + 500 };
+        private static readonly int[] SharpStartMoves =
+            [.. FromAbove(400, StartPosition), .. FromAbove(400, StartPosition + 100), StartPosition - 100, StartPosition + 400 + 400];
 
         [Test]
         public void FalsePlateauProbes_drops_the_plateau_but_keeps_genuine_wings_from_the_2026_10_17_runs() {
@@ -1652,10 +1866,9 @@ namespace OpenAstroAra.Test {
             const int best = 216;
             var position = 220;
             var moves = new List<int>();
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
             var store = new InMemoryProfileStore();
             store.PutAutofocusSettings(Settings(steps: 8, stepSize: 30, stepSizeAuto: true));
             store.PutFocusCalibration(new FocusCalibrationDto(
@@ -1691,10 +1904,9 @@ namespace OpenAstroAra.Test {
             const int best = 10_000;
             var position = 10_000;
             var moves = new List<int>();
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
             var store = new InMemoryProfileStore();
             store.PutAutofocusSettings(Settings(steps: 4, stepSize: 40, stepSizeAuto: false));
             var probes = new List<FocusPoint>();
@@ -1730,10 +1942,9 @@ namespace OpenAstroAra.Test {
             const int best = 120;
             var position = best;
             var moves = new List<int>();
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(() => new FocuserInfo { Connected = true, Position = position, Temperature = double.NaN });
-            focuser.Setup(f => f.MoveFocuser(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns<int, CancellationToken>((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
+            var focuser = new Mock<IFocuserPort>();
+            focuser.SetupReading(() => position);
+            focuser.SetupMoves((p, _) => { position = p; moves.Add(p); return Task.FromResult(p); });
             using var svc = new AutofocusSweepService(
                 Profiles(Settings(steps: 4, stepSize: 100, stepSizeAuto: false)).Object, focuser.Object, Frames().Object,
                 metric: (_, _) => Result(1.5 + 0.2 * Math.Pow((position - best) / 100.0, 2), 42),
@@ -1743,12 +1954,12 @@ namespace OpenAstroAra.Test {
             var ok = await svc.RunAutofocusAsync(NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.True);
-            Assert.That(moves.GetRange(0, 3), Is.EqualTo(SharpStartAtStopMoves), "start, the neighbour above, then the stop below");
+            Assert.That(moves.GetRange(0, 5), Is.EqualTo(SharpStartAtStopMoves), "start, the neighbour above, then the stop below");
             Assert.That(moves.Take(4).Max(), Is.LessThan(best + 800), "no walk away from focus");
             Assert.That(position, Is.EqualTo(best).Within(30));
         }
 
-        private static readonly int[] SharpStartAtStopMoves = { 120, 220, 20 };
+        private static readonly int[] SharpStartAtStopMoves = [.. FromAbove(400, 120), .. FromAbove(400, 220), 20];
 
         [Test]
         public void FalsePlateauProbes_spares_a_near_focus_probe_whose_binned_reading_spiked() {

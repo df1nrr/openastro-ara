@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../models/tracking_calibration.dart';
@@ -148,17 +148,17 @@ class _ImagingUnguidedPanelState extends ConsumerState<ImagingUnguidedPanel>
         // first unguided run starts from when nothing is measured yet.
         if (connected)
           SettingsRow(
-            label: 'Mount spec sheet',
+            label: context.l10n.mountSpecRow,
             value: switch (mount) {
               AsyncData(value: final m) when m == null =>
-                'Mount not connected.',
+                context.l10n.mountSpecNoMount,
               AsyncData(value: final m) => switch (m!.capabilities?.specs) {
-                null => 'No spec sheet for this mount — the first unguided run measures the ceiling from the ladder.',
+                null => context.l10n.mountSpecNone,
                 final sheet =>
-                  '${sheet.model ?? 'This mount'}: ${sheet.trackingFact}${sheet.hasPec ? ' · PEC available' : ''}',
+                  '${sheet.model ?? context.l10n.mountSpecThisMount}: ${sheet.trackingFact(context.l10n)}${sheet.hasPec ? ' · ${context.l10n.mountSpecPec}' : ''}',
               },
-              AsyncError() => 'Couldn\'t read the mount — check its connection.',
-              _ => 'Reading the mount…',
+              AsyncError() => context.l10n.mountSpecUnreadable,
+              _ => context.l10n.mountSpecReading,
             },
             helpKey: 'img.unguided.ceiling',
           ),
@@ -190,7 +190,7 @@ class _ImagingUnguidedPanelState extends ConsumerState<ImagingUnguidedPanel>
             ref.read(unguidedSettingsProvider).value!.eccentricityTolerance,
           ),
           parse: (s) {
-            final v = double.tryParse(s);
+            final v = context.l10n.readNumber(s);
             if (v != null) n.setEccentricityTolerance(v);
           },
         ),
@@ -202,7 +202,7 @@ class _ImagingUnguidedPanelState extends ConsumerState<ImagingUnguidedPanel>
           getCanonical: () =>
               _num(ref.read(unguidedSettingsProvider).value!.goodEccentricity),
           parse: (s) {
-            final v = double.tryParse(s);
+            final v = context.l10n.readNumber(s);
             if (v != null) n.setGoodEccentricity(v);
           },
         ),
@@ -239,7 +239,7 @@ class _ImagingUnguidedPanelState extends ConsumerState<ImagingUnguidedPanel>
           getCanonical: () =>
               ref.read(unguidedSettingsProvider).value!.probeRungsText,
           parse: (s) {
-            final rungs = UnguidedSettings.parseRungs(s);
+            final rungs = UnguidedSettings.parseRungs(context.l10n, s);
             if (rungs != null) n.setProbeRungs(rungs);
           },
         ),
@@ -256,10 +256,9 @@ class _ImagingUnguidedPanelState extends ConsumerState<ImagingUnguidedPanel>
         // say so only while it is actually missing.
         if (basisGapFor(
               u.priorToleranceBasis,
-              optics:
-                  ref.watch(opticsSettingsProvider).value ??
-                  const OpticsSettings(),
-              seeingArcsec: (ref.watch(siteSettingsProvider).value ?? const SiteSettings()).typicalSeeingArcsec,
+              optics: ref.watch(opticsSettingsProvider).value,
+              seeingArcsec:
+                  ref.watch(siteSettingsProvider).value?.typicalSeeingArcsec,
             )
             case final gap?)
           Padding(
@@ -275,7 +274,7 @@ class _ImagingUnguidedPanelState extends ConsumerState<ImagingUnguidedPanel>
             ref.read(unguidedSettingsProvider).value!.recentreDriftArcmin,
           ),
           parse: (s) {
-            final v = double.tryParse(s);
+            final v = context.l10n.readNumber(s);
             if (v != null) n.setRecentreDriftArcmin(v);
           },
         ),
@@ -309,14 +308,15 @@ class _ImagingUnguidedPanelState extends ConsumerState<ImagingUnguidedPanel>
 
 /// #1264 — what a single-figure prior tolerance basis still lacks, or null
 /// when the figure is there (or the basis needs none). Pure — unit-tested.
-String? basisGapFor(String basis, {required OpticsSettings optics, required double seeingArcsec}) {
+// A section not loaded (null) holds no figure either (ADR 0015).
+String? basisGapFor(String basis, {required OpticsSettings? optics, required double? seeingArcsec}) {
   switch (basis) {
     case 'pixel':
-      return optics.focalLengthMm > 0 && optics.pixelSizeUm > 0
+      return optics != null && optics.focalLengthMm > 0 && optics.pixelSizeUm > 0
           ? null
           : 'Needs the optics (focal length and pixel size) set; without them the spec sheet gives no prior.';
     case 'seeing':
-      return seeingArcsec > 0
+      return seeingArcsec != null && seeingArcsec > 0
           ? null
           : 'Needs the site\'s typical seeing set; without it the spec sheet gives no prior.';
     default:

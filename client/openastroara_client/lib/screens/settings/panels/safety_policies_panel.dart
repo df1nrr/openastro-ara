@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 import '../../../util/friendly_error.dart';
 import '../../../l10n/l10n.dart';
@@ -109,9 +109,12 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
     final n = ref.read(safetyPoliciesProvider.notifier);
     SafetyPolicies now() => ref.read(safetyPoliciesProvider).value!;
 
-    return ListView(
+    // Not a lazy list: the Mount window's link scrolls to the clearance limit.
+    return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
-      children: [
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
         ?sectionConflict(),
         const SettingsSectionHeader('On unsafe weather'),
         SettingsDropdownRow<UnsafeAction>(
@@ -132,6 +135,7 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
           label: 'Auto-resume when safe',
           helpKey: 'safety.policies.auto_resume',
           value: s.autoResumeWhenSafe,
+          hint: context.l10n.safetyAutoResumeDomeHint,
           onChanged: n.setAutoResumeWhenSafe,
         ),
         EditableNumberRow(
@@ -183,7 +187,7 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
             currentValue: s.minDewDeltaC.toStringAsFixed(1),
             getCanonical: () => now().minDewDeltaC.toStringAsFixed(1),
             parse: (str) {
-              final v = double.tryParse(str);
+              final v = context.l10n.readNumber(str);
               if (v != null) n.setMinDewDeltaC(v);
             },
           ),
@@ -195,13 +199,18 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
           value: s.meridianFlipAuto,
           onChanged: n.setMeridianFlipAuto,
         ),
-        EditableNumberRow(
+        // #1589 — one of 5, 10, 15, 20 or 30 minutes (the rig refuses any
+        // other); an older rig's off-list value still shows.
+        SettingsDropdownRow<int>(
+          key: const Key('safety-meridian-pause'),
           label: 'Stop before meridian (min)',
           helpKey: 'safety.policies.meridian_pause_min',
-          currentValue: s.meridianPauseMin.toString(),
-          getCanonical: () => now().meridianPauseMin.toString(),
-          parse: (str) {
-            final v = int.tryParse(str);
+          value: s.meridianPauseMin,
+          items: {
+            for (final m in meridianPauseOptions(s.meridianPauseMin))
+              m: '$m min',
+          },
+          onChanged: (v) {
             if (v != null) n.setMeridianPauseMin(v);
           },
         ),
@@ -237,6 +246,40 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
             if (v != null) n.setStopBeforeMeridianMin(v);
           },
         ),
+        // #1589 — NINA's "Use Telescope Side Of Pier" (the rig's value).
+        SettingsSwitchRow(
+          key: const Key('safety-use-side-of-pier'),
+          label: context.l10n.safetyUseSideOfPierLabel,
+          helpKey: 'safety.policies.meridian_use_side_of_pier',
+          hint: context.l10n.safetyUseSideOfPierHint,
+          value: s.meridianUseSideOfPier,
+          onChanged: n.setMeridianUseSideOfPier,
+        ),
+        // #1589 — the clearance limit (the rig's value, off until turned on).
+        SearchHighlight(
+          settingId: 'safety.policies.clearance_limit_enabled',
+          child: SettingsSwitchRow(
+            key: const Key('safety-clearance-limit'),
+            label: context.l10n.safetyClearanceLimitLabel,
+            helpKey: 'safety.policies.clearance_limit_enabled',
+            hint: context.l10n.safetyClearanceLimitHint,
+            value: s.clearanceLimitEnabled,
+            onChanged: n.setClearanceLimitEnabled,
+          ),
+        ),
+        if (s.clearanceLimitEnabled)
+          EditableNumberRow(
+            key: const Key('safety-clearance-max-altitude'),
+            label: context.l10n.safetyClearanceMaxAltitudeLabel,
+            helpKey: 'safety.policies.clearance_max_altitude_deg',
+            currentValue: s.clearanceMaxAltitudeDeg.toStringAsFixed(1),
+            getCanonical: () =>
+                now().clearanceMaxAltitudeDeg.toStringAsFixed(1),
+            parse: (str) {
+              final v = context.l10n.readNumber(str);
+              if (v != null) n.setClearanceMaxAltitudeDeg(v);
+            },
+          ),
         SettingsSwitchRow(
           label: 'Re-center after flip',
           value: s.meridianRecenter,
@@ -264,7 +307,7 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
             currentValue: s.meridianRefocusTempThresholdC.toString(),
             getCanonical: () => now().meridianRefocusTempThresholdC.toString(),
             parse: (str) {
-              final v = double.tryParse(str);
+              final v = context.l10n.readNumber(str);
               if (v != null) n.setMeridianRefocusTempThresholdC(v);
             },
           ),
@@ -288,8 +331,8 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
         SettingsSwitchRow(
           label: 'Extra care on flips when you are away',
           hint:
-              'Pre-flip flight check, in-slew watchdog and hard pier-side '
-              'verification. Turn off only if this mount misreports pier side.',
+              'Pre-flip flight check, in-slew watchdog and hard pier-side verification. '
+              'For a mount that misreports its pier side, turn off Use telescope side of pier instead.',
           value: s.flipSafetyEnabled,
           onChanged: n.setFlipSafetyEnabled,
         ),
@@ -330,11 +373,7 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
         ),
         SettingsSwitchRow(
           label: 'Put the rig to bed if nobody responds',
-          hint:
-              'If a run pauses awaiting your attention and nobody responds '
-              'within the wait window, Ara parks the mount, warms the '
-              'cooler and disconnects the equipment. Any command — or simply '
-              'opening the app — cancels the countdown.',
+          hint: context.l10n.safetyUnattendedShutdownHint,
           value: s.unattendedShutdownEnabled,
           onChanged: n.setUnattendedShutdownEnabled,
         ),
@@ -450,7 +489,8 @@ class _SafetyPoliciesPanelState extends ConsumerState<SafetyPoliciesPanel>
         ],
         // Save lives in the settings-shell header (PanelSaveRegistration) —
         // fixed chrome, always visible, no scrolling to find it.
-      ],
+        ],
+      ),
     );
   }
 }

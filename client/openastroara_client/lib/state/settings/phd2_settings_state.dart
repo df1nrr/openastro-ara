@@ -38,13 +38,13 @@ class Phd2Settings {
   // Dithering.
   final bool ditherEnabled;
   final int ditherEveryNFrames;
-  final double ditherPixels;
-  final double settlePixels;
+  // Main-camera pixels: the daemon turns them into guide pixels with both
+  // image scales when it dithers (PHD2 counts a dither the same way).
+  final double ditherMainPx;
+  // Arc-seconds: the daemon turns them into guide pixels with the guide scale.
+  final double settleArcsec;
   final int settleTimeSec;
   final int settleTimeoutSec;
-
-  // Calibration.
-  final bool forceCalibrationEachSession;
 
   // §63.19 guide setup type: 'guide_scope' (separate guide scope, focal
   // length user-entered) or 'oag' (off-axis guider — the guide focal length
@@ -54,8 +54,8 @@ class Phd2Settings {
   // §63.5 guider-engine config (pushed to the guider daemon on connect).
   final int guideFocalLength; // mm, 0 = unset
   final double guidePixelSize; // µm, 0 = unset
-  final double raAggressiveness; // 0..1
-  final double decAggressiveness; // 0..1
+  final double raAggressiveness; // 0..1; PHD2's Hysteresis default 0.7
+  final double decAggressiveness; // 0..1; PHD2's Resist Switch default 1.0
   final double minimumMove; // px, RA (historical name — one value for both axes before #1156)
   final double decMinimumMove; // px, Dec (#1156)
   final String decGuideMode; // auto | north | south | off
@@ -97,38 +97,39 @@ class Phd2Settings {
   // Automatic, the guider profile named after the Ara profile. Sent as null when 0.
   final int guiderProfileId;
 
+  // No defaults: the daemon's normalizer is the one owner (ADR 0012, ADR
+  // 0015 rule 3), so a value is the rig's copy or the offline cache's.
   const Phd2Settings({
-    this.host = 'localhost',
-    this.port = 4400,
-    this.phd2Profile = 'Default',
-    this.ditherEnabled = true,
-    this.ditherEveryNFrames = 1,
-    this.ditherPixels = 5.0,
-    this.settlePixels = 1.5,
-    this.settleTimeSec = 10,
-    this.settleTimeoutSec = 60,
-    this.forceCalibrationEachSession = false,
-    this.guiderSetupType = 'guide_scope',
-    this.guideFocalLength = 0,
-    this.guidePixelSize = 0,
-    this.raAggressiveness = 0.7,
-    this.decAggressiveness = 0.7,
-    this.minimumMove = 0.15,
-    this.decMinimumMove = 0.15,
-    this.decGuideMode = 'auto',
-    this.guiderCamera = '',
-    this.guiderCameraId = '',
-    this.guiderCameraAlpacaUniqueId = '',
-    this.guiderMount = '',
-    this.guiderAuxMount = '',
-    this.guiderRotator = '',
-    this.guiderAlpacaHost = '',
-    this.guiderAlpacaPort = 0,
-    this.guideExposureMinMs = 1000,
-    this.guideExposureMaxMs = 6000,
-    this.guideExposureMs = 0,
-    this.guideCameraGain = 50,
-    this.guiderProfileId = 0,
+    required this.host,
+    required this.port,
+    required this.phd2Profile,
+    required this.ditherEnabled,
+    required this.ditherEveryNFrames,
+    required this.ditherMainPx,
+    required this.settleArcsec,
+    required this.settleTimeSec,
+    required this.settleTimeoutSec,
+    required this.guiderSetupType,
+    required this.guideFocalLength,
+    required this.guidePixelSize,
+    required this.raAggressiveness,
+    required this.decAggressiveness,
+    required this.minimumMove,
+    required this.decMinimumMove,
+    required this.decGuideMode,
+    required this.guiderCamera,
+    required this.guiderCameraId,
+    required this.guiderCameraAlpacaUniqueId,
+    required this.guiderMount,
+    required this.guiderAuxMount,
+    required this.guiderRotator,
+    required this.guiderAlpacaHost,
+    required this.guiderAlpacaPort,
+    required this.guideExposureMinMs,
+    required this.guideExposureMaxMs,
+    required this.guideExposureMs,
+    required this.guideCameraGain,
+    required this.guiderProfileId,
   });
 
   Phd2Settings copyWith({
@@ -137,11 +138,10 @@ class Phd2Settings {
     String? phd2Profile,
     bool? ditherEnabled,
     int? ditherEveryNFrames,
-    double? ditherPixels,
-    double? settlePixels,
+    double? ditherMainPx,
+    double? settleArcsec,
     int? settleTimeSec,
     int? settleTimeoutSec,
-    bool? forceCalibrationEachSession,
     String? guiderSetupType,
     int? guideFocalLength,
     double? guidePixelSize,
@@ -170,12 +170,10 @@ class Phd2Settings {
         phd2Profile: phd2Profile ?? this.phd2Profile,
         ditherEnabled: ditherEnabled ?? this.ditherEnabled,
         ditherEveryNFrames: ditherEveryNFrames ?? this.ditherEveryNFrames,
-        ditherPixels: ditherPixels ?? this.ditherPixels,
-        settlePixels: settlePixels ?? this.settlePixels,
+        ditherMainPx: ditherMainPx ?? this.ditherMainPx,
+        settleArcsec: settleArcsec ?? this.settleArcsec,
         settleTimeSec: settleTimeSec ?? this.settleTimeSec,
         settleTimeoutSec: settleTimeoutSec ?? this.settleTimeoutSec,
-        forceCalibrationEachSession:
-            forceCalibrationEachSession ?? this.forceCalibrationEachSession,
         guiderSetupType: guiderSetupType ?? this.guiderSetupType,
         guideFocalLength: guideFocalLength ?? this.guideFocalLength,
         guidePixelSize: guidePixelSize ?? this.guidePixelSize,
@@ -237,14 +235,14 @@ class Phd2SettingsNotifier extends SelfLoadingSection<Phd2Settings> {
     edit((c) => c.copyWith(ditherEveryNFrames: v));
   }
 
-  void setDitherPixels(double v) {
+  void setDitherMainPx(double v) {
     if (v < 0) return;
-    edit((c) => c.copyWith(ditherPixels: v));
+    edit((c) => c.copyWith(ditherMainPx: v));
   }
 
-  void setSettlePixels(double v) {
+  void setSettleArcsec(double v) {
     if (v < 0) return;
-    edit((c) => c.copyWith(settlePixels: v));
+    edit((c) => c.copyWith(settleArcsec: v));
   }
 
   void setSettleTimeSec(int v) {
@@ -256,9 +254,6 @@ class Phd2SettingsNotifier extends SelfLoadingSection<Phd2Settings> {
     if (v < 1) return;
     edit((c) => c.copyWith(settleTimeoutSec: v));
   }
-
-  void setForceCalibrationEachSession(bool v) =>
-      edit((c) => c.copyWith(forceCalibrationEachSession: v));
 
   // §63.5 — guider-engine config. Ranges mirror the server's ApplyPhd2 normalization
   // (aggressiveness ∈ [0,1], non-negative focal/pixel/min-move, dec-mode in the known set).
@@ -377,6 +372,9 @@ class Phd2SettingsNotifier extends SelfLoadingSection<Phd2Settings> {
 
   @override
   Future<Tagged<Phd2Settings>> fetch(ProfileApi api) => api.getPhd2Section();
+
+  @override
+  Object? wire(Phd2Settings value) => ProfileApi.phd2SettingsToJson(value);
 
   @override
   Future<Tagged<Phd2Settings>> send(

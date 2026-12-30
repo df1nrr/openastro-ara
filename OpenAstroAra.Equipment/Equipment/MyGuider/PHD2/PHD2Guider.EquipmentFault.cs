@@ -33,6 +33,20 @@ namespace OpenAstroAra.Equipment.Equipment.MyGuider.PHD2 {
         /// reconnected) — the recovery signal for the matching <see cref="EquipmentFault"/>.</summary>
         public event EventHandler<EquipmentReconnectedEventArgs>? EquipmentReconnected;
 
+        /// <summary>#1871 — raised when the guider's quick reconnect of a dropped device ended without it: the
+        /// <see cref="EquipmentFault"/> before it goes on, with this event's reason. The guider keeps trying slowly.</summary>
+        public event EventHandler<EquipmentReconnectFailedEventArgs>? EquipmentReconnectFailed;
+
+        private void RaiseEquipmentReconnectFailed(string deviceType, int attempts, string reason) =>
+            EquipmentReconnectFailed?.Invoke(this, new EquipmentReconnectFailedEventArgs(deviceType, attempts, reason));
+
+        // The guider lost its camera and has not said it is back. The guide or dither request that ends with the drop
+        // is then no message of its own.
+        private volatile bool _cameraDropped;
+
+        private static bool IsCamera(string? deviceType) =>
+            string.IsNullOrWhiteSpace(deviceType) || deviceType.Equals("camera", StringComparison.OrdinalIgnoreCase);
+
         private void RaiseEquipmentFault(string deviceType, string reason, bool reconnecting) =>
             EquipmentFault?.Invoke(this, new EquipmentFaultEventArgs(deviceType, reason, reconnecting));
 
@@ -40,10 +54,24 @@ namespace OpenAstroAra.Equipment.Equipment.MyGuider.PHD2 {
             EquipmentReconnected?.Invoke(this, new EquipmentReconnectedEventArgs(deviceType));
     }
 
+    /// <summary><see cref="LoopFrame"/> is the frame's number in the guider's loop, or null for a calibration step (always
+    /// a new picture). A star search on a stopped loop sends its last picture again, with the same number: only a second,
+    /// different number proves the camera sends pictures.</summary>
+    public sealed class GuiderFrameEventArgs(int? loopFrame) : EventArgs {
+        public int? LoopFrame { get; } = loopFrame;
+    }
+
     /// <summary>A daemon-reported device reconnect (#1191) — the device named in an earlier
     /// <see cref="EquipmentFaultEventArgs"/> is back.</summary>
     public sealed class EquipmentReconnectedEventArgs(string deviceType) : EventArgs {
         public string DeviceType { get; } = deviceType;
+    }
+
+    /// <summary>A quick reconnect that ended without the device (#1871): how many tries, and the guider's reason.</summary>
+    public sealed class EquipmentReconnectFailedEventArgs(string deviceType, int attempts, string reason) : EventArgs {
+        public string DeviceType { get; } = deviceType;
+        public int Attempts { get; } = attempts;
+        public string Reason { get; } = reason;
     }
 
     /// <summary>A daemon-reported device disconnect (§42.2). <see cref="Reconnecting"/> means the daemon

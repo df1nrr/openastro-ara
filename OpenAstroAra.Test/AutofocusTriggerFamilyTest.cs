@@ -16,10 +16,8 @@ using Moq;
 using NUnit.Framework;
 using OpenAstroAra.Core.Model.Equipment;
 using OpenAstroAra.Core.Utility;
-using OpenAstroAra.Equipment.Equipment.MyFilterWheel;
-using OpenAstroAra.Equipment.Equipment.MyFocuser;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Profile.Interfaces;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.Interfaces;
 using OpenAstroAra.Sequencer.SequenceItem;
 using OpenAstroAra.Sequencer.Trigger.Autofocus;
@@ -57,18 +55,15 @@ namespace OpenAstroAra.Test {
             return item.As<ISequenceItem>().Object;
         }
 
-        private static Mock<IFocuserMediator> Focuser(double temperature, bool connected = true) {
-            var focuser = new Mock<IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(new FocuserInfo { Connected = connected, Temperature = temperature });
+        private static Mock<IFocuserRole> Focuser(double temperature, bool connected = true) {
+            var focuser = new Mock<IFocuserRole>();
+            focuser.Setup(f => f.GetReading()).Returns(new FocuserReading(connected, temperature));
             return focuser;
         }
 
-        private static Mock<IFilterWheelMediator> FilterWheel(string? filterName, bool connected = true) {
-            var wheel = new Mock<IFilterWheelMediator>();
-            wheel.Setup(w => w.GetInfo()).Returns(new FilterWheelInfo {
-                Connected = connected,
-                SelectedFilter = filterName is null ? null! : new FilterInfo(filterName, 0, 0),
-            });
+        private static Mock<IFilterWheelRole> FilterWheel(string? filterName, bool connected = true) {
+            var wheel = new Mock<IFilterWheelRole>();
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(connected, connected && filterName is not null ? new FilterInfo(filterName, 0, 0) : null));
             return wheel;
         }
 
@@ -209,7 +204,7 @@ namespace OpenAstroAra.Test {
             var sut = new AutofocusAfterTemperatureChangeTrigger(focuser.Object, new FakeHistory()) { Amount = 5 };
             sut.Initialize();
 
-            focuser.Setup(f => f.GetInfo()).Returns(new FocuserInfo { Connected = true, Temperature = 3.0 });
+            focuser.Setup(f => f.GetReading()).Returns(new FocuserReading(true, 3.0));
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.True);
             Assert.That(sut.DeltaT, Is.EqualTo(7.0));
         }
@@ -304,7 +299,7 @@ namespace OpenAstroAra.Test {
             for (var i = 0; i < hfrs.Length; i++) {
                 history.Images.Add(new ImageHistoryEntry(i + 1, "LIGHT", hfrs[i], Filter: null));
             }
-            var sut = new AutofocusAfterHFRIncreaseTrigger(history, filterWheelMediator: null) { Amount = 5, SampleSize = 5 };
+            var sut = new AutofocusAfterHFRIncreaseTrigger(history, filterWheel: null) { Amount = 5, SampleSize = 5 };
 
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.True,
                 "no wheel scopes to the null filter, which is exactly what a mono rig records");
@@ -352,10 +347,7 @@ namespace OpenAstroAra.Test {
 
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.False, "first sight only anchors");
 
-            wheel.Setup(w => w.GetInfo()).Returns(new FilterWheelInfo {
-                Connected = true,
-                SelectedFilter = new FilterInfo("OIII", 0, 0),
-            });
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, new FilterInfo("OIII", 0, 0)));
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.True);
         }
 
@@ -381,23 +373,17 @@ namespace OpenAstroAra.Test {
             sut.Initialize();
 
             // Mid-move / reconnect blip: the wheel momentarily reports no selected filter.
-            wheel.Setup(w => w.GetInfo()).Returns(new FilterWheelInfo { Connected = true, SelectedFilter = null! });
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, null));
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.False,
                 "there is no filter to focus for — a spurious AF here wastes sky time");
             Assert.That(sut.LastAutoFocusFilter, Is.EqualTo("Ha"), "the reference survives the blip");
 
             // The same filter comes back — nothing changed, still quiet.
-            wheel.Setup(w => w.GetInfo()).Returns(new FilterWheelInfo {
-                Connected = true,
-                SelectedFilter = new FilterInfo("Ha", 0, 0),
-            });
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, new FilterInfo("Ha", 0, 0)));
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.False);
 
             // A genuinely different filter still fires.
-            wheel.Setup(w => w.GetInfo()).Returns(new FilterWheelInfo {
-                Connected = true,
-                SelectedFilter = new FilterInfo("OIII", 0, 0),
-            });
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, new FilterInfo("OIII", 0, 0)));
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.True);
         }
 

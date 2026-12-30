@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/sequence/draft_sequence.dart';
@@ -14,6 +14,7 @@ import '../../state/ws/ws_providers.dart';
 import '../../theme/ara_colors.dart';
 import '../../theme/ara_metrics.dart';
 import '../../util/reduce_motion.dart';
+import '../../widgets/ask_before_losing_work.dart';
 import '../../widgets/sequencer/run_completion_sheet.dart';
 import '../../widgets/sequencer/run_dashboard_band.dart';
 import '../../widgets/sequencer/sequence_editor_tree.dart';
@@ -22,6 +23,7 @@ import '../../widgets/sequencer/sequence_load_dialog.dart';
 import '../../widgets/sequencer/sequence_new_dialog.dart';
 import '../../widgets/sequencer/sequencer_palette.dart';
 import '../../widgets/sequencer/sequencer_toolbar.dart';
+import '../../widgets/sequencer/sub_length_strip.dart';
 import '../../widgets/sky_atlas/session_plan_dialog.dart';
 
 /// Sequencer tab per playbook §25.5.3 / §38: toolbar + the NINA-style edit
@@ -48,7 +50,37 @@ class _SequencerTabState extends ConsumerState<SequencerTab> {
     // ref.listen only fires on *changes*, so an already-selected sequence (e.g.
     // the tab was navigated away from and back) wouldn't load. Pick it up here.
     final id = ref.read(selectedSequenceIdProvider);
-    if (id != null) _load(id);
+    if (id != null) unawaited(_open(id));
+  }
+
+  // A question about the open sequence's unsaved edits is on screen.
+  bool _asking = false;
+
+  /// Show [id]: at once, or after the question when the open sequence has
+  /// unsaved edits. Edits to [id] itself (the tab was rebuilt) stay as they
+  /// are: Run asks which to keep when the copy on the rig changed too, Save
+  /// writes over it.
+  Future<void> _open(String id) async {
+    final open = ref.read(sequenceEditorProvider);
+    if (open == null || !open.isDirty) return _load(id);
+    if (open.id == id) {
+      _loadedId = id;
+      return;
+    }
+    if (_asking) return; // the answer below picks up the latest selection
+    _asking = true;
+    // After this frame: the tab may be just being built.
+    await WidgetsBinding.instance.endOfFrame;
+    final discard = mounted && await mayLoseUnsavedWork(context, settings: false);
+    _asking = false;
+    if (!mounted) return;
+    if (discard) {
+      final wanted = ref.read(selectedSequenceIdProvider);
+      if (wanted != null) _load(wanted);
+    } else {
+      _loadedId = open.id;
+      ref.read(selectedSequenceIdProvider.notifier).select(open.id);
+    }
   }
 
   void _load(String id) {
@@ -61,7 +93,7 @@ class _SequencerTabState extends ConsumerState<SequencerTab> {
   /// editor in place, and clears [_loadedId] so the sequence can be retried.
   /// A `draft:` id loads from the local draft store instead of the daemon (§2
   /// offline planning), so drafts open with or without a server.
-  Future<void> _loadSelectedBody(String id) async {
+  Future<void> _loadSelectedBody(String id, {bool keepEdits = false}) async {
     if (isDraftSequenceId(id)) {
       await _loadDraftBody(id);
       return;
@@ -77,7 +109,8 @@ class _SequencerTabState extends ConsumerState<SequencerTab> {
       // Drop a stale response: a newer selection landed while this was in flight,
       // so loading now would clobber the editor with the wrong (older) sequence.
       if (ref.read(selectedSequenceIdProvider) != id) return;
-      ref.read(sequenceEditorProvider.notifier).load(detail);
+      final editor = ref.read(sequenceEditorProvider.notifier);
+      keepEdits ? editor.adopt(detail) : editor.load(detail);
     } catch (e) {
       debugPrint('[sequencer] failed to load sequence body for $id: $e');
       _onLoadFailed(id);
@@ -132,7 +165,7 @@ class _SequencerTabState extends ConsumerState<SequencerTab> {
     // Deselecting (next == null) intentionally leaves the current editor in
     // place — this slice is load-only; clearing the editor is a later slice.
     ref.listen<String?>(selectedSequenceIdProvider, (prev, next) {
-      if (next != null && next != _loadedId) _load(next);
+      if (next != null && next != _loadedId) unawaited(_open(next));
     });
     // §Run-redesign S6 — a finished run is an event: on the active→terminal
     // transition, present the completion sheet (replacing the old silent
@@ -165,7 +198,9 @@ class _SequencerTabState extends ConsumerState<SequencerTab> {
       final id = ref.read(selectedSequenceIdProvider);
       if (id == null || event.payload['sequence_id'] != id) return;
       if (event.type == 'sequence.run_items_changed') {
-        unawaited(_loadSelectedBody(id));
+        // #2168 — unsaved setting edits are moved onto the new copy, not
+        // dropped: an item added, removed or moved elsewhere shifts positions.
+        unawaited(_loadSelectedBody(id, keepEdits: true));
       } else if (event.type == 'sequence.resume_recentering' && mounted) {
         // §38.10 — the daemon is refining pointing/focus before imaging
         // continues; tell the user why frames aren't rolling yet.
@@ -213,6 +248,7 @@ class _SequencerTabState extends ConsumerState<SequencerTab> {
         // is active (SizedBox.shrink otherwise), so compose-mood layout and
         // its tests are untouched.
         const RunDashboardBand(),
+        const SubLengthStrip(),
         Expanded(
           // §Run-redesign S6 — with nothing loaded, the tab invites instead of
           // presenting three empty grey panes.

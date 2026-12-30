@@ -13,6 +13,7 @@
 #endregion "copyright"
 
 using OpenAstroAra.Server.Contracts;
+using OpenAstroAra.Server.Contracts.Refusals;
 
 namespace OpenAstroAra.Server.Services;
 
@@ -27,6 +28,11 @@ namespace OpenAstroAra.Server.Services;
 
 public interface IEquipmentDiscoveryService {
     Task<IReadOnlyList<DiscoveredDeviceDto>> DiscoverAsync(DeviceType type, bool forceRefresh, CancellationToken ct);
+
+    /// <summary>The same search, which also asks the AlpacaBridge at <paramref name="bridge"/> (<c>host</c> or
+    /// <c>host:port</c>); null = the address in the active profile, if it has one.</summary>
+    Task<IReadOnlyList<DiscoveredDeviceDto>> DiscoverAsync(DeviceType type, bool forceRefresh, string? bridge, CancellationToken ct) =>
+        DiscoverAsync(type, forceRefresh, ct);
 }
 
 /// <summary>#1127 — a single-instance equipment service that retains its selected device
@@ -51,11 +57,11 @@ public interface ICameraService {
     /// calls this before it ends, so its last frames land in its session.</summary>
     Task<int> FinishPendingSavesAsync() => Task.FromResult(0);
     /// <summary>Why a run must not start for want of somewhere to save its frames — the store drive is
-    /// not mounted, or the save volume is critically low under an abort/pause policy — in words for the
-    /// user; null when frames can be saved (and on a host that cannot tell). The same checks every
-    /// frame passes before the shutter opens, asked once before the run instead of failing each
-    /// frame of it.</summary>
-    string? StoreRefusal() => null;
+    /// not mounted (<c>storage-unavailable</c>), or the save volume is critically low under an abort/pause policy
+    /// (<c>storage-full</c>) — for the caller to throw; null when frames can be saved (and on a host that cannot
+    /// tell). The same checks every frame passes before the shutter opens, asked once before the run instead of
+    /// failing each frame of it.</summary>
+    RefusalException? StoreRefusal() => null;
     Task<OperationAcceptedDto> ConnectAsync(ConnectRequestDto request, string? idempotencyKey, CancellationToken ct);
     Task<OperationAcceptedDto> DisconnectAsync(string? idempotencyKey, CancellationToken ct);
 
@@ -68,6 +74,10 @@ public interface ICameraService {
     Task<ExposureResponseDto> StartExposureAsync(ExposureRequestDto request, string? idempotencyKey, CancellationToken ct);
     Task AbortExposureAsync(CancellationToken ct);
     Task SetCoolerAsync(bool enabled, double? targetTemperatureC, CancellationToken ct);
+
+    /// <summary>Ara switched the cooler on and nothing has switched it off since, whatever the camera
+    /// reports now: Ara switches such a cooler on again when it stops by itself.</summary>
+    bool CoolerCommandedOn => false;
     // §25.5.5 — select a readout mode by index into CameraCapabilitiesDto.ReadoutModes.
     Task SetReadoutModeAsync(int modeIndex, CancellationToken ct);
     // §64 Live View: a short-exposure render loop for framing/focus (no catalog write).
@@ -82,13 +92,44 @@ public interface ICameraService {
     (ReadOnlyMemory<byte> Jpeg, long Seq, long SessionId)? GetLiveViewFrame();
 }
 
+/// <summary>The mount's motion as its last status read gave it (<see cref="ITelescopeService.MotionReading"/>).</summary>
+/// <param name="State">The connected mount's runtime state; null when no mount is connected.</param>
+/// <param name="Unknown">A mount is connected, but its last Slewing or Tracking read failed, or none came yet:
+/// <paramref name="State"/> then holds a fallback, not an answer. A driver that does not have the read has not failed.</param>
+public readonly record struct MountMotionReading(string? State, bool Unknown);
+
 /// <summary>The mount. #2066 — it is the daemon's <see cref="IMountMotionControl"/>: a routine that drives the motors itself
 /// (Polar Align) takes that seam, never this interface.</summary>
 public interface ITelescopeService : IMountMotionControl {
     /// <summary>#1710 — keep the profile's site out of the mount while a profile switch swaps the devices; dispose when they are done.</summary>
     IDisposable? HoldSiteFollow() => null;
 
+    /// <summary>2026-12-03 — tracking=true reads since the last mount command's grace window ended. A
+    /// re-enable counts as working only once these come: for 2 s after a tracking write AlpacaBridge
+    /// answers with the value it was just given, whatever the mount does.</summary>
+    int TrackingConfirmedTicks => 0;
+
+    /// <summary>2026-12-03 review — tracking=false reads that did not throw, since the last mount command's
+    /// grace window ended, on a mount neither slewing nor parked. A failed read (a link blip) leaves it as it
+    /// is, so a stop is held only on real answers.</summary>
+    int TrackingOffTicks => 0;
+
+    /// <summary>2026-12-03 review — counts the mount commands the tracking watch was told of (tracking, park,
+    /// home, slew, axis move, Stop Mount). A recovery that turns tracking back on stops when it moves by
+    /// anything but its own writes: the user took the mount over.</summary>
+    long TrackingCommandGeneration => 0;
+
+    /// <summary>2026-12-03 — the user's Resume: a tracking loss the watch already reported may be reported
+    /// again, so a mount still stopped after the Resume is caught again.</summary>
+    void RearmTrackingWatch() { }
+
+    /// <summary>2026-12-03 — the mount's hour angle in hours (-12..12, negative = east; null when unknown)
+    /// and the latest Ara may flip, in minutes past the meridian.</summary>
+    (double? HourAngleHours, double FlipMaxMinutesAfterMeridian) TrackingStopPosition() => (null, 10);
+
     Task<TelescopeDto?> GetAsync(CancellationToken ct);
+    /// <summary>What the last status read says of the mount's motion, for <c>GET /server/busy</c>. No device call.</summary>
+    MountMotionReading MotionReading { get; }
     Task<OperationAcceptedDto> ConnectAsync(ConnectRequestDto request, string? idempotencyKey, CancellationToken ct);
     Task<OperationAcceptedDto> DisconnectAsync(string? idempotencyKey, CancellationToken ct);
 
@@ -99,6 +140,10 @@ public interface ITelescopeService : IMountMotionControl {
     /// on live hardware is always an explicit two-step.</summary>
     Task<bool> ForgetAsync(CancellationToken ct);
     Task<OperationAcceptedDto> SlewAsync(SlewRequestDto request, string? idempotencyKey, CancellationToken ct);
+    /// <summary>A person's GoTo that <paramref name="holder"/> (its <see cref="RigOccupancy"/> name) sends while it holds the
+    /// mount itself: the Guiding step's move to the tuning spot. Every rule of <see cref="SlewAsync"/> binds it, but its own
+    /// hold of the mount does not refuse it; any other holder does.</summary>
+    Task<OperationAcceptedDto> SlewWhileHoldingAsync(SlewRequestDto request, string holder, CancellationToken ct) => SlewAsync(request, idempotencyKey: null, ct);
     /// <summary>The park that never yields to the mount's motion owner: the safety and fault parks call it (they end Polar
     /// Align through its takeover first). #2066 — the user's park is <see cref="ParkUnlessMotionOwnedAsync"/>.</summary>
     Task<OperationAcceptedDto> ParkAsync(ParkRequestDto request, string? idempotencyKey, CancellationToken ct);
@@ -137,6 +182,19 @@ public interface ITelescopeService : IMountMotionControl {
     /// fails. A routine that stops the mount confirms the stop on it.</summary>
     Task<bool?> ReadSlewingNowAsync(CancellationToken ct) => Task.FromResult<bool?>(null);
 
+    /// <summary>#1901 — whether the mount stands still in its park, read from the driver now; null when not connected or a
+    /// read fails. A dome closes only on true.</summary>
+    Task<bool?> ReadParkedNowAsync(CancellationToken ct) => Task.FromResult<bool?>(null);
+
+    /// <summary>The Guiding step: the mount's guide rates as fractions of the sidereal rate, and whether the mount lets Ara
+    /// set them; null when not connected or the mount does not say.</summary>
+    Task<(double Ra, double Dec, bool CanSet)?> ReadGuideRatesAsync(CancellationToken ct) =>
+        Task.FromResult<(double Ra, double Dec, bool CanSet)?>(null);
+
+    /// <summary>The Guiding step: set both guide rates to <paramref name="siderealFraction"/> × sidereal. False when not
+    /// connected, the mount does not allow it, or the write failed.</summary>
+    Task<bool> SetGuideRatesAsync(double siderealFraction, CancellationToken ct) => Task.FromResult(false);
+
     /// <summary>The mount's RA (hours) and Dec (degrees) read from the driver now, not the 2 s refresh, in the
     /// mount's own frame (<see cref="OpenAstroAra.Equipment.Interfaces.Mediator.ITelescopeMediator.GetCurrentPosition"/>'s);
     /// null when not connected or the read fails. Polar Align reads <see cref="IMountMotionControl.ReadNowAsync"/>.</summary>
@@ -147,11 +205,6 @@ public interface ITelescopeService : IMountMotionControl {
     /// step, before any of its rungs. Every routine and queued GoTo or Park that read the count before treats it as a stop:
     /// a leased motor renewal is refused (its lease then runs out and stops the axis), and Polar Align fails its run.</summary>
     void FenceMotion(string reason) { }
-
-    /// <summary>#2073 — the connected mount's ASCOM <c>AlignmentMode</c>, read once per connection; null when
-    /// not connected, not yet read, or the driver would not answer. The counterweight check runs only for a
-    /// German equatorial mount, and treats null as one (fail-safe).</summary>
-    ASCOM.Common.DeviceInterfaces.AlignmentMode? MountAlignmentMode => null;
 
     /// <summary><see cref="MoveAxisAsync(int, double, int?, CancellationToken)"/>, refused (InvalidOperationException,
     /// nothing reaches the driver) when a non-zero <paramref name="rate"/> would start the motor after an abort that
@@ -166,9 +219,27 @@ public interface ITelescopeService : IMountMotionControl {
 
     /// <summary>#2066, #2065 (ARA-10) — a routine that drove the motors marks the mount's position unverified with
     /// <paramref name="reason"/> (<c>stop_unconfirmed</c>): its stop was not confirmed, or the mount reconnected while it
-    /// ran. GoTo, Park, Home and polar alignment are then refused, as after a power loss, until
-    /// <see cref="ConfirmHomeAsync"/>; the flag is kept per device across reconnects and restarts. Never throws.</summary>
+    /// ran. GoTo, Park and polar alignment are then refused, as after a power loss, until a Home search ends at Home
+    /// (#2173, for the unconfirmed-stop reason only, or for any reason on a mount whose driver says its FindHome is a sensor search; <see cref="MountPoseTrust.HomeSearchMayTrust"/>) or <see cref="ConfirmHomeAsync"/>; the flag is kept per device across reconnects and restarts. Never throws.</summary>
     void MarkPositionUnverified(string reason) { }
+
+    /// <summary>#2173 — how many Ara mount commands and axis moves the position trust has been told of: the plate-solve
+    /// check reads it before its exposure and trusts nothing when it changed by the trust.</summary>
+    long PoseCommandCount => 0;
+
+    /// <summary>#2173 — the connected mount's device id (the one its trust is kept under), or null when not connected.</summary>
+    string? PoseDeviceId => null;
+
+    /// <summary>#2173 — a plate solve that moved nothing agreed with the mount's reported position and pier side: the
+    /// position is trusted again for every reason, logged, persisted and pushed. Refused (null) when the mount session
+    /// is no longer <paramref name="sessionEpoch"/> or an Ara command came since <paramref name="commandCount"/> was read;
+    /// otherwise the reason it cleared (empty when it was already trusted). <paramref name="decDeg"/> is the read Dec.</summary>
+    string? TrustPositionBySolve(long sessionEpoch, long commandCount, double decDeg) => null;
+
+    /// <summary>#2173 — the user's one-tap Sync after a plate-solve mismatch, to <paramref name="sky"/>: the existing
+    /// mediator Sync (the motion owner, the parked mount, the mount clock, the coordinate system and range guards
+    /// apply). False when it was refused or failed.</summary>
+    Task<bool> SyncForPoseCheckAsync(OpenAstroAra.Astrometry.Coordinates sky, CancellationToken ct) => Task.FromResult(false);
 }
 
 public interface IFocuserService {
@@ -228,8 +299,8 @@ public interface IRotatorService {
     Task<OperationAcceptedDto> SetReverseAsync(RotatorReverseRequestDto request, string? idempotencyKey, CancellationToken ct);
     Task<OperationAcceptedDto> SyncAsync(RotatorSyncRequestDto request, string? idempotencyKey, CancellationToken ct);
     /// <summary>Stop the rotator where it is (ASCOM <c>Halt</c>). Awaited, so the 202 means the
-    /// stop reached the driver. Throws InvalidOperationException when not connected, as MoveAsync
-    /// does; the endpoint has no typed mapping for it, so it answers 500.</summary>
+    /// stop reached the driver. Refused (ADR 0022) as <c>rotator-not-connected</c> when not connected, as
+    /// every other rotator command is.</summary>
     Task<OperationAcceptedDto> HaltAsync(string? idempotencyKey, CancellationToken ct);
 }
 
@@ -248,6 +319,7 @@ public interface IDomeService {
     /// InvalidOperationException (→ 409) while Connecting/Connected: disconnect first, so a removal
     /// on live hardware is always an explicit two-step.</summary>
     Task<bool> ForgetAsync(CancellationToken ct);
+    // Every command below is refused (ADR 0022) as dome-not-connected when no dome is connected.
     Task<OperationAcceptedDto> SlewAsync(DomeSlewRequestDto request, string? idempotencyKey, CancellationToken ct);
     Task<OperationAcceptedDto> ParkAsync(string? idempotencyKey, CancellationToken ct);
     Task<OperationAcceptedDto> OpenShutterAsync(string? idempotencyKey, CancellationToken ct);
@@ -259,7 +331,8 @@ public interface IDomeService {
     Task<OperationAcceptedDto> SyncToAzimuthAsync(DomeSlewRequestDto request, string? idempotencyKey, CancellationToken ct);
 
     /// <summary>#1689 — turn "the dome follows the mount" on or off; returns the resulting state.
-    /// Throws InvalidOperationException (→ 409) with the reason when it cannot be turned on.</summary>
+    /// Throws InvalidOperationException (→ 409) with the reason when it cannot be turned on for another cause than a dome
+    /// that is not connected.</summary>
     Task<bool> SetFollowingAsync(bool enabled, CancellationToken ct);
 }
 
@@ -330,6 +403,8 @@ public interface IFlatDeviceService {
     /// InvalidOperationException (→ 409) while Connecting/Connected: disconnect first, so a removal
     /// on live hardware is always an explicit two-step.</summary>
     Task<bool> ForgetAsync(CancellationToken ct);
+    /// <summary>Change the cover, the light or the brightness. Refused (ADR 0022) as <c>flat-panel-not-connected</c> when
+    /// not connected.</summary>
     Task<OperationAcceptedDto> ApplyFlatPanelAsync(FlatPanelRequestDto request, string? idempotencyKey, CancellationToken ct);
 }
 
@@ -353,13 +428,8 @@ public interface IGuiderService {
     Task<OperationAcceptedDto> StopGuidingAsync(string? idempotencyKey, CancellationToken ct);
     Task<OperationAcceptedDto> DitherAsync(double pixels, string? idempotencyKey, CancellationToken ct);
 
-    /// <summary>§63.6 — dispatch a dark-library build (202-Accepted; runs on a background task and reports
-    /// start/finish over the WS stream). Validates the request synchronously; throws on a bad request or a
-    /// disconnected guider before accepting.</summary>
-    Task<OperationAcceptedDto> BuildDarkLibraryAsync(BuildDarkLibraryRequestDto request, string? idempotencyKey, CancellationToken ct);
-
     /// <summary>§63.6 — dispatch a defect-map (bad-pixel) build (202-Accepted; shares the single calibration-build
-    /// gate with the dark-library build). Validates synchronously; throws on a bad request or a disconnected
+    /// gate with the dark-library build, <see cref="GuideDarksService"/>). Validates synchronously; throws on a bad request or a disconnected
     /// guider before accepting.</summary>
     Task<OperationAcceptedDto> BuildDefectMapDarksAsync(BuildDefectMapDarksRequestDto request, string? idempotencyKey, CancellationToken ct);
 
@@ -390,7 +460,7 @@ public interface IGuiderService {
 
     /// <summary>§63.17 — request a systemd restart of the guider unit (fire-and-forget 202; §63.3 recovery
     /// reports the outcome through the guider connection status). Never requires a connected guider — a manual restart is most
-    /// useful when the daemon is hung.</summary>
+    /// useful when the daemon is hung. A restart that systemd refuses is told in a notification (#1185).</summary>
     Task<OperationAcceptedDto> RestartGuiderAsync(string? idempotencyKey, CancellationToken ct);
 
     /// <summary>§63.17 — delete the stored calibration files (dark library and/or defect map); returns the
@@ -461,34 +531,42 @@ public interface IPolarAlignService {
     /// that a new stage outgrows.</summary>
     bool IsActive { get; }
     Task<PolarAlignStateDto> GetStatusAsync(CancellationToken ct);
-    /// <summary>#2048 — what a start at <paramref name="stage"/> would do, for the confirm step: the RA turn direction
-    /// from the mount's current pointing, the step and the most the run turns the RA axis from where it starts. Refuses
-    /// like <see cref="StartAsync"/> does before any motion: a mount not connected, a parked mount
-    /// (<c>polar-align-mount-parked</c>), no site latitude, a pointing within 3° of the pole (<c>polar-align-on-axis</c>),
-    /// turns past the session's sweep limit (<c>polar-align-sweep-limit</c>). A null stage plans the fine measurement.</summary>
-    Task<PolarAlignStartPlanDto> GetStartPlanAsync(string? stage, CancellationToken ct);
-    /// <summary>Begin ONE measurement (#2082) at <paramref name="stage"/> (<see cref="PolarAlignStages"/>; null =
-    /// fine), from where the mount points now: no stage sends the mount Home or slews it (#2048), and none leads into
-    /// another. The mount moves only with a <paramref name="confirmation"/> whose direction is the one the run would
-    /// turn now (else the <c>polar-align-unconfirmed</c> Refusal); a parked mount is refused
-    /// (<c>polar-align-mount-parked</c>) and never unparked; a pointing within 3° of the pole is refused
-    /// (<c>polar-align-on-axis</c>). A <c>check</c> while the routine adjusts ends the loop like Stop once the check's
-    /// plan and confirmation hold (the adjust screen's Check). Throws <see cref="ArgumentException"/> for an unknown
-    /// stage (the endpoint answers 400 before calling) and <see cref="InvalidOperationException"/> (→ 409) for a
-    /// failed preflight.</summary>
-    Task<OperationAcceptedDto> StartAsync(string? stage, PolarAlignStartConfirmation? confirmation, string? idempotencyKey, CancellationToken ct);
-    /// <summary>Retired (#2082): a Start makes one measurement and never leads into another. Always throws
-    /// <see cref="InvalidOperationException"/> (→ 409).</summary>
-    Task<OperationAcceptedDto> NextAsync(string? idempotencyKey, CancellationToken ct);
+    /// <summary>Begin a run from the mount's Home position: the three-point measurement, then the live adjust loop until
+    /// <see cref="CompleteAsync"/> or <see cref="StopAsync"/>. A mount that can find Home by itself and is not there is
+    /// refused (<c>polar-align-not-home</c>); a parked mount is refused (<c>polar-align-mount-parked</c>) and never
+    /// unparked; so is a start while the guider guides or another routine moves the mount
+    /// (<c>polar-align-mount-busy</c>), before the mount's clock is verified (<c>mount-clock-not-verified</c>), or while
+    /// its position is unverified (<c>mount-position-unverified</c>). A start while a run is active is a no-op accept.
+    /// Throws <see cref="InvalidOperationException"/> (→ 409) for a refused start.</summary>
+    Task<OperationAcceptedDto> StartAsync(string? idempotencyKey, CancellationToken ct);
+    /// <summary>Begin a repeat test from Home: the verify measurement <paramref name="count"/> times (2–5, null = 3) with
+    /// nothing adjusted, its spread the measurement's real precision (<see cref="PolarAlignStateDto.Precision"/>). The
+    /// same refusals as <see cref="StartAsync"/>; <see cref="ArgumentOutOfRangeException"/> (→ 400) for a count out of
+    /// range.</summary>
+    Task<OperationAcceptedDto> StartPrecisionAsync(int? count, string? idempotencyKey, CancellationToken ct) =>
+        throw new InvalidOperationException("this daemon has no repeat test");
+    /// <summary>Begin a run from where <paramref name="mode"/> says (<see cref="PolarAlignStartModes"/>; null = the profile's
+    /// last choice, which a named mode replaces): <c>home</c> is <see cref="StartAsync"/>; <c>here</c> starts wherever the
+    /// user pointed the mount, checks the whole planned turn first and never goes Home. <see cref="ArgumentException"/>
+    /// (→ 400) for an unknown mode.</summary>
+    Task<OperationAcceptedDto> StartFromAsync(string? mode, string? idempotencyKey, CancellationToken ct) =>
+        mode is null or PolarAlignStartModes.Home
+            ? StartAsync(idempotencyKey, ct)
+            : throw new InvalidOperationException("this daemon starts Polar Align from Home only");
+    /// <summary>The repeat test from where <paramref name="mode"/> says, as <see cref="StartFromAsync"/>.</summary>
+    Task<OperationAcceptedDto> StartPrecisionFromAsync(int? count, string? mode, string? idempotencyKey, CancellationToken ct) =>
+        mode is null or PolarAlignStartModes.Home
+            ? StartPrecisionAsync(count, idempotencyKey, ct)
+            : throw new InvalidOperationException("this daemon starts Polar Align from Home only");
     /// <summary>#1971 — stop the Polar Aligner's motors; the routine carries on by hand. Throws
     /// <see cref="InvalidOperationException"/> (→ 409) when no routine is running with a Polar Aligner.</summary>
     Task<OperationAcceptedDto> StopAlignerAsync(string? idempotencyKey, CancellationToken ct);
     /// <summary>#1971 — after a stop, correct with the motors again (a new probe first). Throws
     /// <see cref="InvalidOperationException"/> (→ 409) when the Polar Aligner is not stopped.</summary>
     Task<OperationAcceptedDto> ResumeAlignerAsync(string? idempotencyKey, CancellationToken ct);
-    /// <summary>Abort: same unwind as complete, logged with outcome <c>aborted</c> (§45 step 10 —
-    /// the mount stops where it is: AbortSlew and MoveAxis 0 go out before any wait, the stop is
-    /// confirmed, and tracking is left off, #2048).</summary>
+    /// <summary>Stop, at any moment of a run, the mount's trips Home included: logged with outcome <c>aborted</c>, state
+    /// <c>stopped</c>. The mount stops where it is (AbortSlew and MoveAxis 0 go out before any wait, so a Find Home in
+    /// flight is aborted), the stop is confirmed, and tracking is left off.</summary>
     Task<OperationAcceptedDto> StopAsync(string? idempotencyKey, CancellationToken ct);
     /// <summary>A sequence run starts over an open routine: the same unwind as <see cref="StopAsync"/>
     /// (state <c>stopped</c>), but no measured result is stored (no last result, no session row).</summary>
@@ -498,12 +576,25 @@ public interface IPolarAlignService {
     /// no stop of its own, does not confirm one and writes no tracking. The caller stops and checks the mount itself, or
     /// parks it. Bounded by the run's unwind, not by the stop's confirmation.</summary>
     Task<OperationAcceptedDto> StopForTakeoverAsync(string by, CancellationToken ct) => StopAsync(null, ct);
-    /// <summary>#2066 — a run's motor move is under way, or its stop is not confirmed yet: the telescope endpoints answer
-    /// GoTo, pad moves, Home and Park with the <c>polar-align-moving-mount</c> Refusal meanwhile.</summary>
+    /// <summary>#2066 — a run's motor move or its own Find Home is under way, or its stop is not confirmed yet: the
+    /// telescope endpoints answer GoTo, pad moves, Home and Park with the <c>polar-align-moving-mount</c> Refusal
+    /// meanwhile.</summary>
     bool IsMovingMount => false;
-    /// <summary>§45 step 9 — the user marks alignment done; the achieved error is logged with
-    /// outcome <c>complete</c> (§45.13).</summary>
+    /// <summary>Done: the user is satisfied with the adjust loop's readout. Answers at once; the run then carries on by
+    /// itself. The achieved error is logged with outcome <c>complete</c> (§45.13), the mount is stopped and goes Home
+    /// (state <c>homing</c>), the alignment is verified with a second measurement, of four points or three (<c>checking</c>), and the
+    /// mount goes Home again (<c>homing</c>, then the terminal <c>checked</c>). A mount that cannot find Home makes no
+    /// Home trip: the verify measurement turns it back to where the run started. Acts only while the run adjusts
+    /// (<c>adjusting</c> or <c>paused</c>); at any other moment, and with no run active, it is a no-op accept.</summary>
     Task<OperationAcceptedDto> CompleteAsync(string? idempotencyKey, CancellationToken ct);
+    /// <summary>Measure again, while the run adjusts: for a readout that something besides the knobs has spoiled
+    /// (<see cref="PolarAlignReadoutCautions.MountShifted"/>). Answers once the turns are planned and fit every limit of a
+    /// start; the run then stops the mount, brings it back to where the run began (Home, or its own two turns back) and
+    /// measures as a start does (state <c>homing</c> or <c>seeding</c>, then <c>adjusting</c>). A repeated tap while it does is a
+    /// no-op accept. Throws <see cref="InvalidOperationException"/> (→ 409) outside the adjust phase, and the
+    /// <c>polar-align-not-safe-here</c> Refusal when a run from here has no safe turn left: it goes on adjusting.</summary>
+    Task<OperationAcceptedDto> MeasureAgainAsync(string? idempotencyKey, CancellationToken ct) =>
+        throw new InvalidOperationException("this daemon cannot measure again in a run");
     /// <summary>Single-frame mode: take the next adjust frame now. A request made while a frame is
     /// already exposing queues exactly one more frame after it (requests do not stack). Throws
     /// <see cref="InvalidOperationException"/> (→ 409) outside the adjust phase.</summary>

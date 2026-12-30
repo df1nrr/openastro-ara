@@ -6,10 +6,12 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../state/box_state.dart' show newRigInfoProvider;
+import '../../state/saved_server_state.dart' show activeServerProvider;
 import '../../state/sequencer/draft_sequences_state.dart';
 import '../../state/sequencer/sequence_list_state.dart';
 import '../../util/nina_import.dart';
@@ -23,23 +25,16 @@ const int _maxSequenceFileBytes = 32 * 1024 * 1024;
 /// (too-large, can't-read, and unparseable each need different wording).
 enum NinaFileError { tooLarge, readError, notJson }
 
-/// Outcome of [readNinaSequenceFile]: on success [nina], [name] and [fileName]
-/// are set and [error] is null; on failure [error] says which message to show.
+/// Outcome of [readNinaSequenceFile]: on success [nina] and [name] are set and
+/// [error] is null; on failure [error] says which message to show.
 class NinaFileReadResult {
-  const NinaFileReadResult.success(this.nina, this.name, this.fileName)
-    : error = null;
-  const NinaFileReadResult.failure(this.error)
-    : nina = null,
-      name = null,
-      fileName = null;
+  const NinaFileReadResult.success(this.nina, this.name) : error = null;
+  const NinaFileReadResult.failure(this.error) : nina = null, name = null;
 
   final Map<String, dynamic>? nina;
 
   /// The sequence name to fall back to — the file's basename without `.json`.
   final String? name;
-
-  /// The file's basename with its extension: `metadata.importedFrom.fileName`.
-  final String? fileName;
   final NinaFileError? error;
 
   bool get ok => error == null;
@@ -77,7 +72,7 @@ Future<NinaFileReadResult> readNinaSequenceFile(String path) async {
     final name = base.toLowerCase().endsWith('.json')
         ? base.substring(0, base.length - 5)
         : base;
-    return NinaFileReadResult.success(decoded, name, base);
+    return NinaFileReadResult.success(decoded, name);
   } on FormatException catch (e, st) {
     debugPrint('[sequencer] NINA file parse failed: $e\n$st');
     return const NinaFileReadResult.failure(NinaFileError.notJson);
@@ -91,6 +86,19 @@ String ninaFileErrorMessage(AppLocalizations l10n, NinaFileError error) =>
       NinaFileError.tooLarge => l10n.sequenceImportTooLarge,
       NinaFileError.readError => l10n.sequenceImportReadError,
       NinaFileError.notJson => l10n.sequenceImportNotNina,
+    };
+
+/// The sentence for a [NinaImportWarning] (docs/specs/sequence-v2.md, "What the
+/// user is told").
+String ninaWarningText(AppLocalizations l10n, NinaImportWarning warning) =>
+    switch (warning.what) {
+      NinaWarning.step => l10n.sequenceImportStep(warning.name),
+      NinaWarning.loop => l10n.sequenceImportLoop(warning.name, warning.where),
+      NinaWarning.safetyLoop => l10n.sequenceImportSafetyLoop(warning.where),
+      NinaWarning.device => l10n.sequenceImportDevice(
+        warning.name,
+        warning.where,
+      ),
     };
 
 /// §38.4 — let the user pick a NINA sequence `.json` and import it. A cancelled
@@ -136,26 +144,23 @@ Future<bool> pickAndImportSequence(BuildContext context, WidgetRef ref) async {
     context,
     ref,
     name: name,
-    fileName: read.fileName!,
     ninaJson: nina,
   );
   return id != null;
 }
 
-/// Import an already-decoded NINA sequence body: map it to sequence v2, show
+/// Import an already-decoded NINA sequence body: make the upload of it, show
 /// the warnings (one per placeholder or unmatched device) and upload only when
 /// the user confirms. On success: refresh the list so the new sequence appears,
 /// select it (→ the tab loads it into the tree) and confirm in a SnackBar. A
 /// file the importer refuses, and a failed upload, show a SnackBar; a cancelled
 /// confirmation shows nothing. Returns the created sequence id, or null when
-/// nothing was imported. [fileName] is the picked file's name, kept in
-/// `metadata.importedFrom`.
+/// nothing was imported.
 Future<String?> importSequenceFromJson(
   BuildContext context,
   WidgetRef ref, {
   required String name,
   required Map<String, dynamic> ninaJson,
-  String fileName = '',
 }) async {
   final api = ref.read(sequenceApiProvider);
   final messenger = ScaffoldMessenger.of(context);
@@ -166,7 +171,7 @@ Future<String?> importSequenceFromJson(
   // lands as a local draft that pushes on reconnect.
   final NinaImportTranslation translated;
   try {
-    translated = translateNinaSequence(ninaJson, fileName: fileName);
+    translated = ninaSequenceToUpload(ninaJson);
   } on NinaImportRefused catch (e) {
     messenger.showSnackBar(
       SnackBar(
@@ -181,12 +186,14 @@ Future<String?> importSequenceFromJson(
   }
 
   // The user sees what will not run BEFORE anything is uploaded or saved.
-  if (translated.warnings.isNotEmpty) {
-    final confirmed = await _confirmWarnings(
-      context,
-      name,
-      translated.warnings,
-    );
+  final warnings = [...translated.warnings];
+  if (warnings.any((w) => w.what == NinaWarning.safetyLoop) &&
+      await _rigRunsSafetyLoops(ref)) {
+    warnings.removeWhere((w) => w.what == NinaWarning.safetyLoop);
+  }
+  if (warnings.isNotEmpty) {
+    if (!context.mounted) return null;
+    final confirmed = await _confirmWarnings(context, name, warnings);
     if (!confirmed) return null;
   }
 
@@ -257,12 +264,24 @@ Future<String?> importSequenceFromJson(
   return id;
 }
 
+/// Whether the rig runs a loop on the safety monitor. No rig, and one that
+/// gives no answer, count as an older one, which does not.
+Future<bool> _rigRunsSafetyLoops(WidgetRef ref) async {
+  final server = ref.read(activeServerProvider);
+  if (server == null) return false;
+  try {
+    return (await ref.read(newRigInfoProvider)(server)).safetyLoops;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Lists [warnings] and asks whether to import anyway. Dismissing the dialog is
 /// a cancel.
 Future<bool> _confirmWarnings(
   BuildContext context,
   String name,
-  List<String> warnings,
+  List<NinaImportWarning> warnings,
 ) async {
   final l10n = context.l10n;
   final confirmed = await showDialog<bool>(
@@ -281,7 +300,7 @@ Future<bool> _confirmWarnings(
                 Padding(
                   padding: const EdgeInsets.only(top: 12),
                   child: Text(
-                    w,
+                    ninaWarningText(l10n, w),
                     style: const TextStyle(color: AraColors.textSecondary),
                   ),
                 ),

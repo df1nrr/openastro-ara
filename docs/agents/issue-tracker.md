@@ -20,7 +20,7 @@ File issues only into the user's own repo. Never file into `mattpocock/skills` (
 
 ## Labels every issue carries
 
-Every open issue carries one label from each of three groups. The `Issue labels` workflow (`.github/workflows/issue-labels.yml`, `scripts/check-issue-labels.py`) runs when an issue is opened, reopened, labelled or unlabelled. While a group is missing it keeps **one** comment on the issue naming the missing groups, and deletes the comment once all three are set. It never adds a label or closes an issue. Issues opened by a bot, or labelled `dependencies` or `github_actions`, are exempt.
+Every open issue carries one label from each of three groups. The `Issue labels` workflow (`.github/workflows/issue-labels.yml`, `scripts/check-issue-labels.py`) runs when an issue is opened, reopened, labelled or unlabelled. While a group is missing it keeps **one** comment on the issue naming the missing groups, and deletes the comment once all three are set. It never sets these three groups or closes an issue. Issues opened by a bot, or labelled `dependencies` or `github_actions`, are exempt.
 
 - **Type**: `bug`, `enhancement`, `documentation` or `question`.
 - **Priority**: `P1` (show-stopper: blocks the next release or breaks a real install or night), `P2` (important: correctness or safety before people rely on it), `P3` (should do: product completeness), `P4` (nice to have), `P5` (parked: needs a maintainer decision, or speculative), `P6` (deferred until the end).
@@ -31,7 +31,19 @@ Every open issue carries one label from each of three groups. The `Issue labels`
   - `L`: 3M to 8M tokens. Several subsystems, rig or review loops.
   - `XL`: over 8M tokens. Epic-sized; split it.
 
-When you file an issue, set all three groups. Triage state labels (`needs-triage`, `ready-for-agent`, ...) are separate; see `triage-labels.md`.
+When you file an issue, set all three groups. Triage state labels (`needs-triage`, `ready-for-agent`, ...) are separate: set the state too when the issue is already briefed, or the same workflow adds `needs-triage`. See `triage-labels.md`.
+
+## Stale issues
+
+The `Stale` workflow (`.github/workflows/stale.yml`, `scripts/stale-issues.py`) runs every day (04:47 UTC).
+
+- An open issue with no activity for 30 days gets the `stale` label and one comment. The comment names the reporter and gives the date the issue will be closed. If there is still no activity on that date, 30 days later, it is closed as not planned.
+- Activity is any event on the issue (a comment, an edit, a label change, an assignment, a reopen), and also a mention in a pull request or in another issue. An open pull request that mentions the issue keeps it active for as long as that pull request itself moves.
+- Any activity after the mark removes the label and starts the count again.
+- Issues labelled `P1`, `P2`, `P5`, `testing` or `safe-to-review` are never marked and never closed. `P5` is parked until a maintainer decides, so it has no activity by design. `P3`, `P4` and `P6` are not exempt. The script also exempts AlpacaBridge's `on hold`, a label this repo does not have.
+- It changes at most 30 issues in one run. A failed read of GitHub fails the run before anything is changed.
+
+A run by hand is a dry run unless you clear its `dry-run` box. To see locally what it would do: `GH_REPO=open-astro/openastro-ara python3 scripts/stale-issues.py --dry-run`.
 
 ## Milestones
 
@@ -39,9 +51,9 @@ A release has one open milestone at a time, named for the next tag: `vX.Y.Z-beta
 
 Rules:
 
-- A regression found in a beta goes on the open milestone. Its fix PR targets `stable/X.Y` only when the defect is new since the previous stable release (the admission test in `docs/RELEASES.md`; for 1.0 every defect qualifies); otherwise it targets `master` and the issue leaves the milestone.
+- A regression found in a beta goes on the open milestone. Its fix PR targets `stable/X.Y` only when the defect is new since the previous stable release (the admission test in `docs/RELEASES.md`; for 0.9, the first release line, every defect qualifies); otherwise it targets `master` and the issue leaves the milestone.
 - Do not put feature work on a release milestone. Features ship from `master` in the next minor.
-- Add an issue with `gh issue edit <n> -R open-astro/openastro-ara --milestone "v1.0.0-beta.1"`. List what is left with `gh issue list -R open-astro/openastro-ara --milestone "v1.0.0-beta.1" --state open`.
+- Add an issue with `gh issue edit <n> -R open-astro/openastro-ara --milestone "vX.Y.Z-beta.N"`. List what is left with `gh issue list -R open-astro/openastro-ara --milestone "vX.Y.Z-beta.N" --state open`.
 - A PR merged into `stable/**` does not close its issues through GitHub; `.github/workflows/close-linked-issues.yml` closes the ones it names with `Closes`, `Fixes` or `Resolves`.
 
 ## Pull requests as a triage surface

@@ -16,8 +16,8 @@ using Newtonsoft.Json;
 using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Utility;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Profile.Interfaces;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.Container;
 using OpenAstroAra.Sequencer.Interfaces;
 using OpenAstroAra.Sequencer.SequenceItem;
@@ -40,7 +40,7 @@ namespace OpenAstroAra.Sequencer.Trigger.Autofocus {
     /// luminance.
     ///
     /// Headless re-port of NINA's AutofocusAfterFilterChange: the wheel state comes from
-    /// <see cref="IFilterWheelMediator"/>, the last-autofocus filter from the
+    /// <see cref="IFilterWheelRole"/>, the last-autofocus filter from the
     /// <see cref="IImageHistory"/> seam (unless the profile designates a dedicated autofocus
     /// filter, in which case the locally-tracked filter stands), and the runner content
     /// deserializes from the plan JSON.
@@ -48,21 +48,23 @@ namespace OpenAstroAra.Sequencer.Trigger.Autofocus {
     [JsonObject(MemberSerialization.OptIn)]
     public class AutofocusAfterFilterChange : SequenceTrigger, IValidatable {
 
-        public AutofocusAfterFilterChange(IFilterWheelMediator? filterWheelMediator = null, IImageHistory? history = null, IProfileService? profileService = null, IAutofocusConditionGate? conditionGate = null) : base() {
-            this.filterWheelMediator = filterWheelMediator;
+        public AutofocusAfterFilterChange(IFilterWheelRole? filterWheel = null, IImageHistory? history = null, IProfileService? profileService = null, IAutofocusConditionGate? conditionGate = null) : base() {
+            this.filterWheel = filterWheel;
             this.history = history;
             this.profileService = profileService;
             this.conditionGate = conditionGate;
+            owed = new OwedAutofocus(history);
         }
 
-        private AutofocusAfterFilterChange(AutofocusAfterFilterChange cloneMe) : this(cloneMe.filterWheelMediator, cloneMe.history, cloneMe.profileService, cloneMe.conditionGate) {
+        private AutofocusAfterFilterChange(AutofocusAfterFilterChange cloneMe) : this(cloneMe.filterWheel, cloneMe.history, cloneMe.profileService, cloneMe.conditionGate) {
             CopyMetaData(cloneMe);
         }
 
-        private readonly IFilterWheelMediator? filterWheelMediator;
+        private readonly IFilterWheelRole? filterWheel;
         private readonly IImageHistory? history;
         private readonly IProfileService? profileService;
         private readonly IAutofocusConditionGate? conditionGate;
+        private readonly OwedAutofocus owed;
 
         public override object Clone() {
             return new AutofocusAfterFilterChange(this) {
@@ -100,11 +102,18 @@ namespace OpenAstroAra.Sequencer.Trigger.Autofocus {
         }
 
         public override void Initialize() {
-            LastAutoFocusFilter = filterWheelMediator?.GetInfo()?.SelectedFilter?.Name;
+            owed.Clear();
+            LastAutoFocusFilter = filterWheel?.GetReading().Filter?.Name;
         }
 
         public override void SequenceBlockInitialize() {
-            LastAutoFocusFilter = filterWheelMediator?.GetInfo()?.SelectedFilter?.Name;
+            owed.ClearIfFocusedSince();
+            if (owed.IsOwed) {
+                // An outer loop restarts the block for every pass: anchoring on the new filter here
+                // would forget the focus it still needs.
+                return;
+            }
+            LastAutoFocusFilter = filterWheel?.GetReading().Filter?.Name;
         }
 
         public override bool ShouldTrigger(ISequenceItem? previousItem, ISequenceItem? nextItem) {
@@ -122,7 +131,7 @@ namespace OpenAstroAra.Sequencer.Trigger.Autofocus {
                 }
             }
 
-            var currentFilter = filterWheelMediator?.GetInfo()?.SelectedFilter?.Name;
+            var currentFilter = filterWheel?.GetReading().Filter?.Name;
             if (currentFilter == null) {
                 // No wheel, or a wheel transiently reporting no selected filter (mid-move /
                 // reconnect blip): there is no filter to focus FOR, so firing would waste an
@@ -136,8 +145,10 @@ namespace OpenAstroAra.Sequencer.Trigger.Autofocus {
                 return false;
             }
             if (LastAutoFocusFilter == currentFilter) {
+                owed.Clear();
                 return false;
             }
+            owed.Owe();
 
             // The reference moves only when the trigger actually fires: a meridian-flip or
             // §59.9 conditions veto must leave it pointing at the OLD filter, or the
@@ -154,6 +165,7 @@ namespace OpenAstroAra.Sequencer.Trigger.Autofocus {
                 return false;
             }
             LastAutoFocusFilter = currentFilter;
+            owed.Clear();
             return true;
         }
 
@@ -165,7 +177,7 @@ namespace OpenAstroAra.Sequencer.Trigger.Autofocus {
             var i = new List<string>();
             // Only the equipment this trigger READS — without a wheel there is no filter change
             // to observe. Camera/focuser readiness is RunAutofocus's concern at execution.
-            if (filterWheelMediator?.GetInfo()?.Connected != true) {
+            if (filterWheel?.GetReading().Connected != true) {
                 i.Add(Loc.Instance["LblFilterWheelNotConnected"]);
             }
             Issues = i;

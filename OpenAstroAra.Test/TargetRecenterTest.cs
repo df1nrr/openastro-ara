@@ -35,8 +35,8 @@ namespace OpenAstroAra.Test {
 
         private static Mock<ICenteringService> Centering(Func<CancellationToken, Task<PlateSolveResult>> behaviour) {
             var centering = new Mock<ICenteringService>();
-            centering.Setup(c => c.CenterOnTarget(It.IsAny<Coordinates>(), It.IsAny<IProgress<PlateSolveProgress>?>(), It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()))
-                .Returns((Coordinates _, IProgress<PlateSolveProgress>? _, IProgress<ApplicationStatus>? _, CancellationToken ct) => behaviour(ct));
+            centering.Setup(c => c.CenterOnTarget(It.IsAny<Coordinates>(), It.IsAny<CenterOptions>(), It.IsAny<IProgress<PlateSolveProgress>?>(), It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()))
+                .Returns((Coordinates _, CenterOptions _, IProgress<PlateSolveProgress>? _, IProgress<ApplicationStatus>? _, CancellationToken ct) => behaviour(ct));
             return centering;
         }
 
@@ -53,6 +53,24 @@ namespace OpenAstroAra.Test {
             var recenter = new TargetRecenter(() => centering.Object);
             var result = await recenter.RecenterAsync(Target, TimeSpan.FromSeconds(5), CancellationToken.None);
             Assert.That(result.Outcome, Is.EqualTo(TargetRecenterOutcome.Recentered));
+        }
+
+        // #2344 — its go-to turned tracking on, and a run that stays paused after it is not started or resumed.
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task The_end_of_a_re_center_for_a_waiting_run_is_told_to_the_sequencer(bool solved) {
+            var run = Guid.NewGuid();
+            var sequencer = new Mock<ISequencerService>();
+            sequencer.Setup(s => s.GetActiveTargetCoordinatesAsync(run, It.IsAny<CancellationToken>())).ReturnsAsync(Target);
+            var centering = Centering(_ => {
+                sequencer.Verify(s => s.NoteRecenterEnded(), Times.Never);
+                return solved ? Task.FromResult(new PlateSolveResult()) : throw new InvalidOperationException("no stars");
+            });
+
+            var result = await new TargetRecenter(() => centering.Object).RecenterActiveTargetAsync(sequencer.Object, [run], TimeSpan.FromSeconds(5), CancellationToken.None);
+
+            Assert.That(result.Outcome, Is.EqualTo(solved ? TargetRecenterOutcome.Recentered : TargetRecenterOutcome.Failed));
+            sequencer.Verify(s => s.NoteRecenterEnded(), Times.Once);
         }
 
         [Test]
@@ -97,6 +115,44 @@ namespace OpenAstroAra.Test {
             Assert.That((await new TargetRecenter(() => throwing.Object).RecenterAsync(Target, TimeSpan.FromSeconds(5), CancellationToken.None)).Outcome, Is.EqualTo(TargetRecenterOutcome.Failed));
         }
 
+        // #2067 — a mount that was stopped is not a re-center that failed: a caller goes on after that one.
+        [TestCase(MountStopReasons.UserRequest, true)]
+        [TestCase(MountStopReasons.PadStop, true)]
+        [TestCase(MountStopReasons.SafetyPark, false)]
+        public async Task A_stopped_mount_is_an_outcome_of_its_own_that_says_who_stopped_it(string reason, bool byPerson) {
+            var (mount, stop) = StoppableMount();
+            var solving = Centering(async ct => { stop(reason); await Task.Delay(TimeSpan.FromSeconds(30), ct); return new PlateSolveResult(); });
+            var dropped = Centering(_ => { stop(reason); throw new MountStoppedException(); });
+            var solved = Centering(_ => { stop(reason); return Task.FromResult(new PlateSolveResult()); });
+            foreach (var centering in new[] { solving, dropped, solved }) {
+                var result = await new TargetRecenter(() => centering.Object, mount: () => mount).RecenterAsync(Target, TimeSpan.FromSeconds(20), CancellationToken.None);
+                Assert.That((result.Outcome, result.StoppedByPerson), Is.EqualTo((TargetRecenterOutcome.MountStopped, byPerson)));
+            }
+        }
+
+        [Test]
+        public async Task A_stop_before_the_re_center_began_holds_it_when_the_caller_had_decided_earlier() {
+            var (mount, stop) = StoppableMount();
+            var centering = Centering(_ => Task.FromResult(new PlateSolveResult()));
+            var recenter = new TargetRecenter(() => centering.Object, mount: () => mount);
+            var decided = mount.AbortEpoch;
+            stop(MountStopReasons.UserRequest);
+
+            Assert.That((await recenter.RecenterAsync(Target, TimeSpan.FromSeconds(5), CancellationToken.None, decided)).Outcome, Is.EqualTo(TargetRecenterOutcome.MountStopped));
+            centering.VerifyNoOtherCalls();
+            Assert.That((await recenter.RecenterAsync(Target, TimeSpan.FromSeconds(5), CancellationToken.None)).Outcome, Is.EqualTo(TargetRecenterOutcome.Recentered),
+                "asked for after the stop");
+        }
+
+        /// <summary>A mount that only counts its stops.</summary>
+        internal static (IMountMotionControl Mount, Action<string> Stop) StoppableMount() {
+            var stops = new List<string>();
+            var mount = new Mock<IMountMotionControl>();
+            mount.SetupGet(m => m.AbortEpoch).Returns(() => { lock (stops) { return stops.Count; } });
+            mount.Setup(m => m.AbortReasonsSince(It.IsAny<long>())).Returns((long since) => { lock (stops) { return stops.GetRange((int)since, stops.Count - (int)since); } });
+            return (mount.Object, reason => { lock (stops) { stops.Add(reason); } });
+        }
+
         [Test]
         public async Task The_first_run_with_a_coordinate_target_is_the_one_centered() {
             var centering = Centering(_ => Task.FromResult(new PlateSolveResult()));
@@ -110,7 +166,7 @@ namespace OpenAstroAra.Test {
             var result = await recenter.RecenterActiveTargetAsync(sequencer.Object, new List<Guid> { none, withTarget }, TimeSpan.FromSeconds(5), CancellationToken.None);
 
             Assert.That(result.Outcome, Is.EqualTo(TargetRecenterOutcome.Recentered));
-            centering.Verify(c => c.CenterOnTarget(It.Is<Coordinates>(x => x.RADegrees == Target.RADegrees), It.IsAny<IProgress<PlateSolveProgress>?>(), It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()), Times.Once);
+            centering.Verify(c => c.CenterOnTarget(It.Is<Coordinates>(x => x.RADegrees == Target.RADegrees), It.IsAny<CenterOptions>(), It.IsAny<IProgress<PlateSolveProgress>?>(), It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()), Times.Once);
 
             Assert.That((await recenter.RecenterActiveTargetAsync(sequencer.Object, new List<Guid> { none }, TimeSpan.FromSeconds(5), CancellationToken.None)).Outcome,
                 Is.EqualTo(TargetRecenterOutcome.NotAttempted), "a plan without a coordinate target has nothing to center on");

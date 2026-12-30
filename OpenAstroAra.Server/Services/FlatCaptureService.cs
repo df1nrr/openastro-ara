@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Equipment.Model;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem.FlatDevice;
 using OpenAstroAra.Server.Contracts;
 using System;
@@ -33,7 +34,7 @@ namespace OpenAstroAra.Server.Services;
 /// and panel brightness that put the frame at the target level (<see cref="FlatExposureSolver"/>;
 /// probes are instrument readings at the flats' own gain, never persisted), remember the answer
 /// for the next set of this filter, then capture the requested saved FLAT frames through the real
-/// <see cref="IImagingMediator"/> pipeline (§72 FITS + catalog row, same as TakeExposure). The panel
+/// <see cref="IImagingRole"/> pipeline (§72 FITS + catalog row, same as TakeExposure). The panel
 /// light is restored off on every exit path; the cover stays closed over the optics.
 /// </summary>
 public sealed partial class FlatCaptureService : IFlatCaptureExecutor {
@@ -52,11 +53,11 @@ public sealed partial class FlatCaptureService : IFlatCaptureExecutor {
 
     private readonly ILogger<FlatCaptureService> _logger;
     private readonly IAnalysisFrameSource? _frames;
-    private readonly IImagingMediator? _imaging;
+    private readonly IImagingRole? _imaging;
     private readonly IFlatDeviceService? _flatDevice;
     private readonly IFlatTrainingStore? _training;
     // The filter in the light path keys the remembered solution (SwitchFilter ran before this set).
-    private readonly Func<IFilterWheelMediator?>? _filterWheel;
+    private readonly Func<IFilterWheelPort?>? _filterWheel;
 
     // Test seam: the panel-on poll sleeps through this (tests assert without real waits).
     internal Func<TimeSpan, CancellationToken, Task> Delay { get; set; } = Task.Delay;
@@ -64,10 +65,10 @@ public sealed partial class FlatCaptureService : IFlatCaptureExecutor {
     public FlatCaptureService(
         ILogger<FlatCaptureService>? logger = null,
         IAnalysisFrameSource? frames = null,
-        IImagingMediator? imaging = null,
+        IImagingRole? imaging = null,
         IFlatDeviceService? flatDevice = null,
         IFlatTrainingStore? training = null,
-        Func<IFilterWheelMediator?>? filterWheel = null) {
+        Func<IFilterWheelPort?>? filterWheel = null) {
         _logger = logger ?? NullLogger<FlatCaptureService>.Instance;
         _frames = frames;
         _imaging = imaging;
@@ -139,7 +140,7 @@ public sealed partial class FlatCaptureService : IFlatCaptureExecutor {
                     Offset = request.Offset,
                     Night = request.Night,
                 };
-                _ = await _imaging.CaptureImage(sequence, token, progress, request.TargetName ?? "Flats").ConfigureAwait(false);
+                await _imaging.CaptureImage(sequence, token, progress, request.TargetName ?? "Flats").ConfigureAwait(false);
                 request.Tally?.Add();
                 progress?.Report(new ApplicationStatus {
                     Status = $"Flat {n}/{request.FrameCount} at {exposure:0.###}s",
@@ -207,10 +208,7 @@ public sealed partial class FlatCaptureService : IFlatCaptureExecutor {
         return await FlatExposureSolver.SolveAsync(limits, start, maxBrightness > 0 ? startBrightness : null, Probe, token).ConfigureAwait(false);
     }
 
-    private string InstalledFilter() {
-        var info = _filterWheel?.Invoke()?.GetInfo();
-        return info is { Connected: true, IsMoving: false } ? info.SelectedFilter?.Name ?? "" : "";
-    }
+    private string InstalledFilter() => _filterWheel?.Invoke()?.GetInstalledFilter() ?? "";
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The remembered solution only seeds the first probe; a catalog fault must degrade to solving from scratch, never fail the flat set. Logged.")]
@@ -472,7 +470,7 @@ public sealed partial class FlatCaptureService : IFlatCaptureExecutor {
                     Offset = request.Offset,
                     Night = request.Night,
                 };
-                _ = await _imaging.CaptureImage(sequence, token, progress, request.TargetName ?? "Sky flats").ConfigureAwait(false);
+                await _imaging.CaptureImage(sequence, token, progress, request.TargetName ?? "Sky flats").ConfigureAwait(false);
                 request.Tally?.Add();
                 progress?.Report(new ApplicationStatus {
                     Status = $"Sky flat {n}/{request.FrameCount} at {exposure:0.###}s",

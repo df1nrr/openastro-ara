@@ -54,6 +54,15 @@ class CiRunTimeTest(unittest.TestCase):
         for old in ("unicode", "zizmor"):
             self.assertNotIn(f"\n  {old}:\n", self.text, f"the {old} job still takes its own runner")
 
+    def test_the_deb_is_built_from_the_cached_sky_catalogs(self):
+        server = steps(job(self.text, "server-build"))
+        self.assertLess(list(server).index("Cache sky catalogs"), list(server).index("Build .deb (arm64)"))
+        cache = server["Cache sky catalogs"]
+        self.assertIn("uses: actions/cache@", cache)
+        self.assertIn("hashFiles('packaging/seed-manifest.tsv')", cache)
+        folder = re.search(r"path: ~/(\S+)\n", cache)[1]
+        self.assertIn(f'export SEED_CACHE_DIR="$HOME/{folder}"\n', server["Build .deb (arm64)"])
+
     def test_the_test_shards_run_every_test_file_once(self):
         for job_id in ("client-test-shard", "client-test-desktop-shard"):
             with self.subTest(job=job_id):
@@ -216,6 +225,76 @@ class CiRunTimeTest(unittest.TestCase):
             " && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.client != 'false' }}\n",
             block,
         )
+
+    def test_the_linux_leg_checks_the_release_bundle_before_the_smoke_build_replaces_it(self):
+        # Both builds write to the same folder (#1202).
+        leg = steps(job(self.text, "client-build"))
+        names = list(leg)
+        smoke = names.index("flutter build (Linux smoke bundle)")
+        gates = ("Linux bundle needs no libjvm and glibc 2.39 or older", "Linux release bundle has no smoke start")
+        for gate in gates:
+            self.assertLess(names.index(gate), smoke, gate)
+        # The packages hold the bundle that passed, and not the smoke build (#1203).
+        packages = names.index("Linux packages and tarball")
+        self.assertLess(max(map(names.index, gates)), packages)
+        self.assertLess(packages, smoke)
+        self.assertIn("--dart-define=ARA_SMOKE=true)\n", leg[names[smoke]])
+        self.assertNotIn("ARA_SMOKE", leg["flutter build (release)"])
+        self.assertIn("check-linux-smoke.py no-start ", leg["Linux release bundle has no smoke start"])
+
+    def test_the_windows_legs_make_and_try_an_installer_for_each_kind_of_computer(self):
+        # #2398. Flutter builds only for the computer it runs on, so ARM64 has a runner of its own.
+        block = job(self.text, "client-build")
+        for runner, target in (("windows-latest", "windows"), ("windows-11-arm", "windows-arm64")):
+            self.assertIn(f"          - os: {runner}\n            target: {target}\n", block)
+        leg = steps(block)
+        names = list(leg)
+        made, tried = "Windows installer", "Windows installer installs, and the app stays up"
+        self.assertLess(names.index("flutter build (release)"), names.index(made))
+        self.assertLess(names.index(made), names.index(tried))
+        for name, script in ((made, "build.ps1"), (tried, "try.ps1")):
+            self.assertIn("if: startsWith(matrix.target, 'windows')\n", leg[name])
+            self.assertIn(f"run: packaging\\client\\windows\\{script} ", leg[name])
+
+    def test_the_linux_leg_smokes_every_distro_and_fails_if_one_does(self):
+        leg = steps(job(self.text, "client-build"))
+        step = leg["Linux packages install, and the app draws the sky, in a clean container"]
+        self.assertIn('/bundle "$RUNNER_TEMP/linux-packages"\n', leg["Linux packages and tarball"])
+        # Nobody can download them: they are tried and then gone.
+        self.assertNotIn("upload-artifact", job(self.text, "client-build"))
+        self.assertIn("if: matrix.target == 'linux'\n", step)
+        self.assertIn('scripts/linux-smoke-all.sh client/openastroara_client/build/linux/x64/release/bundle "$RUNNER_TEMP/linux-packages"\n', step)
+        script = (REPO_ROOT / "scripts" / "linux-smoke-all.sh").read_text()
+        table = re.search(r"^distros='\n((?:\S.*\n)+)'$", script, re.M)[1]
+        rows = table.splitlines()
+        self.assertEqual([r.split()[0] for r in rows], ["debian", "fedora", "arch"])
+        self.assertIn("debian ubuntu:24.04", rows)
+        for row in rows:
+            self.assertRegex(row, r"^(debian ubuntu:\d+\.\d+|fedora fedora:\d+|arch archlinux:base-\d{8}\.\d[\d.]*)$", "an image with a moving tag")
+        for distros, passes in (("good a:1\ngood b:2\n", True), ("bad a:1\ngood b:2\n", False)):
+            with self.subTest(distros=distros), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "scripts").mkdir()
+                (root / "scripts" / "linux-smoke-all.sh").write_text(script.replace(table, distros))
+                smoke = root / "scripts" / "linux-smoke.sh"
+                # Reads its input too, as a container could: the rows after it must still come.
+                # Each waits for the other one to start: one after the other would never end.
+                smoke.write_text(
+                    '#!/bin/sh\ncat >/dev/null\ntouch "on-$2"\nfor _ in $(seq 100); do\n'
+                    '  [ "$(ls | grep -c "^on-")" = 2 ] && break\n  sleep 0.1\ndone\n'
+                    '[ "$(ls | grep -c "^on-")" = 2 ] && [ "$3 $4" = "the-bundle the-packages" ] && echo "smoked $1 $2"\n[ "$1" != bad ]\n'
+                )
+                smoke.chmod(0o755)
+                run = subprocess.run(
+                    ["bash", "scripts/linux-smoke-all.sh", "the-bundle", "the-packages"],
+                    cwd=root,
+                    env={"PATH": "/usr/bin:/bin", "TMPDIR": tmp},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(run.returncode == 0, passes, run.stderr)
+                self.assertEqual(run.stdout.count("smoked "), 2)
+                self.assertEqual("::error::The Linux app did not pass on a:1" in run.stdout, not passes)
 
     def test_the_astap_build_is_skipped_on_a_cache_hit(self):
         server = steps(job(self.text, "server-build"))

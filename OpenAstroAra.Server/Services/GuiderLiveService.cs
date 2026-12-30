@@ -123,7 +123,7 @@ public sealed partial class GuiderLiveService : IGuiderLiveService {
             : default;
         return new GuiderLiveDto(
             Connected: true,
-            AppState: state,
+            AppState: state is null or "Stopped" && _guider.LiveViewStarting ? "Looping" : state,
             FrameWidth: size?.Width,
             FrameHeight: size?.Height,
             LockX: lockPos is null ? null : Math.Round(lockPos.X, 2),
@@ -133,7 +133,8 @@ public sealed partial class GuiderLiveService : IGuiderLiveService {
             StarMass: mass,
             MultiStarEnabled: multi,
             Stars: stars,
-            HasFrame: state is not null && state != "Stopped");
+            HasFrame: state is not null && state != "Stopped",
+            LiveViewWaits: _guider.LiveViewWaits);
     }
 
     /// <summary>How long the frame fetch may take before the picture is skipped this poll — the same
@@ -161,44 +162,11 @@ public sealed partial class GuiderLiveService : IGuiderLiveService {
         }
     }
 
-    // The live view's custody claim (ADR 0016): custody only, no guider lease — the loop is the guider's own
-    // state, which Guiding turns into guiding without a stop. Guarded by _claimGate.
-    private GuideCameraCustody.Claim? _claim;
-    private readonly object _claimGate = new();
-
     /// <summary>Start looping. Refused while the Guider guides, calibrates, is paused or has lost the star; a
     /// newer request takes the camera from guide focus or polar alignment first.</summary>
-    public async Task LoopAsync(CancellationToken ct) {
-        var guider = _guider.RequireConnectedGuider();
-        // A setup activity taking the camera ends the loop; Guiding takes over from it without a stop.
-        var claim = await _guider.Custody.TakeAsync(CameraUse.LiveView, _guider,
-            by => by == CameraUse.Guiding ? Task.CompletedTask : StopLoopAsync(), ct).ConfigureAwait(false);
-        lock (_claimGate) {
-            _claim = claim;
-        }
-        try {
-            await guider.LoopAsync(ct).ConfigureAwait(false);
-        } catch {
-            await ReleaseClaimAsync().ConfigureAwait(false);
-            throw;
-        }
-    }
+    public Task LoopAsync(CancellationToken ct) => _guider.LoopLiveViewAsync(ct);
 
-    public async Task StopAsync(CancellationToken ct) {
-        await _guider.RequireConnectedGuider().StopCaptureAsync(ct).ConfigureAwait(false);
-        await ReleaseClaimAsync().ConfigureAwait(false);
-    }
-
-    private Task StopLoopAsync() => _guider.RequireConnectedGuider().StopCaptureAsync(CancellationToken.None);
-
-    private Task ReleaseClaimAsync() {
-        GuideCameraCustody.Claim? claim;
-        lock (_claimGate) {
-            claim = _claim;
-            _claim = null;
-        }
-        return claim?.ReleaseAsync() ?? Task.CompletedTask;
-    }
+    public Task StopAsync(CancellationToken ct) => _guider.StopLiveViewAsync(ct);
 
     /// <summary>Lock on the star nearest (x, y). Refused as out of range (400) when the position is
     /// negative or not finite, or — once the guider reports its frame size — outside the frame; with no
@@ -253,7 +221,11 @@ public sealed partial class GuiderLiveService : IGuiderLiveService {
         return new GuiderCalibrationViewDto(true, runState, stepDtos, error, dto, verdict, reason);
     }
 
-    public Task ClearCalibrationAsync(CancellationToken ct) => _guider.RequireConnectedGuider().ClearCalibrationAsync(ct);
+    public Task ClearCalibrationAsync(CancellationToken ct) {
+        var guider = _guider.RequireConnectedGuider();
+        _guider.ForgetMeasuredCalibration();
+        return guider.ClearCalibrationAsync(ct);
+    }
 
     public async Task<GuiderHistoryDto> GetHistoryAsync(int maxPoints, CancellationToken ct) {
         var guider = _guider.ConnectedGuiderOrNull();
@@ -412,21 +384,38 @@ public sealed partial class GuiderLiveService : IGuiderLiveService {
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Best-effort profile write-back after a guider Apply that already succeeded; OperationCanceledException is rethrown.")]
     public async Task<IReadOnlyList<string>> ApplyGuidingAssistantAsync(IReadOnlyList<string> which, CancellationToken ct) {
+        ArgumentNullException.ThrowIfNull(which);
         var guider = _guider.RequireConnectedGuider();
-        var applied = await guider.ApplyGuidingAssistantAsync(which, ct).ConfigureAwait(false);
-        if (applied.Count == 0) {
-            return applied;
+        // Ara's own suggestion beside the guider's (2026-12-18): with a one-way Dec guide mode, dither in RA only.
+        var raOnlyDither = which.Contains(DitherRaOnlySuggestion, StringComparer.Ordinal);
+        var forGuider = which.Where(w => !string.Equals(w, DitherRaOnlySuggestion, StringComparison.Ordinal)).ToList();
+        if (forGuider.Count == 0 && !raOnlyDither) {
+            throw new ArgumentOutOfRangeException(nameof(which), "choose at least one recommendation to apply");
         }
-        try {
-            var values = await guider.ReadGuidingAssistantAppliedAsync(applied, ct).ConfigureAwait(false);
-            _guider.RecordGuidingAssistantApplied(values);
-        } catch (OperationCanceledException) {
-            throw;
-        } catch (Exception ex) {
-            LogAssistantWriteBackFailed(ex);
+        var applied = forGuider.Count == 0
+            ? new List<string>()
+            : new List<string>(await guider.ApplyGuidingAssistantAsync(forGuider, ct).ConfigureAwait(false));
+        if (applied.Count > 0) {
+            try {
+                var values = await guider.ReadGuidingAssistantAppliedAsync(applied, ct).ConfigureAwait(false);
+                _guider.RecordGuidingAssistantApplied(values);
+            } catch (OperationCanceledException) {
+                throw;
+            } catch (Exception ex) {
+                LogAssistantWriteBackFailed(ex);
+            }
+        }
+        if (raOnlyDither) {
+            await guider.SetDitherRaOnlyAsync(true, ct).ConfigureAwait(false);
+            _guider.RecordDitherRaOnly();
+            applied.Add(DitherRaOnlySuggestion);
         }
         return applied;
     }
+
+    /// <summary>The apply name of Ara's own suggestion: dither in RA only, offered when the assistant suggests a
+    /// one-way Dec guide mode (North or South). It is not the guider's: Ara sets it and keeps it in the profile.</summary>
+    public const string DitherRaOnlySuggestion = "dither_ra_only";
 
     /// <summary>PHD2's own default search region, used when the guider did not answer with one.</summary>
     private const int DefaultSearchRegionPx = 15;

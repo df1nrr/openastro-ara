@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/server.dart';
@@ -10,6 +10,8 @@ import 'package:openastroara/services/server_api.dart';
 import 'package:openastroara/state/launch_gate_state.dart';
 import 'package:openastroara/state/saved_server_state.dart';
 import 'package:openastroara/state/server_state.dart';
+
+import '../../helpers/no_update.dart';
 
 const _session = AraServer(hostname: '192.0.2.24', port: 5555, mdnsName: 'Backyard rig');
 const _club = AraServer(hostname: '192.0.2.61', port: 5555, mdnsName: 'Club observatory');
@@ -51,6 +53,7 @@ Future<(ProviderContainer, _Saved, List<AraServer>)> _card(WidgetTester tester,
   final asked = <AraServer>[];
   var scans = 0;
   final container = ProviderContainer(overrides: [
+    ...noUpdate().cast(),
     savedServersProvider.overrideWith(() => saves),
     // [foundOnce]: those rigs answer the first scan only, then leave the network.
     discoveredServersProvider.overrideWith((ref) => Stream.fromIterable(scans++ == 0 ? [...found, ...foundOnce] : found)),

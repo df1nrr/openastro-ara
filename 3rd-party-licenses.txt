@@ -49,7 +49,7 @@ here so this file's --check gate flags any drift):
     from SOFA under license; ARA does NOT itself constitute software provided
     by and/or endorsed by SOFA; and no ARA routine uses the "iau"/"sofa" name
     prefix. Unmodified upstream release, compiled into liberfa on every build.
-  * SuperNOVAS — v1.8.0, git submodule third_party/supernovas,
+  * SuperNOVAS — v1.9.0-rc1, git submodule third_party/supernovas,
     https://github.com/Smithsonian/SuperNOVAS. Smithsonian Astrophysical
     Observatory's maintained fork of USNO NOVAS C 3.1. PUBLIC DOMAIN (The
     Unlicense). Compiled unmodified into libsupernovas with its legacy JPL
@@ -67,6 +67,12 @@ here so this file's --check gate flags any drift):
     scripts/update-dut1-table.py). Work of the U.S. Government — "Approved for
     public release: distribution unlimited". Cited as a courtesy to IERS/USNO.
     https://datacenter.iers.org/
+  * JPL Planetary Ephemeris DE421/LE421 — NASA Jet Propulsion Laboratory,
+    California Institute of Technology (OpenAstroAra.Astrometry/External/JPLEPH,
+    1899 to 2053, read by SuperNOVAS' legacy JPL reader). Published by JPL for
+    public download with no licence terms stated. Cited as a courtesy to
+    NASA/JPL: Folkner, Williams & Boggs 2009, IPN Progress Report 42-178.
+    https://ssd.jpl.nasa.gov/planets/eph_export.html
 
 Engines and companions installed as SEPARATE packages (openastro-guider,
 alpacabridge, ASTAP) carry their own licenses and are not part of this
@@ -75,16 +81,16 @@ them: the Stellarium Web Engine (AGPL-3.0,
 client/.../assets/stellarium/README.md + the open-astro/stellarium-web-engine
 fork).
 
-License summary (107 packages):
-    MIT: 72 packages
-    Apache-2.0: 19 packages
-    BSD-3-Clause: 12 packages
+License summary (104 packages):
+    MIT: 69 packages
+    Apache-2.0: 17 packages
+    BSD-3-Clause: 14 packages
     Microsoft .NET Library License: 2 packages
     BSD-2-Clause: 1 package
     MIT AND Ms-PL: 1 package
 
 
-SERVER — OpenAstroAra.Server NuGet dependency graph (84 packages, transitive closure)
+SERVER — OpenAstroAra.Server NuGet dependency graph (79 packages, transitive closure)
 =====================================================================================
 
 ------------------------------------------------------------------------
@@ -125,22 +131,6 @@ License:        MIT
 License source: https://licenses.nuget.org/MIT
 
 ------------------------------------------------------------------------
-Package:        Castle.Core 5.2.1
-Authors:        Castle Project Contributors
-Copyright:      Copyright (c) 2004-2025 Castle Project - http://www.castleproject.org/
-License:        Apache-2.0
-License source: https://licenses.nuget.org/Apache-2.0
-Project:        http://www.castleproject.org/
-
-------------------------------------------------------------------------
-Package:        Castle.Core.AsyncInterceptor 2.1.0
-Authors:        James Skimming
-Copyright:      Copyright © 2016-2022 James Skimming
-License:        Apache-2.0
-License source: https://licenses.nuget.org/Apache-2.0
-Project:        https://github.com/JSkimming/Castle.Core.AsyncInterceptor
-
-------------------------------------------------------------------------
 Package:        Common.Logging 3.4.1
 Authors:        Aleksandar Seovic, Mark Pollack, Erich Eichinger, Stephen Bohlen
 License:        Apache-2.0
@@ -179,11 +169,11 @@ License source: https://github.com/lduchosal/ipnetwork/blob/master/LICENSE
 Project:        https://github.com/lduchosal/ipnetwork
 
 ------------------------------------------------------------------------
-Package:        K4os.Compression.LZ4 1.3.8
+Package:        K4os.Compression.LZ4 1.3.10
 Authors:        Milosz Krajewski
 Copyright:      Milosz Krajewski
 License:        MIT
-License source: https://github.com/MiloszKrajewski/K4os.Compression.LZ4/blob/master/LICENSE
+License source: https://licenses.nuget.org/MIT
 Project:        https://github.com/MiloszKrajewski/K4os.Compression.LZ4
 
 ------------------------------------------------------------------------
@@ -203,7 +193,7 @@ License source: https://github.com/richardschneider/net-mdns (README: MIT)
 Project:        https://github.com/richardschneider/net-mdns
 
 ------------------------------------------------------------------------
-Package:        Microsoft.AspNetCore.OpenApi 10.0.15
+Package:        Microsoft.AspNetCore.OpenApi 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -211,7 +201,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://asp.net/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.Data.Sqlite 10.0.15
+Package:        Microsoft.Data.Sqlite 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -219,7 +209,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/dotnet/standard/data/sqlite/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.Data.Sqlite.Core 10.0.15
+Package:        Microsoft.Data.Sqlite.Core 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -227,7 +217,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/dotnet/standard/data/sqlite/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.EntityFrameworkCore 10.0.15
+Package:        Microsoft.EntityFrameworkCore 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -235,7 +225,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/ef/core/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.EntityFrameworkCore.Abstractions 10.0.15
+Package:        Microsoft.EntityFrameworkCore.Abstractions 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -243,7 +233,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/ef/core/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.EntityFrameworkCore.Analyzers 10.0.15
+Package:        Microsoft.EntityFrameworkCore.Analyzers 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -251,7 +241,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/ef/core/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.EntityFrameworkCore.Relational 10.0.15
+Package:        Microsoft.EntityFrameworkCore.Relational 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -259,7 +249,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/ef/core/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.EntityFrameworkCore.Sqlite 10.0.15
+Package:        Microsoft.EntityFrameworkCore.Sqlite 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -267,7 +257,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/ef/core/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.EntityFrameworkCore.Sqlite.Core 10.0.15
+Package:        Microsoft.EntityFrameworkCore.Sqlite.Core 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -275,7 +265,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://docs.microsoft.com/ef/core/
 
 ------------------------------------------------------------------------
-Package:        Microsoft.Extensions.DependencyModel 10.0.15
+Package:        Microsoft.Extensions.DependencyModel 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -297,14 +287,6 @@ Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
 License source: https://licenses.nuget.org/MIT
 Project:        https://github.com/Microsoft/OpenAPI.NET
-
-------------------------------------------------------------------------
-Package:        Namotion.Reflection 3.5.0
-Authors:        Namotion.Reflection
-Copyright:      Copyright © Rico Suter, 2025
-License:        MIT
-License source: https://licenses.nuget.org/MIT
-Project:        https://github.com/RicoSuter/Namotion.Reflection
 
 ------------------------------------------------------------------------
 Package:        NETStandard.Library 1.6.1
@@ -386,23 +368,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://github.com/StephenCleary/Disposables
 
 ------------------------------------------------------------------------
-Package:        NJsonSchema 11.6.2
-Authors:        Rico Suter
-Copyright:      Copyright © Rico Suter, 2025
-License:        MIT
-License source: https://licenses.nuget.org/MIT
-Project:        http://njsonschema.org/
-
-------------------------------------------------------------------------
-Package:        NJsonSchema.Annotations 11.6.2
-Authors:        Rico Suter
-Copyright:      Copyright © Rico Suter, 2025
-License:        MIT
-License source: https://licenses.nuget.org/MIT
-Project:        http://njsonschema.org/
-
-------------------------------------------------------------------------
-Package:        runtime.android-arm.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.android-arm.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -410,7 +376,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.android-arm64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.android-arm64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -418,7 +384,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.android-x64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.android-x64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -426,7 +392,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.android-x86.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.android-x86.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -434,7 +400,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-arm.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-arm.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -442,7 +408,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-arm64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-arm64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -450,7 +416,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-bionic-arm64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-bionic-arm64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -458,7 +424,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-bionic-x64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-bionic-x64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -466,7 +432,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-musl-arm.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-musl-arm.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -474,7 +440,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-musl-arm64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-musl-arm64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -482,7 +448,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-musl-x64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-musl-x64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -490,7 +456,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.linux-x64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.linux-x64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -498,7 +464,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.maccatalyst-arm64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.maccatalyst-arm64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -506,7 +472,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.maccatalyst-x64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.maccatalyst-x64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -514,7 +480,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -522,7 +488,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.osx-arm64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.osx-arm64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -530,7 +496,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        runtime.osx-x64.runtime.native.System.IO.Ports 10.0.15
+Package:        runtime.osx-x64.runtime.native.System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -538,14 +504,14 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        Scalar.AspNetCore 3.0.2
+Package:        Scalar.AspNetCore 3.6.0
 Authors:        Scalar
 License:        MIT
 License source: https://licenses.nuget.org/MIT
 Project:        https://scalar.com/
 
 ------------------------------------------------------------------------
-Package:        Serilog 4.3.0
+Package:        Serilog 4.4.2
 Authors:        Serilog Contributors
 Copyright:      Copyright © Serilog Contributors
 License:        Apache-2.0
@@ -574,11 +540,11 @@ License source: https://licenses.nuget.org/Apache-2.0
 Project:        https://github.com/serilog/serilog-extensions-logging
 
 ------------------------------------------------------------------------
-Package:        Serilog.Formatting.Compact 3.0.0
+Package:        Serilog.Formatting.Compact 3.1.0
 Authors:        Serilog Contributors
 License:        Apache-2.0
 License source: https://licenses.nuget.org/Apache-2.0
-Project:        https://github.com/serilog/serilog-formatting-compact
+Project:        https://github.com/serilog/serilog/tree/main/src/Serilog.Formatting.Compact
 
 ------------------------------------------------------------------------
 Package:        Serilog.Settings.Configuration 10.0.0
@@ -588,11 +554,11 @@ License source: https://licenses.nuget.org/Apache-2.0
 Project:        https://github.com/serilog/serilog-settings-configuration
 
 ------------------------------------------------------------------------
-Package:        Serilog.Sinks.Console 6.1.1
+Package:        Serilog.Sinks.Console 6.1.2
 Authors:        Serilog Contributors
 License:        Apache-2.0
 License source: https://licenses.nuget.org/Apache-2.0
-Project:        https://github.com/serilog/serilog-sinks-console
+Project:        https://github.com/serilog/serilog/tree/main/src/Serilog.Sinks.Console
 
 ------------------------------------------------------------------------
 Package:        Serilog.Sinks.Debug 3.0.0
@@ -602,11 +568,11 @@ License source: https://licenses.nuget.org/Apache-2.0
 Project:        https://github.com/serilog/serilog-sinks-debug
 
 ------------------------------------------------------------------------
-Package:        Serilog.Sinks.File 7.0.0
+Package:        Serilog.Sinks.File 8.0.0
 Authors:        Serilog Contributors
 License:        Apache-2.0
 License source: https://licenses.nuget.org/Apache-2.0
-Project:        https://github.com/serilog/serilog-sinks-file
+Project:        https://github.com/serilog/serilog/tree/main/src/Serilog.Sinks.File
 
 ------------------------------------------------------------------------
 Package:        SimpleBase 1.3.1
@@ -617,7 +583,7 @@ License source: https://github.com/ssg/SimpleBase (README: Apache-2.0)
 Project:        https://github.com/ssg/SimpleBase
 
 ------------------------------------------------------------------------
-Package:        SkiaSharp 4.157.0
+Package:        SkiaSharp 4.159.0
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -625,7 +591,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://go.microsoft.com/fwlink/?linkid=868515
 
 ------------------------------------------------------------------------
-Package:        SkiaSharp.NativeAssets.Linux 4.157.0
+Package:        SkiaSharp.NativeAssets.Linux 4.159.0
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -633,7 +599,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://go.microsoft.com/fwlink/?linkid=868515
 
 ------------------------------------------------------------------------
-Package:        SkiaSharp.NativeAssets.macOS 4.157.0
+Package:        SkiaSharp.NativeAssets.macOS 4.159.0
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -641,7 +607,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://go.microsoft.com/fwlink/?linkid=868515
 
 ------------------------------------------------------------------------
-Package:        SkiaSharp.NativeAssets.Win32 4.157.0
+Package:        SkiaSharp.NativeAssets.Win32 4.159.0
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -649,14 +615,14 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://go.microsoft.com/fwlink/?linkid=868515
 
 ------------------------------------------------------------------------
-Package:        SQLitePCLRaw.bundle_e_sqlite3 2.1.13
+Package:        SQLitePCLRaw.bundle_e_sqlite3 2.1.14
 Authors:        Eric Sink
 Copyright:      Copyright 2014-2024 SourceGear, LLC
 License:        Apache-2.0
 License source: https://licenses.nuget.org/Apache-2.0
 
 ------------------------------------------------------------------------
-Package:        SQLitePCLRaw.core 2.1.13
+Package:        SQLitePCLRaw.core 2.1.14
 Authors:        Eric Sink
 Copyright:      Copyright 2014-2024 SourceGear, LLC
 License:        Apache-2.0
@@ -671,14 +637,14 @@ License source: https://github.com/ericsink/SQLitePCL.raw (SQLitePCLRaw is Apach
 Project:        https://sqlite.org/
 
 ------------------------------------------------------------------------
-Package:        SQLitePCLRaw.provider.e_sqlite3 2.1.13
+Package:        SQLitePCLRaw.provider.e_sqlite3 2.1.14
 Authors:        Eric Sink
 Copyright:      Copyright 2014-2024 SourceGear, LLC
 License:        Apache-2.0
 License source: https://licenses.nuget.org/Apache-2.0
 
 ------------------------------------------------------------------------
-Package:        System.Configuration.ConfigurationManager 10.0.15
+Package:        System.Configuration.ConfigurationManager 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -686,7 +652,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://dot.net/
 
 ------------------------------------------------------------------------
-Package:        System.IO.Ports 10.0.15
+Package:        System.IO.Ports 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -702,7 +668,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://github.com/dotnet/reactive
 
 ------------------------------------------------------------------------
-Package:        System.Security.Cryptography.ProtectedData 10.0.15
+Package:        System.Security.Cryptography.ProtectedData 10.0.16
 Authors:        Microsoft
 Copyright:      © Microsoft Corporation. All rights reserved.
 License:        MIT
@@ -725,7 +691,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://github.com/novotnyllc/Zeroconf
 
 ------------------------------------------------------------------------
-Package:        ZstdSharp.Port 0.8.8
+Package:        ZstdSharp.Port 0.9.1
 Authors:        Oleg Stepanischev
 Copyright:      Copyright Oleg Stepanischev 2026
 License:        MIT
@@ -733,7 +699,7 @@ License source: https://licenses.nuget.org/MIT
 Project:        https://github.com/oleg-st/ZstdSharp
 
 
-CLIENT — WILMA direct runtime pub packages (23 packages; transitive pub packages ship via Flutter's in-app LicenseRegistry)
+CLIENT — WILMA direct runtime pub packages (25 packages; transitive pub packages ship via Flutter's in-app LicenseRegistry)
 ===========================================================================================================================
 
 ------------------------------------------------------------------------
@@ -773,19 +739,25 @@ License:        MIT
 License source: https://pub.dev/packages/cupertino_icons/license
 
 ------------------------------------------------------------------------
+Package:        cupertino_ui 1.1.8
+Copyright:      Copyright 2013 The Flutter Authors
+License:        BSD-3-Clause
+License source: https://pub.dev/packages/cupertino_ui/license
+
+------------------------------------------------------------------------
 Package:        dio 5.11.1
 Copyright:      Copyright (c) 2018 Wen Du; Copyright (c) 2022 The CFUG Team
 License:        MIT
 License source: https://pub.dev/packages/dio/license
 
 ------------------------------------------------------------------------
-Package:        file_picker 13.3.3
+Package:        file_picker 13.6.3
 Copyright:      Copyright (c) 2018 Miguel Ruivo
 License:        MIT
 License source: https://pub.dev/packages/file_picker/license
 
 ------------------------------------------------------------------------
-Package:        fl_chart 1.3.1
+Package:        fl_chart 1.3.2
 Copyright:      Copyright (c) 2022 Flutter 4 Fun
 License:        MIT
 License source: https://pub.dev/packages/fl_chart/license
@@ -803,7 +775,7 @@ License:        BSD-3-Clause
 License source: https://pub.dev/packages/flutter_secure_storage/license
 
 ------------------------------------------------------------------------
-Package:        geolocator 14.1.2
+Package:        geolocator 14.2.0
 Copyright:      Copyright (c) 2018 Baseflow
 License:        MIT
 License source: https://pub.dev/packages/geolocator/license
@@ -821,6 +793,12 @@ License:        MIT
 License source: https://pub.dev/packages/lat_lng_to_timezone/license
 
 ------------------------------------------------------------------------
+Package:        material_ui 1.14.0
+Copyright:      Copyright 2013 The Flutter Authors
+License:        BSD-3-Clause
+License source: https://pub.dev/packages/material_ui/license
+
+------------------------------------------------------------------------
 Package:        multicast_dns 0.3.3+1
 Copyright:      Copyright 2013 The Flutter Authors
 License:        BSD-3-Clause
@@ -833,7 +811,7 @@ License:        BSD-3-Clause
 License source: https://pub.dev/packages/package_info_plus/license
 
 ------------------------------------------------------------------------
-Package:        path_provider 2.1.6
+Package:        path_provider 2.1.7
 Copyright:      Copyright 2013 The Flutter Authors
 License:        BSD-3-Clause
 License source: https://pub.dev/packages/path_provider/license
@@ -869,7 +847,7 @@ License:        BSD-3-Clause
 License source: https://pub.dev/packages/web_socket_channel/license
 
 ------------------------------------------------------------------------
-Package:        webview_all 1.5.0
+Package:        webview_all 1.5.5
 Copyright:      Copyright 2021-2026 Abandoft
 License:        MIT
 License source: https://pub.dev/packages/webview_all/license

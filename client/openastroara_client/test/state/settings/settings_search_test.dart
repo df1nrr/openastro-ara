@@ -1,4 +1,7 @@
+import 'dart:ui' show Locale;
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openastroara/l10n/l10n.dart';
 import 'package:openastroara/state/settings/settings_nav.dart';
 import 'package:openastroara/state/settings/settings_search.dart';
 
@@ -123,22 +126,46 @@ void main() {
 
   group('§61.10 action entries', () {
     test('every action id is unique and prefixed action.', () {
-      final index = buildSearchIndex();
+      final index = buildSearchIndex(switchLook: 'Switch look: Standard', skyAlbum: 'Sky Album');
       final actions = index.where((e) => e.actionId != null).toList();
-      expect(actions, hasLength(15));
+      expect(actions, hasLength(18));
       expect(actions.map((e) => e.id).toSet().length, actions.length);
       expect(actions.map((e) => e.id), everyElement(startsWith('action.')));
     });
 
     test('actions are reachable by intent words', () {
-      final index = buildSearchIndex();
+      final index = buildSearchIndex(skyAlbum: 'Sky Album');
       expect(searchSettings(index, 'image library').any((e) => e.actionId == 'action.library'), isTrue);
       expect(searchSettings(index, 'dark library').any((e) => e.actionId == 'action.calibration'), isTrue);
       expect(searchSettings(index, 'best frames').any((e) => e.actionId == 'action.stats'), isTrue);
+      expect(searchSettings(index, 'monitor').any((e) => e.actionId == 'action.monitor'), isTrue);
+      expect(searchSettings(index, 'messier').any((e) => e.actionId == 'action.album'), isTrue);
+      expect(searchSettings(index, 'idioma').any((e) => e.panelId == 'app.language'), isTrue);
       expect(searchSettings(index, 'backup').any((e) => e.actionId == 'action.backup'), isTrue);
       expect(searchSettings(index, 'wizard').any((e) => e.actionId == 'action.wizard'), isTrue);
       expect(searchSettings(index, 'unread').any((e) => e.actionId == 'action.notifications'), isTrue);
     });
+  });
+
+  test('Software & updates is found by its name and by its use, in both languages', () {
+    final pt = buildSearchIndex(l10n: lookupAppLocalizations(const Locale('pt', 'BR')));
+    for (final (index, words) in [
+      (buildSearchIndex(), ['software & updates', 'update', 'version']),
+      (pt, ['software e atualizações', 'atualizar']),
+    ]) {
+      for (final word in words) {
+        expect(searchSettings(index, word).any((e) => e.panelId == 'app.updates'), isTrue, reason: word);
+      }
+    }
+    expect(pt.singleWhere((e) => e.panelId == 'app.updates' && e.settingId == null).label, 'Software e atualizações');
+  });
+
+  test('the switch for newer versions of the app is found, and leads to its page', () {
+    final index = buildSearchIndex();
+    for (final word in ['newer version', 'beta', 'release']) {
+      final hit = searchSettings(index, word).where((e) => e.settingId == 'app.updates.newer_version').single;
+      expect(hit.panelId, 'app.updates', reason: word);
+    }
   });
 
   test('#1154 the Run shortcuts and the planner are palette actions', () {

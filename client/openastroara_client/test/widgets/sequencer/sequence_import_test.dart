@@ -1,18 +1,27 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
+import 'package:openastroara/models/sequence/instruction_catalog.dart';
 import 'package:openastroara/models/sequence/sequence_node.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
 import 'package:openastroara/models/sequence/sequence_share_export.dart';
 import 'package:openastroara/models/sequence/draft_sequence.dart';
 import 'package:openastroara/services/draft_sequence_service.dart';
+import 'package:openastroara/models/sequence/nina_dom.dart';
+import 'package:openastroara/models/sequence/slew_target_body.dart' show sequenceSchemaVersion;
+import 'package:openastroara/models/server.dart';
 import 'package:openastroara/services/sequence_api.dart';
+import 'package:openastroara/services/server_api.dart' show ServerInfo;
+import 'package:openastroara/state/box_state.dart' show newRigInfoProvider;
+import 'package:openastroara/state/saved_server_state.dart' show activeServerProvider;
 import 'package:openastroara/state/sequencer/draft_sequences_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
+import 'package:openastroara/util/nina_import.dart';
 import 'package:openastroara/widgets/sequencer/sequence_import.dart';
 
 /// create() returns a configured id (or throws); records what was sent —
@@ -31,6 +40,10 @@ class _ImportClient implements SequenceClient {
       throw UnimplementedError();
   @override
   Future<SequenceDetail> moveRunItem(String id, List<int> path, int newIndex) =>
+      throw UnimplementedError();
+  @override
+  Future<SequenceDetail> setRunFields(String id, List<FieldChange> changes,
+          {String? baseModifiedUtc}) =>
       throw UnimplementedError();
 
   /// When set, create() throws this instead of throwOnImport's Exception —
@@ -82,11 +95,20 @@ class _ImportClient implements SequenceClient {
   @override
   Future<String> pause(String id) async => 'op';
   @override
+  Future<String> pauseAfterFrame(String id) async => 'op';
+  @override
+  Future<String> resumeAtCameraAngle(String id) =>
+      throw UnimplementedError();
+  @override
   Future<String> resume(
     String id, {
     bool recenter = true,
     bool refocus = false,
   }) async => 'op';
+  @override
+  Future<String> skipTarget(String id) => throw UnimplementedError();
+  @override
+  Future<Map<String, List<int>>?> getPlanFrames(String id) async => null;
   @override
   Future<String> skipCurrent(String id) async => 'op';
   @override
@@ -171,37 +193,40 @@ const _ninaWithPlaceholder = <String, dynamic>{
   },
 };
 
+/// A NINA export that runs only while the safety monitor says safe.
+const _ninaWhileSafe = <String, dynamic>{
+  ..._nina,
+  'Conditions': {
+    r'$values': [
+      {r'$type': 'NINA.Sequencer.Conditions.SafetyMonitorCondition, NINA.Sequencer'},
+    ],
+  },
+};
+
+const _rig = AraServer(hostname: 'rig', port: 5555);
+
+ServerInfo _info({bool safetyLoops = false}) => ServerInfo(
+  name: 'rig',
+  version: '0.0.1.0',
+  apiVersion: 'v1',
+  safetyLoops: safetyLoops,
+);
+
 const _placeholderWarning =
     '"$_exampleType" is not supported by OpenAstro Ara and was not imported. '
     'It stays in the sequence as a placeholder that is skipped when the '
     'sequence runs.';
 
-const _v2 = <String, dynamic>{
-  'schemaVersion': 'openastroara-sequence-v2',
-  'name': 'M42',
-  'targets': <Object?>[],
-  'root': {
-    'kind': 'root',
-    'items': [
-      {'kind': 'capture', 'exposureTime': 60.0},
+/// A sequence shared from Ara: the format the daemon stores.
+const _shared = <String, dynamic>{
+  'schemaVersion': sequenceSchemaVersion,
+  r'$type': sequentialContainerType,
+  'Items': {
+    r'$values': [
+      {r'$type': takeExposureType, 'ExposureTime': 60.0},
     ],
   },
 };
-
-/// Every key in [value] outside a placeholder's payload.
-Iterable<String> _keys(Object? value) sync* {
-  if (value is Map) {
-    for (final e in value.entries) {
-      yield e.key as String;
-      if (e.key == 'originalPayload') continue;
-      yield* _keys(e.value);
-    }
-  } else if (value is List) {
-    for (final v in value) {
-      yield* _keys(v);
-    }
-  }
-}
 
 void main() {
   // Captures importSequenceFromJson's return value (the created id, or null on
@@ -215,12 +240,16 @@ void main() {
     _ImportClient? client, {
     Map<String, dynamic> ninaJson = _nina,
     _MemDraftService? drafts,
+    AraServer? rig,
+    Future<ServerInfo> Function(AraServer)? info,
   }) async {
     returnedId = null;
     returned = false;
     final container = ProviderContainer(
       overrides: [
         sequenceApiProvider.overrideWithValue(client),
+        activeServerProvider.overrideWithValue(rig),
+        if (info != null) newRigInfoProvider.overrideWithValue(info),
         if (drafts != null)
           draftSequenceServiceProvider.overrideWithValue(drafts),
       ],
@@ -230,7 +259,7 @@ void main() {
       UncontrolledProviderScope(
         container: container,
         child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: appLocalizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: Scaffold(
             body: Consumer(
@@ -241,7 +270,6 @@ void main() {
                       context,
                       ref,
                       name: 'M42',
-                      fileName: 'M42.json',
                       ninaJson: ninaJson,
                     );
                     returnedId = id;
@@ -258,15 +286,15 @@ void main() {
     return container;
   }
 
-  testWidgets('a v2 body is uploaded as written, selected and confirmed', (
+  testWidgets('a sequence shared from Ara is uploaded as written, selected and confirmed', (
     tester,
   ) async {
     final client = _ImportClient();
-    final container = await pump(tester, client, ninaJson: _v2);
+    final container = await pump(tester, client, ninaJson: _shared);
     await tester.tap(find.text('import'));
     await tester.pumpAndSettle();
 
-    expect(client.lastBody, _v2, reason: 'a v2 body is not mapped again');
+    expect(client.lastBody, _shared);
     expect(container.read(selectedSequenceIdProvider), 'imp-1');
     expect(find.textContaining('Imported "M42"'), findsOneWidget); // SnackBar
     // Returns the created id so the caller knows the import succeeded (→ closes
@@ -275,14 +303,14 @@ void main() {
     expect(returnedId, 'imp-1');
   });
 
-  testWidgets('a clean NINA import uploads v2 with no dialog', (tester) async {
+  testWidgets('a clean NINA import uploads with no dialog', (tester) async {
     final client = _ImportClient();
     final container = await pump(tester, client);
     await tester.tap(find.text('import'));
     await tester.pumpAndSettle();
 
     expect(find.byType(AlertDialog), findsNothing);
-    expect(client.lastBody!['schemaVersion'], 'openastroara-sequence-v2');
+    expect(client.lastBody!['schemaVersion'], sequenceSchemaVersion);
     expect(container.read(selectedSequenceIdProvider), 'imp-1');
     expect(find.textContaining('Imported "M42"'), findsOneWidget);
   });
@@ -310,10 +338,67 @@ void main() {
     await tester.tap(find.text('Import'));
     await tester.pumpAndSettle();
 
-    expect(client.lastBody!['schemaVersion'], 'openastroara-sequence-v2');
+    expect(client.lastBody!['schemaVersion'], sequenceSchemaVersion);
     expect(container.read(selectedSequenceIdProvider), 'imp-1');
     expect(returnedId, 'imp-1');
   });
+
+  testWidgets("the warnings are in the app's language, and one names the block that will not run", (
+    tester,
+  ) async {
+    const type = 'NINA.Plugin.Example.LoopWhileExample, NINA.Plugin.Example';
+    const loop = (what: NinaWarning.loop, name: type, where: 'M 31');
+    const safety = (what: NinaWarning.safetyLoop, name: type, where: 'M 31');
+    const device = (what: NinaWarning.device, name: 'Camera 7', where: 'connect-equipment');
+    const step = (what: NinaWarning.step, name: _exampleType, where: '');
+    final en = await AppLocalizations.delegate.load(const Locale('en'));
+    expect(ninaWarningText(en, step), _placeholderWarning);
+    expect(
+      ninaWarningText(en, loop),
+      'Ara does not know the loop condition "$type", so "M 31" does not run: '
+      'everything in it is skipped. Remove the condition in the editor, or use '
+      'another one.',
+    );
+    expect(
+      ninaWarningText(en, device),
+      'The device "Camera 7" of "connect-equipment" is not one of this rig\'s '
+      'equipment roles. It was kept as found; assign it in the editor.',
+    );
+    final pt = await AppLocalizations.delegate.load(const Locale('pt', 'BR'));
+    expect(ninaWarningText(pt, loop), contains('"M 31" não roda'));
+    expect(ninaWarningText(pt, safety), contains('pula tudo o que há em "M 31"'));
+    expect(ninaWarningText(pt, step), contains('é pulado quando a sequência roda'));
+    expect(ninaWarningText(pt, device), contains('atribua-o no editor'));
+  });
+
+  for (final (what, rig, info, warned) in [
+    ('a rig that says it runs them gives no warning', _rig, (AraServer _) async => _info(safetyLoops: true), false),
+    ('an older rig is warned of', _rig, (AraServer _) async => _info(), true),
+    ('a rig that does not answer is warned of', _rig, (AraServer _) async => throw StateError('no answer'), true),
+    ('without a rig there is a warning too', null, (AraServer _) async => _info(safetyLoops: true), true),
+  ]) {
+    testWidgets('a NINA loop on the safety monitor: $what', (tester) async {
+      final client = _ImportClient();
+      await pump(tester, client, ninaJson: _ninaWhileSafe, rig: rig, info: info);
+      await tester.tap(find.text('import'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(
+          '"M42" follows your safety monitor. If the rig\'s software is too old '
+          'for that, it skips everything in "M42". Update the rig\'s software '
+          'before you run this sequence.',
+        ),
+        warned ? findsOneWidget : findsNothing,
+      );
+      if (warned) {
+        expect(client.lastBody, isNull);
+        await tester.tap(find.text('Import'));
+        await tester.pumpAndSettle();
+      }
+      expect(returnedId, 'imp-1');
+    });
+  }
 
   testWidgets('cancelling the warnings uploads nothing and selects nothing', (
     tester,
@@ -336,27 +421,6 @@ void main() {
     expect(container.read(selectedSequenceIdProvider), isNull);
     expect(returned, isTrue);
     expect(returnedId, isNull, reason: 'the Load dialog stays open');
-  });
-
-  testWidgets('the uploaded body carries metadata.importedFrom and no \$type', (
-    tester,
-  ) async {
-    final client = _ImportClient();
-    await pump(tester, client);
-    await tester.tap(find.text('import'));
-    await tester.pumpAndSettle();
-
-    final from = (client.lastBody!['metadata'] as Map)['importedFrom'] as Map;
-    expect(from['format'], 'nina');
-    expect(from['fileName'], 'M42.json');
-    final stamp = DateTime.parse(from['importedUtc'] as String);
-    expect(stamp.isUtc, isTrue);
-    expect(
-      DateTime.now().toUtc().difference(stamp).inMinutes.abs(),
-      lessThan(5),
-    );
-    expect(_keys(client.lastBody).where((k) => k.startsWith(r'$')), isEmpty);
-    expect(client.lastBody!['root'], isA<Map>());
   });
 
   for (final refused in <String, Map<String, dynamic>>{
@@ -431,7 +495,7 @@ void main() {
   });
 
   testWidgets(
-    'a pure transport failure degrades to a local v2 draft with the same key',
+    'a pure transport failure degrades to a local draft with the same key',
     (tester) async {
       // A saved server isn't a reachable one: DioException with NO response
       // (link down) must not lose the translated result — it lands as a draft
@@ -454,7 +518,7 @@ void main() {
         reason: 'the draft reuses the key the failed create already sent',
       );
       expect(draft.pushKey, startsWith('import-'));
-      expect(draft.body['schemaVersion'], 'openastroara-sequence-v2');
+      expect(draft.body['schemaVersion'], sequenceSchemaVersion);
       expect(
         draft.body,
         client.lastBody,
@@ -464,7 +528,7 @@ void main() {
     },
   );
 
-  testWidgets('an offline import saves the v2 body as a draft', (tester) async {
+  testWidgets('an offline import saves a draft the daemon can take later', (tester) async {
     final drafts = _MemDraftService();
     await pump(tester, null, drafts: drafts);
     await tester.tap(find.text('import'));
@@ -472,7 +536,7 @@ void main() {
 
     expect(
       drafts.store.values.single.body['schemaVersion'],
-      'openastroara-sequence-v2',
+      sequenceSchemaVersion,
     );
     expect(returnedId, drafts.store.keys.single);
   });
@@ -504,7 +568,7 @@ void main() {
   });
 
   testWidgets(
-    'creates via the ordinary endpoint: a v2 body, a name and a key',
+    'creates via the ordinary endpoint: a body, a name and a key',
     (tester) async {
       final client = _ImportClient();
       await pump(tester, client);
@@ -512,12 +576,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(client.lastName, 'M42');
       expect(
-        (client.lastBody!['root'] as Map)['kind'],
-        'root',
-        reason:
-            'the body arrives mapped to v2 — no daemon-side normalizer left',
+        childrenOf(client.lastBody!).single[r'$type'],
+        takeExposureType,
+        reason: 'the body arrives with the names the editor knows',
       );
-      expect(client.lastBody!['name'], 'M42');
       expect(
         client.lastKey,
         startsWith('import-'),
@@ -550,7 +612,6 @@ void main() {
       expect(r.ok, isTrue);
       expect(r.nina, const {'Name': 'M42'});
       expect(r.name, 'M42 Wide'); // basename minus .json
-      expect(r.fileName, 'M42 Wide.json'); // the spec's `fileName`
     });
 
     test('a non-object JSON body → notJson', () async {

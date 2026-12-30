@@ -64,6 +64,15 @@ public static class PhdEvents {
         return e;
     }
 
+    /// <summary>The guider's quick reconnect ended without the camera; it goes on trying slowly (openastro-guider #57, #104).</summary>
+    public static JsonObject EquipmentReconnectFailed(string deviceType = "camera", int attempts = 1, string reason = "the camera did not reconnect") {
+        var e = Base("EquipmentReconnectFailed");
+        e["device_type"] = deviceType;
+        e["attempts"] = attempts;
+        e["reason"] = reason;
+        return e;
+    }
+
     /// <summary>Guiding started (after calibration / on resume).</summary>
     public static JsonObject StartGuiding() => Base("StartGuiding");
 
@@ -81,6 +90,27 @@ public static class PhdEvents {
     public static JsonObject CalibrationComplete(string mount = "Mount") {
         var e = Base("CalibrationComplete");
         e["Mount"] = mount;
+        return e;
+    }
+
+    /// <summary>One finished calibration step: its leg, how far the star moved in all, and the step number.</summary>
+    public static JsonObject Calibrating(string direction, int step, double distance, string mount = "Mount") {
+        var e = Base("Calibrating");
+        e["Mount"] = mount;
+        e["dir"] = direction;
+        e["dist"] = distance;
+        e["dx"] = distance;
+        e["dy"] = 0.0;
+        e["pos"] = new JsonArray(320.0 + distance, 240.0);
+        e["step"] = step;
+        e["State"] = $"{direction} step {step}, dist={distance:0.0}";
+        return e;
+    }
+
+    /// <summary>The calibration failed, or someone stopped the guider during it ("Calibration manually stopped").</summary>
+    public static JsonObject CalibrationFailed(string reason) {
+        var e = Base("CalibrationFailed");
+        e["Reason"] = reason;
         return e;
     }
 
@@ -126,6 +156,9 @@ public static class PhdEvents {
         return e;
     }
 
+    /// <summary>A guide or dither settle starts (a guiding start's follows StartGuiding, before its first GuideStep).</summary>
+    public static JsonObject SettleBegin() => Base("SettleBegin");
+
     /// <summary>Settle progress during a dither/guide settle.</summary>
     public static JsonObject Settling(double distance, double time, double settleTime) {
         var e = Base("Settling");
@@ -142,6 +175,24 @@ public static class PhdEvents {
         if (error is not null) {
             e["Error"] = error;
         }
+        return e;
+    }
+
+    /// <summary>One frame of the looping exposures (PHD2 sends it per frame while it only loops).</summary>
+    public static JsonObject LoopingExposures(int frame = 1) {
+        var e = Base("LoopingExposures");
+        e["Frame"] = frame;
+        return e;
+    }
+
+    /// <summary>The exposures stopped (after a <c>stop_capture</c>, or a stop on the guider itself).</summary>
+    public static JsonObject LoopingExposuresStopped() => Base("LoopingExposuresStopped");
+
+    /// <summary>A guide star was chosen at this image position.</summary>
+    public static JsonObject StarSelected(double x, double y) {
+        var e = Base("StarSelected");
+        e["X"] = x;
+        e["Y"] = y;
         return e;
     }
 

@@ -14,6 +14,9 @@
 
 using OpenAstroAra.Core.Enums;
 using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace OpenAstroAra.Test.PolarAlign {
 
@@ -100,10 +103,21 @@ namespace OpenAstroAra.Test.PolarAlign {
         HourAngleModel,
         /// <summary>From the mount's own (believed) mechanical pose.</summary>
         Mechanical,
+        /// <summary>The side the mount is not on: what a mount says that somebody put on the other side.</summary>
+        Opposite,
         /// <summary>Always <c>pierUnknown</c>.</summary>
         Unknown,
         /// <summary>The read fails; the mediator answers <c>pierUnknown</c> and <see cref="IMountMotionControl.ReadNowAsync"/> too.</summary>
         Error,
+    }
+
+    /// <summary>The frame of <see cref="IMountMotionControl.ReadNowAsync"/>'s position.</summary>
+    internal enum ReportedFrame {
+        OfDate,
+        /// <summary>The mount's own numbers, of date, that the driver calls J2000.</summary>
+        CalledJ2000,
+        /// <summary>The mount's numbers converted to J2000.</summary>
+        ConvertedToJ2000,
     }
 
     /// <summary>How DestinationSideOfPier answers (#2048 <c>dsop</c>).</summary>
@@ -212,10 +226,43 @@ namespace OpenAstroAra.Test.PolarAlign {
     /// travel (degrees, both axes, tracking excluded).</summary>
     internal sealed record PoseSample(TimeSpan At, GemPose Pose, double PhiDeg, PierSide Side, bool Tracking, double MotorTravelDeg);
 
-    /// <summary>A clock a test moves by hand, for the fake's own unit tests.</summary>
-    internal sealed class ManualMountClock : TimeProvider {
+    /// <summary>A clock a test moves by hand. Its monotonic timestamp (<see cref="GetTimestamp"/>, what
+    /// <see cref="TimeProvider.GetElapsedTime(long)"/> measures) and its timers move with it: a
+    /// <c>Task.Delay(span, clock)</c> ends when <see cref="Advance"/> takes the clock past it. With
+    /// <see cref="AutoAdvance"/> a timer's wait passes at once: the clock jumps to the timer's due time as it is set, so a
+    /// routine that times a turn on this clock runs through it without real time passing.</summary>
+    internal sealed class ManualMountClock(DateTimeOffset start) : TimeProvider {
+        /// <summary>A clock that starts at a fixed date, for a test that asks nothing about the sky.</summary>
+        public ManualMountClock() : this(new(2026, 11, 20, 3, 0, 0, TimeSpan.Zero)) { }
+
         private readonly object _lock = new();
-        private DateTimeOffset _now = new(2026, 11, 20, 3, 0, 0, TimeSpan.Zero);
+        private readonly List<ManualTimer> _timers = new();
+        private DateTimeOffset _now = start;
+        private long _ticks;
+
+        /// <summary>A timer's wait passes as soon as it is set (the clock jumps to its due time).</summary>
+        public bool AutoAdvance { get; set; }
+
+        /// <summary>With <see cref="AutoAdvance"/>: a wait longer than this does not pass at once. A routine's pause between
+        /// two looks then takes no real time, and its limit on one device call never runs out, however long this machine
+        /// takes to start that call.</summary>
+        public TimeSpan AutoAdvanceUpTo { get; set; } = TimeSpan.MaxValue;
+
+        /// <summary>The time that passes at each look at the clock, as on a machine that stalls between two of them.</summary>
+        public TimeSpan LookTakes { get; set; }
+
+        /// <summary>Completes when the next timer is set on a clock that does not advance by itself: a routine waits on
+        /// this clock (a turn's motor runs), and a test can act in the middle of that wait.</summary>
+        public TaskCompletionSource TimerSet { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>How many timers wait on the clock: the waits a test's next <see cref="Advance"/> can end.</summary>
+        public int PendingTimers {
+            get {
+                lock (_lock) {
+                    return _timers.Count;
+                }
+            }
+        }
 
         public override DateTimeOffset GetUtcNow() {
             lock (_lock) {
@@ -223,9 +270,76 @@ namespace OpenAstroAra.Test.PolarAlign {
             }
         }
 
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() {
+            lock (_lock) {
+                return _ticks += LookTakes.Ticks;
+            }
+        }
+
         public void Advance(TimeSpan by) {
+            List<ManualTimer> due;
             lock (_lock) {
                 _now += by;
+                _ticks += by.Ticks;
+                due = _timers.FindAll(t => t.DueTicks <= _ticks);
+                _timers.RemoveAll(t => t.DueTicks <= _ticks);
+            }
+            foreach (var timer in due) {
+                timer.Fire();
+            }
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) {
+            var timer = new ManualTimer(this, callback, state);
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        private void Set(ManualTimer timer, TimeSpan dueTime) {
+            TaskCompletionSource? set = null;
+            var passes = AutoAdvance && dueTime <= AutoAdvanceUpTo;
+            lock (_lock) {
+                _timers.Remove(timer);
+                if (dueTime == Timeout.InfiniteTimeSpan) {
+                    return;
+                }
+                timer.DueTicks = _ticks + dueTime.Ticks;
+                _timers.Add(timer);
+                if (!passes) {
+                    set = TimerSet;
+                    TimerSet = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+            }
+            set?.TrySetResult();
+            if (passes) {
+                Advance(dueTime);
+            }
+        }
+
+        private void Drop(ManualTimer timer) {
+            lock (_lock) {
+                _timers.Remove(timer);
+            }
+        }
+
+        /// <summary>A one-shot timer on the manual clock (a period is not modelled: <c>Task.Delay</c> sets none).</summary>
+        private sealed class ManualTimer(ManualMountClock clock, TimerCallback callback, object? state) : ITimer {
+            public long DueTicks { get; set; }
+
+            public void Fire() => callback(state);
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) {
+                clock.Set(this, dueTime);
+                return true;
+            }
+
+            public void Dispose() => clock.Drop(this);
+
+            public ValueTask DisposeAsync() {
+                Dispose();
+                return ValueTask.CompletedTask;
             }
         }
     }

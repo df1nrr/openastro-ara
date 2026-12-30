@@ -1,16 +1,20 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../l10n/l10n.dart';
 import '../../../models/equipment_device_status.dart';
 import '../../../models/safety_monitor_status.dart';
 import '../../../state/equipment/safety_monitor_state.dart';
+import '../../../state/equipment/weather_state.dart';
 import '../../../state/settings/equipment_connection_state.dart';
 import '../../../state/settings/safety_policies_state.dart';
 import '../../../theme/ara_colors.dart';
 import '../../../widgets/equipment/equipment_connection_card.dart';
 import '../../../widgets/equipment/equipment_time_format.dart';
 import '../../../widgets/settings/auto_connect_row.dart';
+import '../../../widgets/settings/section_load_state.dart';
 import '../../../widgets/settings/settings_row.dart';
+import '../../simple/simple_device_windows.dart' show simpleWeatherBreaches;
 
 /// §37.4 Safety Monitor panel. Shows the device's live `is_safe` reading +
 /// connection state with connect/disconnect (via the shared connection card); the
@@ -20,48 +24,81 @@ class EquipmentSafetyMonitorPanel extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Read only: the rig's copy once it loads (ADR 0015), the defaults until.
-    final policies =
-        ref.watch(safetyPoliciesProvider).value ?? const SafetyPolicies();
+    // Read only: the rig's copy once it loads (ADR 0015); not loaded until.
+    final section = ref.watch(safetyPoliciesProvider);
+    final policies = section.value;
     final status = ref.watch(safetyMonitorProvider);
     final notifier = ref.read(safetyMonitorProvider.notifier);
+    final l10n = context.l10n;
+    // Weather past its limits makes the rig unsafe too (the daemon's same
+    // checks, §35.1), with or without a monitor. Only the rig's own copy of
+    // the limits: an old one could say the wrong thing.
+    final weather = ref.watch(weatherProvider).value;
+    final breaches =
+        section.canSave &&
+            policies != null &&
+            policies.weatherTriggersEnabled &&
+            weather != null
+        ? simpleWeatherBreaches(l10n, weather, policies)
+        : const <String>[];
+    final monitor = status.value;
+    final monitorUnsafe =
+        monitor != null && monitor.isConnected && !monitor.safe;
 
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const SettingsSectionHeader('Connection'),
+        SettingsSectionHeader(context.l10n.wizardReviewSecConnection),
         EquipmentConnectionCard<SafetyMonitorStatus>(
           status: status,
           deviceType: EquipmentDeviceType.safetyMonitor,
-          deviceTypeLabel: 'safety monitor',
-          emptyLabel: 'No safety monitor connected.',
+          deviceTypeLabel: context.l10n.equipmentTypeWord('safetyMonitor'),
+          emptyLabel: context.l10n.equipmentNone('safetyMonitor'),
           onConnect: notifier.connect,
           onDisconnect: notifier.disconnect,
           onReconnect: notifier.reconnect,
           onForget: notifier.forget,
           onRetry: notifier.refresh,
-          connectedBody: (context, s) => _SafetyBody(status: s),
+          connectedBody: (context, s) =>
+              _SafetyBody(status: s, weatherUnsafe: breaches.isNotEmpty),
         ),
+        if (monitorUnsafe || breaches.isNotEmpty) ...[
+          SettingsSectionHeader(l10n.deviceWhy),
+          // An ASCOM safety monitor reports safe or unsafe, never why.
+          if (monitorUnsafe)
+            _Reason(
+              Icons.sensors,
+              l10n.deviceMonitorNoReason(
+                monitor.name.isEmpty ? l10n.shellSafetyMonitor : monitor.name,
+              ),
+            ),
+          for (final b in breaches)
+            _Reason(Icons.air, l10n.deviceReasonSentence(b)),
+        ],
         AutoConnectRow(EquipmentDeviceType.safetyMonitor),
-        const SettingsSectionHeader('Behavior'),
-        SettingsRow(
-          label: 'On unsafe',
-          helpKey: 'eq.safety.on_unsafe',
-          value: _unsafeActionLabel(policies.onUnsafe),
-          hint: 'Edit in Settings → Safety → Policies',
-        ),
-        SettingsRow(
-          label: 'Auto-resume when safe',
-          helpKey: 'eq.safety.auto_resume',
-          value: policies.autoResumeWhenSafe ? 'On' : 'Off',
-          hint: 'Edit in Settings → Safety → Policies',
-        ),
-        SettingsRow(
-          label: 'Resume delay (min)',
-          helpKey: 'eq.safety.resume_delay',
-          value: policies.resumeDelayMin.toString(),
-          hint: 'Edit in Settings → Safety → Policies',
-        ),
+        SettingsSectionHeader(l10n.safetyPanelBehavior),
+        if (policies == null)
+          SectionNotLoadedRows(safetyPoliciesProvider)
+        else ...[
+          SettingsRow(
+            label: l10n.safetyPanelOnUnsafe,
+            helpKey: 'eq.safety.on_unsafe',
+            value: _unsafeActionLabel(l10n, policies.onUnsafe),
+            hint: l10n.equipmentEditStopRules,
+          ),
+          SettingsRow(
+            label: l10n.safetyPanelAutoResume,
+            helpKey: 'eq.safety.auto_resume',
+            value: policies.autoResumeWhenSafe ? l10n.deviceOn : l10n.deviceOff,
+            hint: l10n.equipmentEditStopRules,
+          ),
+          SettingsRow(
+            label: l10n.safetyPanelResumeDelay,
+            helpKey: 'eq.safety.resume_delay',
+            value: l10n.decimalSign(policies.resumeDelayMin.toString()),
+            hint: l10n.equipmentEditStopRules,
+          ),
+        ],
       ],
     );
   }
@@ -71,10 +108,28 @@ class EquipmentSafetyMonitorPanel extends ConsumerWidget {
 /// message for the connecting / error sub-states) + the last-transition time.
 class _SafetyBody extends StatelessWidget {
   final SafetyMonitorStatus status;
-  const _SafetyBody({required this.status});
+
+  /// The weather is past its limits: the rig is unsafe, whatever the monitor
+  /// reads.
+  final bool weatherUnsafe;
+  const _SafetyBody({required this.status, required this.weatherUnsafe});
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final at = status.lastTransitionAt;
+    final connected =
+        status.connectionState == EquipmentConnectionState.connected;
+    // The time is the monitor's; the rig keeps none for the weather.
+    final since = connected && status.safe && weatherUnsafe
+        ? l10n.deviceMonitorReadsSafe(
+            status.name.isEmpty ? l10n.shellSafetyMonitor : status.name,
+          )
+        : at == null
+        ? null
+        : connected && !status.safe
+        ? l10n.deviceUnsafeSince(formatUtcMinute(at))
+        : l10n.deviceSafetyLastChange(formatUtcMinute(at));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -82,22 +137,22 @@ class _SafetyBody extends StatelessWidget {
         // daemon default (transient), and `error` is a failed read, not a flag.
         switch (status.connectionState) {
           EquipmentConnectionState.connected => _SafeIndicator(
-            safe: status.safe,
+            safe: status.safe && !weatherUnsafe,
           ),
-          EquipmentConnectionState.error => const Row(
+          EquipmentConnectionState.error => Row(
             children: [
-              Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
-              SizedBox(width: 8),
-              Expanded(child: Text('Sensor read failed — check the device.')),
+              const Icon(Icons.error_outline, color: AraColors.accentError, size: 20),
+              const SizedBox(width: 8),
+              Expanded(child: Text(context.l10n.deviceSensorReadFailed)),
             ],
           ),
-          _ => const Text('Reading…'),
+          _ => Text(context.l10n.domePanelReadingSettings),
         },
-        if (status.lastTransitionAt != null)
+        if (since != null)
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Text(
-              'Last change: ${formatUtcMinute(status.lastTransitionAt!)}',
+              since,
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(color: AraColors.textSecondary),
@@ -108,6 +163,26 @@ class _SafetyBody extends StatelessWidget {
   }
 }
 
+/// One reason the rig is unsafe.
+class _Reason extends StatelessWidget {
+  final IconData icon;
+  final String text;
+  const _Reason(this.icon, this.text);
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, size: 18, color: AraColors.accentWarning),
+        const SizedBox(width: 8),
+        Expanded(child: Text(text)),
+      ],
+    ),
+  );
+}
+
 class _SafeIndicator extends StatelessWidget {
   final bool safe;
   const _SafeIndicator({required this.safe});
@@ -115,8 +190,8 @@ class _SafeIndicator extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (color, icon, text) = safe
-        ? (AraColors.accentConnected, Icons.check_circle, 'Safe')
-        : (AraColors.accentError, Icons.warning_amber_rounded, 'Unsafe');
+        ? (AraColors.accentConnected, Icons.check_circle, context.l10n.deviceSafe)
+        : (AraColors.accentError, Icons.warning_amber_rounded, context.l10n.deviceUnsafe);
     return Row(
       children: [
         Icon(icon, color: color, size: 22),
@@ -133,11 +208,11 @@ class _SafeIndicator extends StatelessWidget {
   }
 }
 
-/// Mirrors the labels in Settings → Safety → Policies so the two panels can
-/// never describe the same setting differently.
-String _unsafeActionLabel(UnsafeAction action) => switch (action) {
-  UnsafeAction.pauseAndPark => 'Pause + park + close dome',
-  UnsafeAction.parkOnly => 'Park only',
-  UnsafeAction.abortAndPark => 'Abort sequence + park',
-  UnsafeAction.ignore => 'Ignore (not recommended)',
-};
+/// What the rig does when it turns unsafe, as the page When to stop has it.
+String _unsafeActionLabel(AppLocalizations l10n, UnsafeAction action) =>
+    switch (action) {
+      UnsafeAction.pauseAndPark => l10n.safetyPanelPauseAndPark,
+      UnsafeAction.parkOnly => l10n.safetyPanelParkOnly,
+      UnsafeAction.abortAndPark => l10n.safetyPanelAbortAndPark,
+      UnsafeAction.ignore => l10n.safetyPanelIgnore,
+    };

@@ -20,9 +20,11 @@ using System.Threading.Tasks;
 
 namespace OpenAstroAra.Server.Services;
 
-/// <summary>Who wants the Guide Camera. <see cref="Guiding"/> takes it from anyone; the other three are
-/// setup activities (ADR 0016).</summary>
-public enum CameraUse { Guiding, PolarAlign, GuideFocus, LiveView }
+/// <summary>Who wants the Guide Camera. <see cref="Guiding"/> takes it from any setup activity; a dark library build
+/// (<see cref="GuideDarks"/>) keeps it; the others are setup activities (ADR 0016).</summary>
+// #2173 — PoseCheck: the plate-solve check of an unverified mount position, when there is no main camera (appended,
+// never reordered).
+public enum CameraUse { Guiding, PolarAlign, GuideFocus, LiveView, PoseCheck, GuideDarks }
 
 /// <summary>What the custody module needs from the Guider: its app state and the guider program's
 /// single-client lease. <c>GuiderService</c> implements it; a holder or the Guider passes it in, so the
@@ -33,14 +35,18 @@ public interface IGuideCameraPort {
     /// <summary>Whether the guider reports a lease; null when it does not say.</summary>
     Task<bool?> LeaseActiveAsync(CancellationToken ct);
     Task SetLeaseAsync(bool active, int? timeoutS, CancellationToken ct);
+    /// <summary>#2321 — a dark library build has the camera. The guider says "Stopped" all the while, so this must.</summary>
+    bool DarkBuildRunning => false;
+    /// <summary>It is no build: Ara puts back what one changed.</summary>
+    bool DarksPutBackRunning => false;
 }
 
 /// <summary>
-/// ADR 0016 — custody of the Guide Camera, in one place. Starting Guiding takes it from any holder (the
-/// holder is stopped, not completed, then the lease released). The Polar Align Routine, guide focus and
-/// the Guider live view are refused while the Guider is busy, and between them the newer request takes it
-/// (the older one is stopped first). This is the only code that takes, renews or releases the guider
-/// program's lease. Guiding itself is not stored as a holder: the Guider's own state says it.
+/// ADR 0016 — custody of the Guide Camera, in one place. Starting Guiding takes it from any setup activity (the
+/// holder is stopped, not completed, then the lease released); a dark library build keeps it, and the Guider
+/// refuses the start. The Polar Align Routine, guide focus and the Guider live view are refused while the
+/// Guider is busy, and between them the newer request takes it (the older one is stopped first). This is the
+/// only code that takes, renews or releases the guider program's lease. Guiding itself is not stored as a holder: the Guider's own state says it.
 /// A holder hands the module its stop callback when it takes custody, so the module never references the
 /// holder services. Stop callbacks run without a module lock held; a stop must not take custody itself.
 /// Two takes racing each other are not serialised: the last one to finish holds (a stop callback that
@@ -85,6 +91,8 @@ public sealed partial class GuideCameraCustody {
         return Holder switch {
             CameraUse.PolarAlign => "A polar alignment is in progress. It will be deleted once it ends.",
             CameraUse.GuideFocus => "The guide-camera focus loop is running. It will be deleted once it stops.",
+            CameraUse.PoseCheck => "A plate-solve check of the mount's position is running. It will be deleted once it ends.",
+            CameraUse.GuideDarks => "Guide darks are being checked for light. It will be deleted once that ends.",
             CameraUse.LiveView when appState is "Looping" or "Selected" =>
                 "The guider live view is open. It will be deleted once it is stopped.",
             _ => null,
@@ -103,6 +111,7 @@ public sealed partial class GuideCameraCustody {
         if (use == CameraUse.Guiding) {
             throw new ArgumentOutOfRangeException(nameof(use), use, "guiding takes the camera through TakeForGuidingAsync");
         }
+        ThrowIfDarkBuild(use, port);
         var state = port.AppState;
         if (IsBusy(state)) {
             throw new InvalidOperationException($"the guider is {state!.ToLowerInvariant()} — stop guiding before {Purpose(use)}");
@@ -126,7 +135,46 @@ public sealed partial class GuideCameraCustody {
     }
 
     /// <summary>
-    /// Starting Guiding takes the camera from any holder: the setup holder is stopped (not completed), then
+    /// #2173 — a setup activity that must never stop another (the plate-solve check) asks for the camera: refused
+    /// (<see cref="InvalidOperationException"/>) while the Guider is busy or any activity holds it. The "nobody holds it"
+    /// check and the hold are one step under the module lock, so an activity that takes the camera a moment earlier is
+    /// never stopped; one that takes it after this claim stops this claim, as with <see cref="TakeAsync"/>. A failure
+    /// taking the lease leaves nobody holding.
+    /// </summary>
+    internal async Task<Claim> TakeIfFreeAsync(CameraUse use, IGuideCameraPort port, Func<CameraUse, Task> stop, CancellationToken ct) {
+        ArgumentNullException.ThrowIfNull(port);
+        ArgumentNullException.ThrowIfNull(stop);
+        if (use is CameraUse.Guiding or CameraUse.LiveView) {
+            throw new ArgumentOutOfRangeException(nameof(use), use, "only a leased setup activity takes the camera only when it is free");
+        }
+        ThrowIfDarkBuild(use, port);
+        var claim = new Claim(this, use, port, stop);
+        lock (_gate) {
+            var state = port.AppState;
+            if (IsBusy(state)) {
+                throw new InvalidOperationException($"the guider is {state!.ToLowerInvariant()} — stop guiding before {Purpose(use)}");
+            }
+            if (_holder is { } holder) {
+                throw new InvalidOperationException($"the guide camera is held by {Purpose(holder.Use)} — try again once it ends");
+            }
+            _holder = claim;
+        }
+        try {
+            await port.SetLeaseAsync(active: true, LeaseTimeoutSeconds, ct).ConfigureAwait(false);
+        } catch {
+            lock (_gate) {
+                if (ReferenceEquals(_holder, claim)) {
+                    _holder = null;
+                }
+            }
+            throw;
+        }
+        return claim;
+    }
+
+    /// <summary>
+    /// Starting Guiding takes the camera from any setup activity (a dark library build keeps it: the Guider refuses the start
+    /// before it comes here): the setup holder is stopped (not completed), then
     /// the lease is released; a lease the guider reports while nobody here holds it is stale and released
     /// too. Best-effort: a fault is logged and never stops the guide attempt (2026-10-03, 2026-10-16).
     /// </summary>
@@ -182,9 +230,19 @@ public sealed partial class GuideCameraCustody {
         }
     }
 
+    /// <summary>A dark build is not interrupted by a setup activity: that is refused (ADR 0022). The build's own light check
+    /// is let through.</summary>
+    private static void ThrowIfDarkBuild(CameraUse use, IGuideCameraPort port) {
+        if (use != CameraUse.GuideDarks && port.DarkBuildRunning) {
+            throw GuideDarksService.Refused($"The guide camera can't be used for {Purpose(use)}", port.DarksPutBackRunning);
+        }
+    }
+
     private static string Purpose(CameraUse use) => use switch {
         CameraUse.PolarAlign => "starting polar alignment",
         CameraUse.GuideFocus => "focusing the guide camera",
+        CameraUse.PoseCheck => "checking the mount's position with a plate solve",
+        CameraUse.GuideDarks => "building guide darks",
         _ => "opening the live view",
     };
 
@@ -208,7 +266,7 @@ public sealed partial class GuideCameraCustody {
 
         internal Task StopAsync(CameraUse by) => _stop(by);
 
-        private bool IsCurrent {
+        internal bool IsCurrent {
             get {
                 lock (_owner._gate) {
                     return ReferenceEquals(_owner._holder, this);
@@ -237,6 +295,16 @@ public sealed partial class GuideCameraCustody {
             } catch (Exception ex) {
                 _owner.LogLeaseRenewFailed(Use, ex);
             }
+        }
+
+        /// <summary>#1871 — releases the lease and keeps the camera's custody: the guider brings a dropped camera back
+        /// by itself, but not while the lease is held. The next <see cref="RenewIfDueAsync"/> takes the lease again.</summary>
+        public async Task LendLeaseAsync() {
+            if (Use == CameraUse.LiveView || !IsCurrent) {
+                return;
+            }
+            _lastRenew = DateTimeOffset.MinValue;
+            await ReleaseLeaseAsync().ConfigureAwait(false);
         }
 
         /// <summary>Gives the camera back and releases the lease (best-effort; it expires on its own). Does

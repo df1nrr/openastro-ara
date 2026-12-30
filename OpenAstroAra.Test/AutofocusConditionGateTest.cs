@@ -14,8 +14,12 @@
 
 using Moq;
 using NUnit.Framework;
+using OpenAstroAra.Equipment.Equipment.MyTelescope;
+using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.Interfaces;
 using OpenAstroAra.Sequencer.SequenceItem;
+using OpenAstroAra.Sequencer.SequenceItem.Telescope;
 using OpenAstroAra.Sequencer.Trigger.Autofocus;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
@@ -161,6 +165,49 @@ namespace OpenAstroAra.Test {
             Assert.That(reads, Is.EqualTo(1));
         }
 
+        // ---- a parked mount ----
+
+        private static Mock<ITelescopeMediator> Mount(bool connected, bool parked) {
+            var mount = new Mock<ITelescopeMediator>();
+            mount.Setup(m => m.GetInfo()).Returns(new TelescopeInfo { Connected = connected, AtPark = parked });
+            return mount;
+        }
+
+        [Test]
+        public void A_parked_mount_defers_and_an_unparked_one_does_not_wait_for_the_cached_answer() {
+            // The rig parked at 00:35:01 and focused at 00:35:29 (2026-12-22): 8 stars, on a mount that stood still.
+            var mount = Mount(connected: true, parked: true);
+            var gate = new DiagnosticsAutofocusGate(Diagnostics(State()).Object, telescope: mount.Object);
+            Assert.That(gate.DeferralReason(), Is.EqualTo("the mount is parked"));
+
+            mount.Setup(m => m.GetInfo()).Returns(new TelescopeInfo { Connected = true, AtPark = false });
+            Assert.That(gate.DeferralReason(), Is.Null);
+        }
+
+        [Test]
+        public void A_mount_that_is_not_connected_never_defers() {
+            // Its last known state may well say parked.
+            var gate = new DiagnosticsAutofocusGate(Diagnostics(State()).Object, telescope: Mount(connected: false, parked: true).Object);
+            Assert.That(gate.DeferralReason(), Is.Null);
+        }
+
+        [Test]
+        public void A_filter_change_while_parked_is_focused_after_the_unpark() {
+            static FilterWheelReading On(string filter) => new(true, new OpenAstroAra.Core.Model.Equipment.FilterInfo(filter, 0, 0));
+            var wheel = new Mock<IFilterWheelRole>();
+            wheel.Setup(w => w.GetReading()).Returns(On("Ha"));
+            var mount = Mount(connected: true, parked: true);
+            var gate = new DiagnosticsAutofocusGate(Diagnostics(State()).Object, telescope: mount.Object);
+            var sut = new AutofocusAfterFilterChange(wheel.Object, null, null, gate);
+            sut.Initialize();
+            wheel.Setup(w => w.GetReading()).Returns(On("OIII"));
+
+            Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.False, "parked");
+
+            mount.Setup(m => m.GetInfo()).Returns(new TelescopeInfo { Connected = true, AtPark = false });
+            Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.True, "still owed");
+        }
+
         // ---- trigger-side deferral behavior ----
 
         private sealed class FakeGate : IAutofocusConditionGate {
@@ -189,11 +236,8 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public void TempTrigger_DefersThenRetriesWhenTheSkyRecovers() {
-            var focuser = new Mock<OpenAstroAra.Equipment.Interfaces.Mediator.IFocuserMediator>();
-            focuser.Setup(f => f.GetInfo()).Returns(new OpenAstroAra.Equipment.Equipment.MyFocuser.FocuserInfo {
-                Connected = true,
-                Temperature = 4.0,
-            });
+            var focuser = new Mock<IFocuserRole>();
+            focuser.Setup(f => f.GetReading()).Returns(new FocuserReading(true, 4.0));
             var history = new AutofocusConditionGateTestHistory();
             history.Afs.Add(new AutofocusHistoryEntry(0, DateTimeOffset.UtcNow, 10.0, "Ha"));
             var gate = new FakeGate { Reason = "clouds passing" };
@@ -207,11 +251,8 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public void HfrTrigger_DefersThenRetriesWhenTheSkyRecovers() {
-            var wheel = new Mock<OpenAstroAra.Equipment.Interfaces.Mediator.IFilterWheelMediator>();
-            wheel.Setup(w => w.GetInfo()).Returns(new OpenAstroAra.Equipment.Equipment.MyFilterWheel.FilterWheelInfo {
-                Connected = true,
-                SelectedFilter = new OpenAstroAra.Core.Model.Equipment.FilterInfo("Ha", 0, 0),
-            });
+            var wheel = new Mock<IFilterWheelRole>();
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, new OpenAstroAra.Core.Model.Equipment.FilterInfo("Ha", 0, 0)));
             var history = new AutofocusConditionGateTestHistory();
             var hfrs = new[] { 2.0, 2.1, 2.2, 2.3, 2.4 }; // 20% rising trend over the 2.0 low
             for (var i = 0; i < hfrs.Length; i++) {
@@ -228,19 +269,13 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public void FilterTrigger_ADeferralKeepsTheReferenceSoTheOwedFocusSurvives() {
-            var wheel = new Mock<OpenAstroAra.Equipment.Interfaces.Mediator.IFilterWheelMediator>();
-            wheel.Setup(w => w.GetInfo()).Returns(new OpenAstroAra.Equipment.Equipment.MyFilterWheel.FilterWheelInfo {
-                Connected = true,
-                SelectedFilter = new OpenAstroAra.Core.Model.Equipment.FilterInfo("Ha", 0, 0),
-            });
+            var wheel = new Mock<IFilterWheelRole>();
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, new OpenAstroAra.Core.Model.Equipment.FilterInfo("Ha", 0, 0)));
             var gate = new FakeGate();
             var sut = new AutofocusAfterFilterChange(wheel.Object, null, null, gate);
             sut.Initialize();
 
-            wheel.Setup(w => w.GetInfo()).Returns(new OpenAstroAra.Equipment.Equipment.MyFilterWheel.FilterWheelInfo {
-                Connected = true,
-                SelectedFilter = new OpenAstroAra.Core.Model.Equipment.FilterInfo("OIII", 0, 0),
-            });
+            wheel.Setup(w => w.GetReading()).Returns(new FilterWheelReading(true, new OpenAstroAra.Core.Model.Equipment.FilterInfo("OIII", 0, 0)));
             gate.Reason = "dew forming on the optics";
             Assert.That(sut.ShouldTrigger(null, LightExposure()), Is.False);
             Assert.That(sut.LastAutoFocusFilter, Is.EqualTo("Ha"), "the reference must survive the deferral");
@@ -263,6 +298,15 @@ namespace OpenAstroAra.Test {
                 "the latched fire lands on the NEXT check after recovery — it must not slip to exposure 4");
             Assert.That(sut.ShouldTrigger(LightExposure(), null), Is.False, "the cadence re-anchors on the fire");
             Assert.That(sut.ShouldTrigger(LightExposure(), null), Is.True, "two exposures later fires on cadence");
+        }
+
+        [Test]
+        public void ExposureCountTrigger_waits_for_the_next_light_frame_so_it_never_focuses_right_before_the_final_park() {
+            var sut = new AutofocusAfterExposures { AfterExposures = 1 };
+
+            Assert.That(sut.ShouldTrigger(LightExposure(), new ParkScope(new Mock<ITelescopeMediator>().Object, new Mock<IGuiderRole>().Object)), Is.False,
+                "the plan parks next: nobody needs that focus");
+            Assert.That(sut.ShouldTrigger(new Mock<ISequenceItem>().Object, LightExposure()), Is.True, "another light frame came after all: still owed");
         }
 
         [Test]

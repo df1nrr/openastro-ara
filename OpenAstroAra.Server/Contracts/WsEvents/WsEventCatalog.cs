@@ -93,15 +93,15 @@ public static class WsEventCatalog {
     // §57.8 — slew lifecycle, published from observed IsSlewing transitions in the telescope
     // status poll (every slew source: REST, sequencer, flip, recovery, park/home). started
     // payload { target_ra_hours?, target_dec_degrees?, ra_hours?, dec_degrees? } (targets only
-    // for coordinate slews); complete payload { final_ra_hours?, final_dec_degrees?,
-    // duration_seconds }; aborted payload { halted_ra_hours?, halted_dec_degrees?, reason }
+    // for coordinate slews, in the mount's own frame like the position, #2367); complete payload
+    // { final_ra_hours?, final_dec_degrees?, duration_seconds }; aborted payload { halted_ra_hours?, halted_dec_degrees?, reason }
     // published immediately from the §57.4 panic-stop path (which suppresses that episode's
     // complete event).
     public static readonly WsEvent TelescopeSlewStarted = new("telescope.slew_started");
     public static readonly WsEvent TelescopeSlewComplete = new("telescope.slew_complete");
     public static readonly WsEvent TelescopeSlewAborted = new("telescope.slew_aborted");
-    // #2044 — MeridianStopWatch stopped tracking at a mount limit (the meridian, with the flip off) and paused the
-    // active runs; it never slews or parks. Payload TelescopeLimitReachedPayload.
+    // #2044 — MeridianStopWatch stopped tracking at a mount limit (the meridian): with the flip off it paused the
+    // active runs too, with the flip on the plan waited for a person already (#2406, #2355). It never slews or parks. Payload TelescopeLimitReachedPayload.
     public static readonly WsEvent TelescopeLimitReached = new("telescope.limit_reached");
     // §63.18 — one event per guide frame while the guider is connected, straight from the
     // daemon's GuideStep stream: payload { frame, time_sec, ra_raw_px, dec_raw_px,
@@ -112,10 +112,12 @@ public static class WsEventCatalog {
     public static readonly WsEvent GuiderStep = new("guider.step");
     // §63.18 — PHD2's non-step session events, one per PHD2 message, so the client can draw the
     // markers PHD2's own graph draws: payload { kind, ... } with kind = dithered {dx_px, dy_px} |
+    // settle_begin (#2072: a guide or dither settle starts; a start's follows guiding_started) |
     // settling {distance_px, time_sec, settle_time_sec} | settle_done {status, error?} |
     // star_lost {frame?, star_mass?, snr?, distance_px?, status?, error?} | calibration_started |
     // calibrating {direction, frame = step, distance_px, dx_px, dy_px} (one per calibration step) |
     // calibration_complete | calibration_failed {error?} | guiding_started | guiding_stopped |
+    // camera_reconnect_failed {error} (#1871: re-read GET /equipment/guider for guide_camera_lost) |
     // paused | resumed | lock_position_lost | guiding_assistant_progress {state} |
     // guiding_assistant_done {state, error?} (#1364 item 4 — re-read GET /equipment/guider/live/assistant
     // for the figures). Detail fields are omitted when PHD2 sent none.
@@ -139,7 +141,7 @@ public static class WsEventCatalog {
     // darks belong to the previous camera and should be rebuilt. Payload: {reason: "guide_camera_changed"}.
     public static readonly WsEvent GuiderDarkLibraryInvalidated = new("guider.dark_library.invalidated");
     // §45 polar alignment — the routine lifecycle (started/stopped) plus the engine's live stream:
-    // progress per solved iteration ({iteration, altitude/azimuth/total_error_arcmin, zone, solved}),
+    // progress per solved iteration ({iteration, altitude/azimuth/total_error_arcmin, zone?, solved, readout_caution?}),
     // frame_started when a capture begins ({frame_id, exposure_seconds}), frame_complete per capture
     // ({frame_id, solved, consecutive_solve_failures, exposure_seconds, capture_ms, solve_ms?, ra_deg?,
     // dec_deg?}), paused when
@@ -152,22 +154,24 @@ public static class WsEventCatalog {
     public static readonly WsEvent PolarAlignFrameComplete = new("polar_align.frame_complete");
     public static readonly WsEvent PolarAlignPaused = new("polar_align.paused");
     public static readonly WsEvent PolarAlignError = new("polar_align.error");
-    // Stages: stage when the routine moves to a new stage ({stage, state}); checked when the three-point check has its
-    // result (the PolarAlignCheckResultDto fields). needs_home was retired by #2048: the routine never sends the mount Home.
-    // started and progress also carry {stage}; started also carries {hand_turn} (#2083).
+    // Stages: stage on every chain state change ({stage, state, check_solves_done, check_solves_total, check_result once
+    // known}); after Done the chain is homing, checking, homing on a mount that finds Home (checking alone on one that does
+    // not). Measure again goes through homing (on a mount that finds Home) and seeding with the stage still align. checked is
+    // terminal, sent once the mount is back Home (the PolarAlignCheckResultDto fields). needs_home was retired by #2048.
+    // started and progress also carry {stage}.
     public static readonly WsEvent PolarAlignStage = new("polar_align.stage");
     public static readonly WsEvent PolarAlignChecked = new("polar_align.checked");
     // #1971 — the Polar Aligner's state in a running routine, on every change: {state, moves,
     // axis?, arcmin?, seconds?, cause?, device_text?} (PolarAlignCorrectionDto).
     public static readonly WsEvent PolarAlignCorrection = new("polar_align.correction");
-    // #2083 — a hand-turn run waiting for the user to turn the RA axis, after each solve while it waits and once more
-    // when it takes the turn: {point, direction, target_deg, turned_deg?, waiting} (PolarAlignHandTurnDto).
-    public static readonly WsEvent PolarAlignHandTurn = new("polar_align.hand_turn");
+    // polar_align.hand_turn was retired by #2170: Polar Align has no hand-turn run.
 
     // §59.10 — collimation health verdict, a free byproduct of a completed autofocus sweep on an obstructed
     // scope (SCT/Mak/RC/Newtonian). Emitted once per sweep when the donut stars yield a confident read;
     // refractors / in-focus fields produce no donut and are skipped. Payload:
-    // { severity, offset_percent, direction_degrees, stars_used }.
+    // { severity, offset_percent, direction_degrees, stars_used, focuser_position, at_least }. The direction is that of
+    // the picture taken at focuser_position: a shadow off the axis changes sides when the focuser crosses focus.
+    // at_least = a mirror is tilted and offset_percent is a lower limit, so the severity can be higher too (#2363).
     public static readonly WsEvent AutofocusCollimationVerdict = new("autofocus.collimation_verdict");
 
     // §59.15 — the Smart Focus run lifecycle (§59.2 one-frame runner). `started` fires ONCE per AF run
@@ -186,7 +190,7 @@ public static class WsEventCatalog {
     // (measured at best focus when the confirmation frame read, else the fit's prediction), final_stars?,
     // duration_seconds, probes } — probes = Smart shots taken, or for Classic the probes on the run record
     // (coarse, dropped and the §59.7 backlash shots included; a re-centred sweep's earlier attempts are not), backlash_up_steps? +
-    // backlash_verified? (§59.7, a Classic sweep whose backlash probe measured). `failed` closes an unsuccessful one: { reason, restored_position? } —
+    // backlash_verified? (§59.7, a Classic sweep whose backlash probe ran and measured). `failed` closes an unsuccessful one: { reason, restored_position? } —
     // reason "cancelled" is the user's Cancel (POST /api/v1/autofocus/cancel). The full run (every probe,
     // the sampled fit curve, the rendered frame) rehydrates from GET /api/v1/autofocus/state.
     public static readonly WsEvent AutofocusStepComplete = new("autofocus.step_complete");
@@ -281,11 +285,15 @@ public static class WsEventCatalog {
 
     // Phase 9 — server lifecycle + notifications + storage
     public static readonly WsEvent ServerRestartImminent = new("server.restart_imminent");
-    // #1865 — restart-on-idle asked while a run is active: server.restart_pending { reason, requested_utc };
-    // the restart follows (server.restart_imminent) when the run ends.
+    // #1865 — a restart-on-idle waits for work on the rig: server.restart_pending { reason, requested_utc }; the restart
+    // follows (server.restart_imminent) when that ends. Sent again when new work starts inside the 2 s notice (#1951).
     public static readonly WsEvent ServerRestartPending = new("server.restart_pending");
     // #1951 — a queued restart-on-idle was cancelled: server.restart_cancelled { reason, cancelled_utc }.
     public static readonly WsEvent ServerRestartCancelled = new("server.restart_cancelled");
+
+    // A notification was added to the list (GET /api/v1/notifications), so a connected app reads the list now instead of
+    // at its next poll. Payload NotificationPostedPayload; the words stay in the list.
+    public static readonly WsEvent NotificationPosted = new("notification.posted");
 
     // §29 — a block device appeared or vanished, or the store mount came/went;
     // clients re-fetch device+space state (empty payload by design).
@@ -320,11 +328,25 @@ public static class WsEventCatalog {
     /// (ws-events.json) reads the payload shape from these types; an event not listed here keeps a hand-built payload.
     /// </summary>
     public static readonly IReadOnlyDictionary<string, Type> Payloads = new Dictionary<string, Type> {
+        [EquipmentStateChanged.Token] = typeof(EquipmentStateChangedPayload),
+        [EquipmentConnected.Token] = typeof(EquipmentConnectionPayload),
+        [EquipmentDisconnected.Token] = typeof(EquipmentConnectionPayload),
+        [EquipmentConnectionFailed.Token] = typeof(EquipmentConnectionPayload),
+        [EquipmentFault.Token] = typeof(EquipmentFaultPayload),
+        [FilterWheelManualSwap.Token] = typeof(FilterWheelManualSwapPayload),
+        [SwitchValueMismatch.Token] = typeof(SwitchValueMismatchPayload),
         [CameraExposureStarted.Token] = typeof(ExposureStartedPayload),
         [CameraExposureComplete.Token] = typeof(ExposureCompletePayload),
         [CameraExposureFailed.Token] = typeof(ExposureFailedPayload),
+        [FrameComplete.Token] = typeof(FrameCompletePayload),
+        [FrameAnalyzed.Token] = typeof(FrameAnalyzedPayload),
+        [FramePreviewVariantEvicted.Token] = typeof(FramePreviewVariantEvictedPayload),
         [EndNightProgress.Token] = typeof(EndNightProgressPayload),
+        [TelescopeSlewStarted.Token] = typeof(TelescopeSlewStartedPayload),
+        [TelescopeSlewComplete.Token] = typeof(TelescopeSlewCompletePayload),
+        [TelescopeSlewAborted.Token] = typeof(TelescopeSlewAbortedPayload),
         [TelescopeLimitReached.Token] = typeof(TelescopeLimitReachedPayload),
+        [NotificationPosted.Token] = typeof(NotificationPostedPayload),
     };
 
     /// <summary>
@@ -366,7 +388,6 @@ public static class WsEventCatalog {
         PolarAlignStage,
         PolarAlignChecked,
         PolarAlignCorrection,
-        PolarAlignHandTurn,
         AutofocusCollimationVerdict,
         AutofocusStarted,
         AutofocusShotComplete,
@@ -421,6 +442,7 @@ public static class WsEventCatalog {
         ServerRestartImminent,
         ServerRestartPending,
         ServerRestartCancelled,
+        NotificationPosted,
         StorageDevicesChanged,
         DataManagerDownloadProgress,
         DataManagerDownloadComplete,

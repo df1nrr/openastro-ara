@@ -2,9 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryMouseButton;
 import 'dart:convert';
+import 'package:openastroara/models/guider_status.dart';
+import 'package:openastroara/state/guider/guider_state.dart';
+import 'package:openastroara/models/verify_position_result.dart';
+import 'package:openastroara/services/plate_solve_api.dart';
+import 'package:openastroara/state/plate_solve/plate_solve_api_state.dart';
 import 'package:openastroara/state/imaging/exposure_state.dart';
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart' show RenderBox, RenderParagraph;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,13 +21,17 @@ import 'package:openastroara/state/settings/phd2_settings_state.dart';
 import '../../support/phd2_section.dart';
 import 'package:openastroara/state/simple_messages_state.dart';
 import 'package:openastroara/state/time_sync_state.dart';
+import 'package:openastroara/services/custom_targets_service.dart';
 import 'package:openastroara/services/dso_catalog_service.dart';
+import 'package:openastroara/state/sky_atlas/custom_targets_state.dart';
 import 'package:openastroara/state/sky_atlas/dso_catalog_state.dart';
 import 'package:dio/dio.dart';
 import 'package:openastroara/models/sequence/imaging_run_body.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
 import 'package:openastroara/models/sequence/nina_dom.dart'
-    show childrenOf, conditionsOf;
+    show childrenOf, conditionsOf, triggersOf;
+import 'package:openastroara/models/sequence/trigger_catalog.dart'
+    show meridianFlipTriggerType;
 import 'package:openastroara/models/sequence/instruction_catalog.dart'
     show
         parkScopeType,
@@ -32,14 +41,14 @@ import 'package:openastroara/models/sequence/instruction_catalog.dart'
         switchFilterType;
 import 'package:openastroara/models/sequence/condition_catalog.dart'
     show timeConditionType, timeProviders;
-import 'package:openastroara/util/tonight_sky_local.dart'
-    show darkStart, nightEnd;
 import 'package:openastroara/state/simple_recent_state.dart';
 import 'package:openastroara/state/stats/stats_targets_state.dart';
 import 'package:openastroara/models/stats/stats_target.dart';
 import 'package:openastroara/models/sky_model_calibration.dart';
+import 'package:openastroara/screens/simple/phone_sheet.dart';
 import 'package:openastroara/screens/simple/simple_plan_panel.dart';
 import 'package:openastroara/l10n/l10n.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/services/sequence_api.dart';
 import 'package:openastroara/services/server_api.dart';
 import 'package:openastroara/state/ws/client_session_state.dart' show serverApiFactoryProvider;
@@ -58,7 +67,9 @@ import 'package:openastroara/state/settings/filter_set_state.dart';
 import 'package:openastroara/state/settings/optics_settings_state.dart';
 import 'package:openastroara/state/settings/site_settings_state.dart';
 import 'package:openastroara/state/album/album_art.dart';
+import 'package:openastroara/state/sky_atlas/plan_framing_state.dart';
 import 'package:openastroara/state/sky_atlas/planetarium_selection_state.dart';
+import 'package:openastroara/state/sky_atlas/sky_atlas_state.dart' show planetariumCommandProvider;
 import 'package:openastroara/state/setup/setup_readiness.dart';
 import 'package:openastroara/state/simple_preflight_state.dart'
     show nightPolarAlignStateProvider;
@@ -71,14 +82,17 @@ import 'package:openastroara/models/sequence/draft_sequence.dart';
 import 'package:openastroara/services/draft_sequence_service.dart';
 import 'package:openastroara/state/sequencer/draft_sequences_state.dart';
 import 'package:openastroara/models/ws_event.dart';
+import 'package:openastroara/models/ws_event_types.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
-import 'package:openastroara/widgets/stop_mount_overlay.dart' show SlewWsEvents;
 import 'package:openastroara/models/library/live_library.dart';
 import 'package:openastroara/state/library/live_library_state.dart';
 
 import '../../support/fake_section_rig.dart';
 import 'selection_tint_contrast.dart';
+import 'package:openastroara/state/settings/imaging_defaults_state.dart';
 import '../../support/imaging_sections.dart';
+import '../../support/real_fonts.dart';
+import '../../support/settings_values.dart';
 
 const _m42 = PlanetariumSelection(
     name: 'M42', kind: 'Nebula', raHours: 5.59, decDeg: -5.39, raJ2000Hours: 5.59, decJ2000Deg: -5.39, altDeg: 30, maxAltDeg: 45);
@@ -182,11 +196,16 @@ class _Seq implements SequenceClient {
 
   /// What start throws instead, as the daemon refuses.
   Object? startError;
+  /// [startError] only for the first start (item L).
+  bool startErrorOnce = false;
   /// Holds start until completed (a slow link).
   Completer<void>? startGate;
   @override
   Future<String> start(String id) async {
-    if (startError case final e?) throw e;
+    if (startError case final e?) {
+      if (startErrorOnce) startError = null;
+      throw e;
+    }
     await startGate?.future;
     return _op('start $id');
   }
@@ -200,15 +219,34 @@ class _Seq implements SequenceClient {
   @override
   Future<String> pause(String id) async => _op('pause $id');
   @override
-  Future<String> resume(String id, {bool recenter = true, bool refocus = false}) async =>
-      _op('resume $id${recenter ? '' : ' no-recenter'}${refocus ? ' refocus' : ''}');
+  Future<String> pauseAfterFrame(String id) async => _op('pause-after-frame $id');
+  @override
+  Future<String> resume(String id, {bool recenter = true, bool refocus = false}) async {
+    if (resumeError case final e?) throw e;
+    return _op('resume $id${recenter ? '' : ' no-recenter'}${refocus ? ' refocus' : ''}');
+  }
+
+  /// What resume throws instead.
+  Object? resumeError;
+  /// What skipTarget throws instead.
+  Object? skipError;
+  @override
+  Future<String> skipTarget(String id) async {
+    if (skipError case final e?) throw e;
+    return _op('skip-target $id');
+  }
+
+  /// The rig's own count per target (#1875).
+  Map<String, List<int>>? planFrames;
+  @override
+  Future<Map<String, List<int>>?> getPlanFrames(String id) async => planFrames;
   String _op(String c) {
     calls.add(c);
     return 'op';
   }
 
   @override
-  Future<SequenceRunStateInfo?> getRunState(String id) async => runState;
+  Future<SequenceRunStateInfo?> getRunState(String id) async => runState?.sequenceId == id ? runState : null;
   @override
   Future<SequencePage> list({int limit = 50, String? cursor}) async => const SequencePage(items: []);
   @override
@@ -217,8 +255,19 @@ class _Seq implements SequenceClient {
   void noSuchMethod(Invocation invocation) => throw UnimplementedError('${invocation.memberName}');
 }
 
-SequenceRunStateInfo _imaging(int frames, {SequenceRunState state = SequenceRunState.running}) =>
-    SequenceRunStateInfo(sequenceId: 'seq-1', state: state, framesCaptured: frames);
+SequenceRunStateInfo _imaging(int frames, {SequenceRunState state = SequenceRunState.running, String? block}) =>
+    SequenceRunStateInfo(
+        sequenceId: 'seq-1', state: state, framesCaptured: frames, planFramesDone: frames, currentBlockName: block);
+
+class _Solver implements PlateSolveApi {
+  static const found = VerifyPositionResult(
+      success: true, solvedRaHours: 0.71, solvedDecDegrees: 41.3, mountRaHours: 0.7, mountDecDegrees: 41.2,
+      solvedToMountArcmin: 8, exposureSeconds: 2);
+  @override
+  Future<VerifyPositionResult> verifyPosition({double? exposureSeconds}) async => found;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError('${invocation.memberName}');
+}
 
 class _Sel extends PlanetariumSelectionNotifier {
   _Sel(this.value);
@@ -255,16 +304,40 @@ void _whole(WidgetTester tester, Finder text) {
 class _Optics extends OpticsSettingsNotifier {
   @override
   LoadedSection<OpticsSettings> build() => const LoadedSection(
-    value: OpticsSettings(
+    value: TestOpticsSettings(
       focalLengthMm: 447, reducerFactor: 1.0, sensorWidthPx: 6248, sensorHeightPx: 4176, pixelSizeUm: 3.76, apertureMm: 91),
     source: SectionSource.rig,
   );
 }
 
+// The rig's optics, still without a number.
+class _NoOptics extends OpticsSettingsNotifier {
+  @override
+  LoadedSection<OpticsSettings> build() =>
+      const LoadedSection(value: TestOpticsSettings(), source: SectionSource.rig);
+}
+
+class _Saved extends CustomTargetsNotifier {
+  final kept = <CustomTarget>[];
+  @override
+  Future<List<CustomTarget>> build() async => const [];
+  @override
+  Future<void> remember(CustomTarget t) async => kept.add(t);
+}
+
 class _Electronics extends CameraElectronicsNotifier {
   @override
   LoadedSection<CameraElectronics> build() => const LoadedSection(
-        value: CameraElectronics(readNoiseE: 0.7, fullWellE: 50000, electronsPerAdu: 0.8, quantumEfficiencyPeak: 0.8),
+        value: TestCameraElectronics(readNoiseE: 0.7, fullWellE: 50000, electronsPerAdu: 0.8, quantumEfficiencyPeak: 0.8),
+        source: SectionSource.rig,
+      );
+}
+
+// The same camera before the user entered its read noise.
+class _NoReadNoise extends CameraElectronicsNotifier {
+  @override
+  LoadedSection<CameraElectronics> build() => const LoadedSection(
+        value: TestCameraElectronics(fullWellE: 50000, electronsPerAdu: 0.8, quantumEfficiencyPeak: 0.8),
         source: SectionSource.rig,
       );
 }
@@ -272,7 +345,13 @@ class _Electronics extends CameraElectronicsNotifier {
 class _Site extends SiteSettingsNotifier {
   @override
   LoadedSection<SiteSettings> build() =>
-      LoadedSection(value: SiteSettings(bortleClass: 6), source: SectionSource.rig);
+      LoadedSection(value: TestSiteSettings(bortleClass: 6), source: SectionSource.rig);
+}
+
+class _AGuider extends GuiderStatusNotifier {
+  @override
+  Future<GuiderStatus?> build() async =>
+      GuiderStatus.fromJson({'device_id': 'g', 'name': 'Guider', 'state': 'connected', 'runtime': {'state': 'stopped'}});
 }
 
 /// A filter wheel the daemon retains, or none.
@@ -325,6 +404,14 @@ final _rig = <Object>[
   skyModelCalibrationProvider.overrideWith(_NoSkyModel.new),
 ];
 
+/// A queue that refused the last target.
+class _Refused extends SimpleRunNotifier {
+  _Refused(this.why);
+  final String why;
+  @override
+  SimpleRun build() => SimpleRun(error: why);
+}
+
 Future<ProviderContainer> _pump(
   WidgetTester tester,
   _Seq seq,
@@ -334,9 +421,13 @@ Future<ProviderContainer> _pump(
   List<PlanningFilter> filters = _lrgb,
   bool filtersLoaded = true,
   List<TonightSkyObject> tonight = const [],
+  // Aligned tonight, so a start asks no polar alignment question.
+  SetupStepState polar = SetupStepState.done,
+  Locale? locale,
 }) async {
   final container = ProviderContainer(
     overrides: [
+      nightPolarAlignStateProvider.overrideWithValue(polar),
       filterWheelProvider.overrideWith(() => _Wheel(true)),
       ...overrides.cast(),
       tonightSkyProvider.overrideWith((ref) async => tonight),
@@ -349,16 +440,31 @@ Future<ProviderContainer> _pump(
     ],
   );
   addTearDown(container.dispose);
-  // Tall enough for the sheet, tracker and shutter stacked in one column.
-  tester.view.physicalSize = const Size(1024, 1100);
+  // A phone held upright, tall enough for the sheet, tracker and shutter
+  // stacked in one column.
+  tester.view.physicalSize = const Size(390, 3200);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(UncontrolledProviderScope(
     container: container,
-    child: MaterialApp(home: Scaffold(body: Center(child: child))),
+    child: _inSheet(child, locale: locale),
   ));
   await tester.pumpAndSettle();
   return container;
+}
+
+/// [child] in the sheet a phone shows Plan in.
+Widget _inSheet(Widget child, {Locale? locale}) =>
+    MaterialApp(
+        locale: locale,
+        localizationsDelegates: appLocalizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(body: Center(child: PhoneSheet(title: 'Plan', child: child))));
+
+/// With a target picked, the search and the lists are behind this row.
+Future<void> _openFind(WidgetTester tester) async {
+  await tester.tap(find.byKey(const Key('simple-run-find')));
+  await tester.pump();
 }
 
 /// Records Emergency Stop calls, as the button's own tests do.
@@ -465,8 +571,11 @@ ProfileApi _filterRig(FilterSetSettings v) =>
     FakeSectionRig({'filter-set': ProfileApi.filterSetToJson(v)}).api();
 
 void main() {
+  // The sheet at a phone's width: the test font's squares would not fit.
+  setUpAll(loadRealFonts);
+
   test('the first plan: LRGB from the set, one unnamed row without a choice', () {
-    final lrgb = simpleRunDefaultPlan(_lrgb, 300);
+    final lrgb = simpleRunDefaultPlan(_lrgb, (_) => 300);
     expect(lrgb.map((s) => s.filterName), ['L', 'R', 'G', 'B']);
     expect(lrgb.map((s) => s.frameCount), [15, 15, 15, 15]);
     expect(lrgb.first.exposureSeconds, 300);
@@ -474,18 +583,18 @@ void main() {
     final narrow = simpleRunDefaultPlan(const [
       PlanningFilter(name: 'Ha', kind: FilterKind.ha),
       PlanningFilter(name: 'OIII', kind: FilterKind.oiii),
-    ], 180);
+    ], (_) => 180);
     expect(narrow.map((s) => s.filterName), ['Ha', 'OIII']);
     expect(narrow.first.frameCount, 30);
 
-    final osc = simpleRunDefaultPlan(const [PlanningFilter(name: 'OSC', kind: FilterKind.osc)], 60);
+    final osc = simpleRunDefaultPlan(const [PlanningFilter(name: 'OSC', kind: FilterKind.osc)], (_) => 60);
     expect(osc, hasLength(1));
     expect(osc.single.filterName, '');
     expect(osc.single.frameCount, 60);
   });
 
   test('a plan for a rig that cannot change filters is one unnamed row (#1737)', () {
-    final rows = simpleRunDefaultPlan(_lrgb, 300, canChangeFilters: false);
+    final rows = simpleRunDefaultPlan(_lrgb, (_) => 300, canChangeFilters: false);
     expect(rows, hasLength(1));
     expect(rows.single.filterName, '');
     expect(rows.single.frameCount, 60);
@@ -510,8 +619,8 @@ void main() {
       return sel;
     }
 
-    expect((await pick(const SiteSettings())).altDeg, isNull);
-    expect((await pick(const SiteSettings(latitudeDeg: -33, longitudeDeg: 10))).altDeg, isNotNull);
+    expect((await pick(const TestSiteSettings())).altDeg, isNull);
+    expect((await pick(const TestSiteSettings(latitudeDeg: -33, longitudeDeg: 10))).altDeg, isNotNull);
   });
 
   group('frames fill the dark window', () {
@@ -538,6 +647,7 @@ void main() {
           tonightSkyProvider.overrideWith((ref) async => tonight),
           planetariumSelectionProvider.overrideWith(() => _Sel(_m31)),
           if (filtersLoaded) filterSetProvider.overrideWith(() => _Filters()),
+          imagingDefaultsFromRig(),
         ],
       );
       addTearDown(c.dispose);
@@ -675,15 +785,15 @@ void main() {
       FilterPlanStep(filterName: 'G', exposureSeconds: 5, frameCount: 15),
       FilterPlanStep(filterName: 'B', exposureSeconds: 5, frameCount: 15),
     ];
-    expect(simpleRunSuggestion(lrgb, [120, 180, 180, 180]), 'L 2 min · GB 3 min');
-    expect(simpleRunSuggestion(lrgb, [5, 180, 5, 5]), isNull);
+    expect(simpleRunSuggestion(_en, lrgb, [120, 180, 180, 180]), 'L 2 min · GB 3 min');
+    expect(simpleRunSuggestion(_en, lrgb, [5, 180, 5, 5]), isNull);
     const narrow = [
       FilterPlanStep(filterName: 'Ha', exposureSeconds: 60, frameCount: 30),
       FilterPlanStep(filterName: 'OIII', exposureSeconds: 60, frameCount: 30),
     ];
-    expect(simpleRunSuggestion(narrow, [300, 300]), 'Ha/OIII 5 min');
+    expect(simpleRunSuggestion(_en, narrow, [300, 300]), 'Ha/OIII 5 min');
     const osc = [FilterPlanStep(filterName: '', exposureSeconds: 5, frameCount: 60)];
-    expect(simpleRunSuggestion(osc, [90]), '90 s');
+    expect(simpleRunSuggestion(_en, osc, [90]), '90 s');
   });
 
   test('the chip reads the plan\'s total imaging time: the created plan, else the sheet\'s rows', () {
@@ -715,18 +825,6 @@ void main() {
     expect(sel.altDeg, 71.4);
     expect(sel.belowHorizon, isFalse);
     expect(simpleSelectionOf(later).belowHorizon, isTrue);
-  });
-
-  test('the altitude of a position from the site at a moment', () {
-    // At J2000.0 the sidereal time at longitude 0 is 280.46°: a star there with the site's declination is overhead.
-    final utc = DateTime.utc(2000, 1, 1, 12);
-    expect(simpleAltitudeDeg(280.46, -33, latitudeDeg: -33, longitudeDeg: 0, utc: utc), closeTo(90, 0.1));
-    expect(simpleAltitudeDeg(100.46, -33, latitudeDeg: -33, longitudeDeg: 0, utc: utc), closeTo(-24, 0.1),
-        reason: 'twelve hours from the meridian');
-    // Away from the epoch and off the prime meridian: the time and the site both count (review, #1708).
-    // The expected value is from the IAU 1982 sidereal-time polynomial, not this formula.
-    expect(simpleAltitudeDeg(10.68, 41.27, latitudeDeg: 40, longitudeDeg: -75, utc: DateTime.utc(2026, 11, 9, 3)),
-        closeTo(84.08, 0.05));
   });
 
   test('an object outside the ranking still gets its real altitude, so it is not called below the horizon', () {
@@ -774,7 +872,7 @@ void main() {
     expect(simpleRunDuration(6 * 3600 + 20 * 60), '6 h 20 min');
   });
 
-  // The sheet, the tracker and the shutter together, as on the rail.
+  // The sheet, the tracker and the shutter together.
   Future<(ProviderContainer, _Seq)> run(WidgetTester tester,
       {PlanetariumSelection? sel = _m31, List<Object> overrides = const [], VoidCallback? onTracker}) async {
     final seq = _Seq();
@@ -817,6 +915,28 @@ void main() {
   List<String?> blocks(_Seq seq) =>
       [for (final c in childrenOf(seq.bodies.values.first)) c['Name'] as String?];
 
+  testWidgets('a queued target has one meridian flip trigger, on the Imaging group that holds its filter loops', (tester) async {
+    final (c, seq) = await run(tester);
+    await create(tester);
+
+    final target = childrenOf(seq.bodies.values.single).firstWhere((b) => b['Name'] == 'M31');
+    Iterable<Map<String, dynamic>> nodes(Map<String, dynamic> n) sync* {
+      yield n;
+      for (final k in childrenOf(n)) {
+        yield* nodes(k);
+      }
+    }
+    int flips(Map<String, dynamic> n) =>
+        triggersOf(n).where((t) => t[r'$type'] == meridianFlipTriggerType).length;
+    final carriers = nodes(target).where((n) => flips(n) > 0).toList();
+    expect(carriers.map((n) => n['Name']), [kImagingGroupName]);
+    expect(flips(carriers.single), 1);
+    expect(childrenOf(target), contains(carriers.single));
+    final loops = [for (final k in childrenOf(carriers.single)) if ('${k['Name']}'.endsWith(' Imaging')) k['Name']];
+    expect(loops, hasLength(c.read(simpleRunPlanProvider).length), reason: 'every filter of the plan');
+    expect(loops.length, greaterThan(1));
+  });
+
   testWidgets("#1757 a target set to After target shoots its filters' flats right after its frames, asking for a screen with no panel", (tester) async {
     final (c, seq) = await run(tester);
     expect(c.read(simpleRunFlatsProvider), SimpleTargetFlats.none, reason: 'no flats unless asked');
@@ -828,7 +948,11 @@ void main() {
     final target = childrenOf(seq.bodies.values.single).firstWhere((b) => b['Name'] == 'M31');
     final kids = childrenOf(target);
     final types = [for (final k in kids) k[r'$type']];
-    final lastLight = kids.lastIndexWhere((k) => '${k['Name']}'.endsWith(' Imaging'));
+    // The plan's filter loops sit in one Imaging group (a plan of one filter has one loop).
+    final lastLight = kids.lastIndexWhere((k) => k['Name'] == kImagingGroupName || '${k['Name']}'.endsWith(' Imaging'));
+    expect(lastLight, isNonNegative, reason: 'the target has light frames');
+    expect(c.read(simpleRunPlanProvider).length, greaterThan(1));
+    expect(kids[lastLight]['Name'], kImagingGroupName);
     final flats = [for (var i = 0; i < types.length; i++) if (types[i] == flatPanelFlatsType) i];
     expect(flats, hasLength(c.read(simpleRunPlanProvider).length), reason: 'one set per filter');
     expect(flats.first, greaterThan(lastLight), reason: 'after its last frame, at its rotator angle');
@@ -855,6 +979,72 @@ void main() {
     expect(c.read(simpleRunProvider).targets.last.name, kEndFlatsBlockName);
   });
 
+  testWidgets('Guiding Off on the plan sheet queues the target without guiding and says so in the list', (tester) async {
+    final c = await _pump(
+      tester,
+      _Seq(),
+      SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          SimpleRunPanel(onAdd: () {}, onEdit: (_) {}),
+        ]),
+      ),
+      overrides: [guiderStatusProvider.overrideWith(_AGuider.new), phd2FromRig()],
+    );
+    await tester.ensureVisible(find.byKey(const Key('simple-run-guiding-off')));
+    await tester.tap(find.byKey(const Key('simple-run-guiding-off')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('simple-run-queue')));
+    await create(tester);
+    expect(c.read(simpleRunProvider).targets.single.guide, isFalse);
+    expect(find.textContaining('not guided'), findsOneWidget);
+  });
+
+  testWidgets('the plan sheet shows the framing it will send, the list its angle, and Clear framing drops it', (tester) async {
+    final c = await _pump(
+      tester,
+      _Seq(),
+      SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          SimpleRunPanel(onAdd: () {}, onEdit: (_) {}),
+        ]),
+      ),
+    );
+    final row = find.byKey(const Key('simple-run-framing'));
+    void frame(double ra, double dec, {String name = 'M31'}) => c
+        .read(planFramingProvider.notifier)
+        .set(PlanFraming(on: true, raDeg: ra, decDeg: dec, rotationDeg: 35, name: name));
+    expect(row, findsNothing);
+    frame(10.65, 41.27, name: 'M42');
+    await tester.pump();
+    expect(row, findsNothing, reason: 'the box is on another target');
+    frame(10.655, 41.271);
+    await tester.pump();
+    expect(find.text('Framing 35°'), findsOneWidget, reason: 'within an arcminute is on it');
+    frame(10.65, 41.5);
+    await tester.pump();
+    expect(find.text('Framing 35° · off center'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('simple-run-framing-clear')));
+    await tester.tap(find.byKey(const Key('simple-run-framing-clear')));
+    await tester.pump();
+    expect(row, findsNothing);
+    expect(c.read(planetariumCommandProvider), {'type': 'frameOff'}, reason: 'the box goes from the map too');
+
+    frame(10.65, 41.5);
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('simple-run-queue')));
+    await create(tester);
+    expect(c.read(simpleRunProvider).targets.single.positionAngleDeg, 35);
+    expect(find.textContaining(' · 35°'), findsOneWidget);
+  });
+
+  testWidgets('no guider on the rig: the plan sheet has no Guiding choice', (tester) async {
+    await run(tester);
+    expect(find.byKey(const Key('simple-run-guiding')), findsNothing);
+  });
+
   testWidgets('#1757 the Flats row reads as Flats to screen readers', (tester) async {
     final handle = tester.ensureSemantics();
     await run(tester);
@@ -877,14 +1067,14 @@ void main() {
   }
 
   group('the Queue, through its own interface (no sheet)', () {
-    Future<(ProviderContainer, _Seq)> queue({bool createFails = false, bool api = true, Locale? locale}) async {
+    Future<(ProviderContainer, _Seq)> queue({bool createFails = false, bool api = true, Locale? locale, bool defaults = true}) async {
       final seq = _Seq()..createFails = createFails;
       final c = ProviderContainer(overrides: [
         ..._rig.cast(),
         if (locale != null) appLocaleProvider.overrideWith(() => _Locale(locale)),
         draftSequenceServiceProvider.overrideWithValue(_MemDraftService()),
         tonightSkyProvider.overrideWith((ref) async => const <TonightSkyObject>[]),
-        ...imagingSectionsFromRig(),
+        if (defaults) ...imagingSectionsFromRig(),
         sequenceApiProvider.overrideWith((ref) => api ? seq : null),
         planetariumSelectionProvider.overrideWith(() => _Sel(_m31)),
         filterSetProvider.overrideWith(() => _Filters()),
@@ -898,6 +1088,16 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       return (c, seq);
     }
+
+    test('the imaging defaults not loaded: no rows, and Add to queue says why with nothing sent', () async {
+      // ADR 0015 rule 3: no client default sub stands in for the profile's.
+      final (c, seq) = await queue(defaults: false);
+      expect(c.read(imagingDefaultsProvider).value, isNull, reason: 'precondition: not loaded');
+      expect(c.read(simpleRunPlanProvider), isEmpty);
+      expect(await c.read(simpleRunProvider.notifier).create(), isFalse);
+      expect(seq.calls, isEmpty);
+      expect(c.read(simpleRunProvider).error, contains('Not loaded'));
+    });
 
     test('every path that writes a Simple Mode target asks the Guider to calibrate (#1716)', () async {
       final (c, seq) = await queue();
@@ -914,6 +1114,11 @@ void main() {
       final t = c.read(simpleRunProvider).targets.single;
       expect(await n.edit(0, t.steps), isTrue);
       expectBlocks(1, 'edit');
+      // With no other target, the removal would delete the queue.
+      c.read(planetariumSelectionProvider.notifier).set(_m42);
+      expect(await n.create(), isTrue);
+      await n.remove(0);
+      expectBlocks(1, 'remove');
       expect(await n.restore(t, 0), isTrue);
       expectBlocks(2, 'restore');
     });
@@ -1030,7 +1235,7 @@ void main() {
 
   group('the plan window (#1875 slice 6)', () {
     // Greenwich night, 20:00 UTC: M31 stands above 30° for hours.
-    const atl = SiteSettings(
+    const atl = TestSiteSettings(
       latitudeDeg: 51.477833,
       longitudeDeg: -0.0015,
       twilightDefinition: TwilightDefinition.astronomical,
@@ -1060,7 +1265,7 @@ void main() {
     });
 
     testWidgets(
-      'the picked target is a card at the top: name, altitude now, hours left above 30°',
+      'the picked target is a card over its filters: name, altitude now, hours left above 30°',
       (tester) async {
         await _pump(tester, _Seq(), sheet(), overrides: rig);
         final card = find.byKey(const Key('simple-run-target-card'));
@@ -1077,9 +1282,9 @@ void main() {
           findsOneWidget,
         );
         expect(
-          tester.getTopLeft(card).dy,
+          tester.getBottomLeft(card).dy,
           lessThan(
-            tester.getTopLeft(find.byKey(const Key('simple-run-search'))).dy,
+            tester.getTopLeft(find.byKey(const Key('simple-run-filter-L'))).dy,
           ),
         );
       },
@@ -1147,7 +1352,7 @@ void main() {
           overrides: [
             siteSettingsProvider.overrideWith(
               () =>
-                  _SiteAt(const SiteSettings(latitudeDeg: 0, longitudeDeg: 0)),
+                  _SiteAt(const TestSiteSettings(latitudeDeg: 0, longitudeDeg: 0)),
             ),
             clockProvider.overrideWithValue(() => night),
             simpleRecentProvider.overrideWith(
@@ -1197,16 +1402,12 @@ void main() {
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: c,
-            child: MaterialApp(
-              home: Scaffold(
-                body: Center(
-                  child: SimpleRunSheet(
-                    editing: 0,
-                    onShowSky: () {},
-                    onPickInSky: () {},
-                    onCreated: () {},
-                  ),
-                ),
+            child: _inSheet(
+              SimpleRunSheet(
+                editing: c.read(simpleRunProvider).targets[0].name,
+                onShowSky: () {},
+                onPickInSky: () {},
+                onCreated: () {},
               ),
             ),
           ),
@@ -1218,19 +1419,26 @@ void main() {
     );
 
     testWidgets(
-      'the card reads at 4.5:1 over a bright frame: the 25% selection tint, the status line in textPrimary',
+      'the card reads at 4.5:1 on its group, name and status line in textPrimary',
       (tester) async {
         await _pump(tester, _Seq(), sheet(), overrides: rig);
         final card = find.byKey(const Key('simple-run-target-card'));
-        final box = tester.widget<Container>(card).decoration! as BoxDecoration;
-        expect(box.color, AraColors.selectionTint);
-        final status = tester.widget<Text>(
-          find.descendant(
-            of: card,
-            matching: find.textContaining('h left above 30°'),
-          ),
-        );
-        expect(status.style?.color, AraColors.textPrimary);
+        final group = tester
+            .widget<Material>(
+              find.ancestor(of: card, matching: find.byType(Material)).first,
+            )
+            .color!;
+        for (final line in [
+          find.textContaining('M31'),
+          find.textContaining('h left above 30°'),
+        ]) {
+          final words = find.descendant(of: card, matching: line);
+          expect(tester.widget<Text>(words).style?.color, AraColors.textPrimary);
+          expect(
+            contrastRatio(renderedTextColor(tester, words), group),
+            greaterThanOrEqualTo(4.5),
+          );
+        }
       },
     );
 
@@ -1270,7 +1478,7 @@ void main() {
           ],
           sel: null,
         );
-        expect(find.text('RECENT'), findsOneWidget);
+        expect(find.text('Recent'), findsOneWidget);
         expect(find.byKey(const Key('simple-run-recent-0')), findsOneWidget);
         final far = find.byKey(const Key('simple-run-recent-1'));
         expect(
@@ -1280,8 +1488,8 @@ void main() {
           ),
           findsOneWidget,
         );
-        // Greyed by its title colour, not by opacity: the second line keeps
-        // textSecondary (4.7:1 on a tile).
+        // Greyed by its title colour, not by opacity: the second line, which
+        // says why, keeps textSecondary.
         expect(
           find.descendant(of: far, matching: find.byType(Opacity)),
           findsNothing,
@@ -1293,6 +1501,16 @@ void main() {
               )
               .style
               ?.color,
+          AraColors.textDisabled,
+        );
+        expect(
+          renderedTextColor(
+            tester,
+            find.descendant(
+              of: far,
+              matching: find.textContaining('not up tonight'),
+            ),
+          ),
           AraColors.textSecondary,
         );
         expect(
@@ -1305,7 +1523,7 @@ void main() {
               )
               .style
               ?.color,
-          isNot(AraColors.textSecondary),
+          AraColors.textPrimary,
           reason: 'one that is up keeps the normal title',
         );
         await tester.tap(find.byKey(const Key('simple-run-recent-0')));
@@ -1356,21 +1574,6 @@ void main() {
       await tester.pump();
       expect(showSky, 1, reason: 'the search runs in the planetarium');
       expect(c.read(planetariumSearchProvider), 'M42');
-    });
-
-    testWidgets('Add to queue is a solid button (button-primary, white words), not an outline', (tester) async {
-      // User, 2026-11-04: the outline read too faintly beside the green Create and start.
-      await _pump(tester, _Seq(), SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}));
-      final button = tester.widget<FilledButton>(find.byKey(const Key('simple-run-queue')));
-      expect(button.style?.backgroundColor?.resolve({}), AraColors.buttonPrimary);
-      expect(button.style?.foregroundColor?.resolve({}), AraColors.selectionFg);
-    });
-
-    testWidgets("the queue panel's Add target is solid too (button-primary, white words)", (tester) async {
-      await _pump(tester, _Seq(), SimpleRunPanel(onAdd: () {}, onEdit: (_) {}));
-      final button = tester.widget<FilledButton>(find.byKey(const Key('simple-run-add')));
-      expect(button.style?.backgroundColor?.resolve({}), AraColors.buttonPrimary);
-      expect(button.style?.foregroundColor?.resolve({}), AraColors.selectionFg);
     });
 
     testWidgets('a picked filter chip reads white on the solid selection blue, not dark on a dim tint', (tester) async {
@@ -1467,7 +1670,7 @@ void main() {
       expect(field().hasFocus, isTrue, reason: 'precondition: typing in it');
       await tester.tap(find.textContaining('M 31'));
       await tester.pump();
-      expect(field().hasFocus, isFalse, reason: 'on an iPad the keyboard would stay over the sheet');
+      expect(tester.testTextInput.isVisible, isFalse, reason: 'on an iPad the keyboard would stay over the sheet');
       expect(c.read(planetariumSelectionProvider)?.name, 'Andromeda Galaxy', reason: 'the pick is the target at once');
       expect(c.read(planetariumSearchProvider), isNull, reason: 'nothing to look up');
       expect(showSky, 0, reason: 'the Plan sheet stays up');
@@ -1583,11 +1786,13 @@ void main() {
           ]);
       const title = 'Orion Nebula + Running Man (M 42)';
       expect(find.text(title), findsNWidgets(2), reason: "one Tonight's Best tile, one Recent tile: M before NGC");
-      await tester.tap(find.byKey(const Key('simple-run-suggestion-Orion Nebula + Running Man')));
+      await tester.tap(find.byKey(const Key('simple-run-suggestion-NGC1976')));
       await tester.pump();
+      await _openFind(tester);
       expect(find.text(title), findsNWidgets(3), reason: "the plan header after a Tonight's Best tap agrees");
       await tester.tap(find.byKey(const Key('simple-run-recent-0')));
       await tester.pump();
+      await _openFind(tester);
       expect(find.text(title), findsNWidgets(3), reason: 'and after a Recent tap');
     });
 
@@ -1611,6 +1816,7 @@ void main() {
       expect(find.descendant(of: tile, matching: find.text('Sh2-54 region (NGC 6604)')), findsOneWidget);
       await tester.tap(tile);
       await tester.pump();
+      await _openFind(tester);
       expect(find.text('Sh2-54 region (NGC 6604)'), findsNWidgets(2), reason: 'the tile and the plan header agree');
     });
 
@@ -1635,6 +1841,7 @@ void main() {
       expect(find.text('Andromeda Galaxy (NGC 224)'), findsNothing);
       await tester.tap(tile);
       await tester.pump();
+      await _openFind(tester);
       expect(find.text('Andromeda Galaxy (M 31)'), findsNWidgets(2), reason: 'the tile and the plan header agree');
     });
 
@@ -1659,7 +1866,55 @@ void main() {
           reason: 'a name is not a designation: the catalog row id leads, as the plan header does');
       await tester.tap(tile);
       await tester.pump();
+      await _openFind(tester);
       expect(find.text('Helix Nebula (NGC 7293)'), findsNWidgets(2), reason: 'the tile and the plan header agree');
+    });
+
+    testWidgets("coordinates in Plan's search open the form, and the typed place is the target even under a listed object's name",
+        (tester) async {
+      final saved = _Saved();
+      final c = await _pump(tester, _Seq(), SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          sel: null,
+          tonight: [
+            TonightSkyObject(
+                id: 'NGC0224', name: 'Andromeda Galaxy', type: 'G', magnitude: 3.4, raDeg: 10.7, decDeg: 41.3,
+                altitudeDeg: 40, maxAltitudeDeg: 60, aliases: const ['M 31']),
+          ],
+          overrides: [..._rig, customTargetsProvider.overrideWith(() => saved)]);
+      await tester.enterText(find.byKey(const Key('simple-run-search')), '10 30 00 +20 00 00');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pump();
+      expect(tester.widget<TextField>(find.byKey(const Key('custom-target-ra'))).controller!.text, '10 30 00');
+      await tester.enterText(find.byKey(const Key('custom-target-name')), 'M 31');
+      // Cleared, it is no target yet.
+      final use = find.byKey(const Key('simple-run-coordinates-use'));
+      await tester.enterText(find.byKey(const Key('custom-target-dec')), '');
+      await tester.pump();
+      expect(tester.widget<FilledButton>(use).onPressed, isNull);
+      await tester.enterText(find.byKey(const Key('custom-target-dec')), '+20 00 00');
+      await tester.pump();
+      await tester.tap(use);
+      await tester.pump();
+      final sel = c.read(planetariumSelectionProvider)!;
+      expect((sel.name, sel.raJ2000Hours, sel.decJ2000Deg), ('M 31', 10.5, 20.0));
+      expect(saved.kept.single.name, 'M 31');
+      expect(find.byKey(const Key('custom-target-ra')), findsNothing, reason: 'the form is gone');
+      expect(find.byKey(const Key('simple-run-target-card')), findsOneWidget);
+    });
+
+    testWidgets('Cancel leaves the target as it was', (tester) async {
+      final c = await _pump(tester, _Seq(), SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          overrides: _rig);
+      await _openFind(tester);
+      await tester.tap(find.byKey(const Key('simple-run-coordinates')));
+      await tester.pump();
+      await tester.enterText(find.byKey(const Key('custom-target-ra')), '10 30 00 +20 00 00');
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('simple-run-coordinates-cancel')));
+      await tester.tap(find.byKey(const Key('simple-run-coordinates-cancel')));
+      await tester.pump();
+      expect(c.read(planetariumSelectionProvider), _m31);
+      expect(find.byKey(const Key('custom-target-ra')), findsNothing);
     });
 
     testWidgets('the plan header keeps the designation the row was picked by: "M 31", not the row id NGC 224',
@@ -1683,6 +1938,7 @@ void main() {
         await tester.tap(find.byKey(const Key('simple-run-suggestion-0')));
         await tester.pump();
         expect(find.text(title), findsOneWidget, reason: 'the plan header reads as the row did');
+        await _openFind(tester);
       }
     });
 
@@ -1802,6 +2058,16 @@ void main() {
       expect(seq.calls.last, 'start seq-1');
     });
 
+    testWidgets('the refusal at the end of a run shows whole in Plan, in the longer language and large text', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final why = lookupAppLocalizations(const Locale('pt', 'BR')).planRunEnding;
+      await _pump(tester, _Seq(), SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          overrides: [simpleRunProvider.overrideWith(() => _Refused(why))]);
+      expect(tester.renderObject<RenderParagraph>(find.text(why)).didExceedMaxLines, isFalse,
+          reason: 'how to image again is its last sentence');
+    });
+
     testWidgets('Create and start creates the run and starts it, then closes the sheet', (tester) async {
       var created = 0;
       final seq = _Seq();
@@ -1838,8 +2104,8 @@ void main() {
     group('a scheduled start', () {
       // 20:00 UTC on Jan 14 at the Sydney site (07:00 on Jan 15 there): daylight, dark falls that evening.
       final nowUtc = DateTime.utc(2026, 1, 14, 20);
-      const site = SiteSettings(latitudeDeg: -33.856784, longitudeDeg: 151.215297, twilightDefinition: TwilightDefinition.astronomical);
-      final dark = darkStart(site, nowUtc)!.toLocal();
+      const site = TestSiteSettings(latitudeDeg: -33.856784, longitudeDeg: 151.215297, twilightDefinition: TwilightDefinition.astronomical);
+      final dark = DateTime.utc(2026, 1, 15, 10, 49).toLocal();
       String hhmm(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
       final overrides = <Object>[
         siteSettingsProvider.overrideWith(() => _SiteAt(site)),
@@ -1848,7 +2114,7 @@ void main() {
       String go(WidgetTester tester) =>
           (tester.widget<FilledButton>(find.byKey(const Key('simple-run-start'))).child! as Text).data!;
 
-      testWidgets('before dark the green button starts at dark; the plan waits on the rig, cooling 15 min early',
+      testWidgets('before dark the main button starts at dark; the plan waits on the rig, cooling 15 min early',
           (tester) async {
         final seq = _Seq();
         await _pump(tester, seq,
@@ -1865,8 +2131,22 @@ void main() {
         expect((first['Hours'], first['Minutes']), (lead.hour, lead.minute), reason: 'cooling starts 15 min early');
       });
 
-      testWidgets('Start now instead: today\'s Create and start; Wait for dark brings it back; Pick a time shows '
-          'the wheel', (tester) async {
+      testWidgets('a start time the list came back with is the one the sheet offers', (tester) async {
+        final kept = dark.add(const Duration(hours: 1, minutes: 5));
+        await _pump(tester, _Seq(),
+            SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+            overrides: [
+              ...overrides,
+              simpleRunProvider.overrideWithBuild(
+                  (ref, _) => SimpleRun(sequenceId: 'seq-1', startAt: kept, targets: const [
+                        SimpleTarget(name: 'M31', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 60, frameCount: 10)]),
+                      ])),
+            ]);
+        expect(find.text('Starts at ${hhmm(kept)}'), findsOneWidget);
+        expect(go(tester), 'Start at ${hhmm(kept)}');
+      });
+
+      testWidgets('the start: Now reads Create and start, Dark brings its time back, Time shows the wheel', (tester) async {
         final seq = _Seq();
         await _pump(tester, seq,
             SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
@@ -1874,10 +2154,10 @@ void main() {
         await tester.tap(find.byKey(const Key('simple-run-start-now')));
         await tester.pump();
         expect(go(tester), 'Create and start');
-        await tester.tap(find.byKey(const Key('simple-run-wait-dark')));
+        await tester.tap(find.byKey(const Key('simple-run-start-dark')));
         await tester.pump();
         expect(go(tester), 'Start at ${hhmm(dark)}');
-        await tester.tap(find.byKey(const Key('simple-run-pick-time')));
+        await tester.tap(find.byKey(const Key('simple-run-start-time')));
         await tester.pump();
         expect(find.byKey(const Key('simple-run-time-picker')), findsOneWidget);
         await tester.tap(find.byKey(const Key('simple-run-start-now')));
@@ -1887,17 +2167,17 @@ void main() {
         expect(seq.calls, ['create M31', 'start seq-1'], reason: 'starting now leaves the plan as it was');
       });
 
-      // #1560 — what the rig gets: the dawn conditions and the park.
-      List<String> dawns(Map<String, dynamic> body) => [
-            for (final c in childrenOf(body))
-              for (final n in [c, ...childrenOf(c)])
-                for (final k in conditionsOf(n))
-                  if (k[r'$type'] == timeConditionType) (k['SelectedProvider'] as Map)[r'$type'] as String,
+      // #1560 — what the rig gets: the dawn conditions and the park. Every
+      // dawn in the body, at any depth.
+      List<String> dawns(Map<String, dynamic> node) => [
+            for (final k in conditionsOf(node))
+              if (k[r'$type'] == timeConditionType) (k['SelectedProvider'] as Map)[r'$type'] as String,
+            for (final c in childrenOf(node)) ...dawns(c),
           ];
       bool parks(Map<String, dynamic> body) => childrenOf(body).any((c) => c[r'$type'] == parkScopeType);
 
       testWidgets('waiting for dark: the plan stops at dawn and parks; the sheet says when', (tester) async {
-        final dawn = nightEnd(site, dark.toUtc())!.toLocal();
+        final dawn = DateTime.utc(2026, 1, 15, 17, 21).toLocal();
         final seq = _Seq();
         await _pump(tester, seq,
             SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
@@ -1907,8 +2187,8 @@ void main() {
         await tester.pumpAndSettle();
         final body = seq.bodies['seq-1']!;
         expect(parks(body), isTrue);
-        // The target block and its four LRGB loops.
-        expect(dawns(body), List.filled(5, timeProviders['Astronomical Dawn']));
+        // The target block and the Imaging group that holds its four LRGB loops.
+        expect(dawns(body), List.filled(2, timeProviders['Astronomical Dawn']));
       });
 
       testWidgets('Start now in daylight: it parks at the end but has no dawn stop (an indoor test runs on)',
@@ -1937,7 +2217,7 @@ void main() {
         await tester.pumpAndSettle();
         final body = seq.bodies['seq-1']!;
         expect(parks(body), isTrue);
-        expect(dawns(body), hasLength(5));
+        expect(dawns(body), hasLength(2));
       });
 
       // Review of #1654: the daemon resolves a dawn condition against the dusk
@@ -1977,10 +2257,10 @@ void main() {
         at = DateTime.utc(2026, 1, 15, 11); // 22:00, dark
         c.read(planetariumSelectionProvider.notifier).set(_m42);
         await tester.pumpAndSettle();
-        final dawn = nightEnd(site, at)!.toLocal();
+        final dawn = DateTime.utc(2026, 1, 15, 17, 21).toLocal();
         expect(find.text('Stops at dawn · ${hhmm(dawn)}'), findsOneWidget);
         expect(await c.read(simpleRunProvider.notifier).start(), isTrue);
-        expect(dawns(seq.bodies['seq-1']!), List.filled(5, timeProviders['Astronomical Dawn']));
+        expect(dawns(seq.bodies['seq-1']!), List.filled(2, timeProviders['Astronomical Dawn']));
         expect(c.read(simpleRunProvider).dawnStop, 'Astronomical Dawn');
       });
 
@@ -1988,7 +2268,7 @@ void main() {
         await _pump(tester, _Seq(),
             SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
             overrides: overrides);
-        await tester.tap(find.byKey(const Key('simple-run-pick-time')));
+        await tester.tap(find.byKey(const Key('simple-run-start-time')));
         await tester.pump();
         expect(await _tabToLabel(tester, 'simple-run-time-wheel'), isTrue);
         // The wheel starts at dark on its 5-minute grid.
@@ -2011,11 +2291,11 @@ void main() {
           SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
           overrides: [
             siteSettingsProvider.overrideWith(() => _SiteAt(
-                const SiteSettings(latitudeDeg: -33.856784, longitudeDeg: 151.215297, twilightDefinition: TwilightDefinition.astronomical))),
+                const TestSiteSettings(latitudeDeg: -33.856784, longitudeDeg: 151.215297, twilightDefinition: TwilightDefinition.astronomical))),
             clockProvider.overrideWithValue(() => morning.toLocal()),
           ]);
       expect((tester.widget<FilledButton>(find.byKey(const Key('simple-run-start'))).child! as Text).data, 'Create and start');
-      expect(find.byKey(const Key('simple-run-pick-time')), findsNothing);
+      expect(find.byKey(const Key('simple-run-start-time')), findsNothing);
       await tester.tap(find.byKey(const Key('simple-run-start')));
       await tester.pumpAndSettle();
       expect(seq.calls, ['create M31', 'start seq-1'], reason: 'no waits the daemon would read as yesterday');
@@ -2043,6 +2323,17 @@ void main() {
       expect(find.byKey(const Key('simple-run-best-see-all')), findsNothing);
     });
 
+    testWidgets("tonight's best: one tile per target, also for two that share a name", (tester) async {
+      TonightSkyObject o(String id, double ra) => TonightSkyObject(
+          id: id, name: 'Twin Nebula', type: 'HII', magnitude: 5, raDeg: ra, decDeg: 40, altitudeDeg: 60, maxAltitudeDeg: 70);
+      await _pump(tester, _Seq(), SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          sel: null, tonight: [o('NGC 1', 10), o('NGC 2', 200), o('NGC 3', 10.2)]);
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('simple-run-suggestion-NGC 1')), findsOneWidget);
+      expect(find.byKey(const Key('simple-run-suggestion-NGC 2')), findsOneWidget);
+      expect(find.byKey(const Key('simple-run-suggestion-NGC 3')), findsNothing, reason: 'NGC 1 again');
+    });
+
     testWidgets('tonight\'s best: up to four suggestions, one tap picks the target', (tester) async {
       TonightSkyObject o(String name, double alt) => TonightSkyObject(
           id: name, name: name, type: 'Galaxy', magnitude: 5, raDeg: 10, decDeg: 40, altitudeDeg: alt, maxAltitudeDeg: 70);
@@ -2051,7 +2342,7 @@ void main() {
           SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
           sel: null,
           tonight: [o('M31', 62), o('NGC 7000', 71), o('M33', 48), o('M45', 30), o('M42', 10)]);
-      expect(find.text("TONIGHT'S BEST"), findsOneWidget);
+      expect(find.text("Tonight's best"), findsOneWidget);
       for (final n in ['M31', 'NGC 7000', 'M33', 'M45']) {
         expect(find.byKey(Key('simple-run-suggestion-$n')), findsOneWidget, reason: n);
       }
@@ -2059,13 +2350,15 @@ void main() {
       await tester.tap(find.byKey(const Key('simple-run-suggestion-NGC 7000')));
       await tester.pump();
       expect(c.read(planetariumSelectionProvider)?.name, 'NGC 7000');
-      // The picked tile is blue: its words are white (4.6:1), and screen readers hear it's selected.
+      expect(find.byKey(const Key('simple-run-suggestion-M31')), findsNothing, reason: 'the pick closes the lists');
+      // Opened again, the picked row has the tick, and screen readers hear it's selected.
+      await _openFind(tester);
       final picked = find.byKey(const Key('simple-run-suggestion-NGC 7000'));
-      for (final t in tester.widgetList<Text>(find.descendant(of: picked, matching: find.byType(Text)))) {
-        expect(t.style?.color, AraColors.selectionFg, reason: t.data);
-      }
+      final other = find.byKey(const Key('simple-run-suggestion-M31'));
+      expect(find.descendant(of: picked, matching: find.byIcon(Icons.check)), findsOneWidget);
+      expect(find.descendant(of: other, matching: find.byIcon(Icons.check)), findsNothing);
       expect(tester.getSemantics(picked), isSemantics(isSelected: true));
-      expect(tester.getSemantics(find.byKey(const Key('simple-run-suggestion-M31'))), isSemantics(isSelected: false));
+      expect(tester.getSemantics(other), isSemantics(isSelected: false));
       await tester.tap(find.byKey(const Key('simple-run-start')));
       await tester.pumpAndSettle();
       expect(seq.calls, ['create NGC 7000', 'start seq-1']);
@@ -2073,22 +2366,65 @@ void main() {
 
     testWidgets('no ranking (no site yet): no suggestions, search stays', (tester) async {
       await _pump(tester, _Seq(), SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}));
-      expect(find.text("TONIGHT'S BEST"), findsNothing);
+      await _openFind(tester);
+      expect(find.text("Tonight's best"), findsNothing);
       expect(find.byKey(const Key('simple-run-search')), findsOneWidget);
     });
 
-    testWidgets('a configured rig gets the suggested subs in one line; Use all takes them', (tester) async {
+    testWidgets('#1532 a configured rig\'s rows start at the suggested subs; Use all is for a row the user changed', (tester) async {
       final c = await _pump(tester, _Seq(),
           SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
           overrides: _rig);
-      expect(find.textContaining('Suggested: '), findsOneWidget);
-      final before = c.read(simpleRunPlanProvider).map((s) => s.exposureSeconds).toList();
-      expect(before.toSet(), {5.0}, reason: 'rows start at the profile default');
+      List<double> subs() => [for (final s in c.read(simpleRunPlanProvider)) s.exposureSeconds];
+      final start = subs();
+      expect(start.every((s) => s >= 30 && s <= 600), isTrue, reason: 'not the 5 s default: $start');
+      expect(find.byKey(const Key('simple-run-use-suggested')), findsNothing, reason: 'every row matches');
+      expect(find.textContaining("30 s is Ara's shortest sub"), findsOneWidget, reason: 'the limit is said');
+
+      c.read(simpleRunPlanProvider.notifier).setExposure(0, 1);
+      await tester.pumpAndSettle();
+      expect(find.text('Suggested: L 30 s'), findsOneWidget, reason: 'the changed row only');
+      expect(find.text('L: 1 s is short for this sky and adds noise.'), findsOneWidget);
+      expect(tester.widget<FilledButton>(find.byKey(const Key('simple-run-start'))).onPressed, isNotNull,
+          reason: 'it warns, and asks nothing');
       await tester.tap(find.byKey(const Key('simple-run-use-suggested')));
       await tester.pumpAndSettle();
-      final after = c.read(simpleRunPlanProvider).map((s) => s.exposureSeconds).toList();
-      expect(after.every((s) => s >= 30 && s <= 600), isTrue, reason: 'the plan clamp: $after');
-      expect(find.textContaining('Suggested: '), findsNothing, reason: 'every row matches now');
+      expect(subs(), start);
+      expect(find.byKey(const Key('simple-run-use-suggested')), findsNothing);
+    });
+
+    testWidgets('#1532 no read noise: the plan says that it is for a typical camera, and calls no sub too short', (tester) async {
+      final c = await _pump(tester, _Seq(),
+          SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          overrides: [
+            cameraElectronicsProvider.overrideWith(_NoReadNoise.new),
+            for (final (i, o) in _rig.indexed) if (i != 1) o,
+          ]);
+      expect(
+          find.text("Suggested lengths are for a typical camera. Set your camera's "
+              'read noise in Settings for better ones.'),
+          findsOneWidget);
+      c.read(simpleRunPlanProvider.notifier).setExposure(0, 1);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('simple-run-use-suggested')), findsOneWidget);
+      expect(find.textContaining('is short for this sky'), findsNothing);
+    });
+
+    testWidgets('#1532 optics missing: rows at the default with the reason', (tester) async {
+      final c = await _pump(tester, _Seq(),
+          SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          overrides: [opticsSettingsProvider.overrideWith(_NoOptics.new), ..._rig.skip(1)]);
+      expect({for (final s in c.read(simpleRunPlanProvider)) s.exposureSeconds}, {5.0});
+      const why = 'L, R, G, B: 5 s is your default exposure. Set your telescope and '
+          'camera in Settings to get a recommended length.';
+      expect(find.text(why), findsOneWidget);
+      // The user's own length is theirs: nothing to suggest, nothing to say.
+      for (var i = 0; i < 4; i++) {
+        c.read(simpleRunPlanProvider.notifier).setExposure(i, 60);
+      }
+      await tester.pumpAndSettle();
+      expect(find.text(why), findsNothing);
+      expect(find.byKey(const Key('simple-run-use-suggested')), findsNothing);
     });
 
     for (final (aligned, permanent, shown) in [
@@ -2100,8 +2436,8 @@ void main() {
           (tester) async {
         await _pump(tester, _Seq(),
             SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+            polar: aligned,
             overrides: [
-              nightPolarAlignStateProvider.overrideWithValue(aligned),
               simplePermanentPierPrefsProvider.overrideWithValue(_Prefs(permanent)),
             ]);
         expect(find.text('Not polar aligned tonight'), shown ? findsOneWidget : findsNothing);
@@ -2212,6 +2548,34 @@ void main() {
     expect(c.read(simpleRunProvider).busy, isFalse);
   });
 
+  // What a rig of today answers: the reason, and a title that nothing reads.
+  for (final (reason, said, body) in [
+    ('storage-unavailable', _en.refusalStorageUnavailable, const <String, Object>{}),
+    ('storage-full', _en.refusalStorageFull('0.4'), const <String, Object>{'free_gb': 0.4}),
+  ]) {
+    testWidgets('$reason at Start: the words of the app, and Open Storage', (tester) async {
+      final seq = _Seq()
+        ..startError = DioException(
+          requestOptions: RequestOptions(),
+          response: Response(requestOptions: RequestOptions(), statusCode: 409, data: {
+            'title': 'A human title',
+            'reason': reason,
+            'detail': 'THE DAEMON SENTENCE',
+            ...body,
+          }),
+        );
+      final c = await _pump(tester, seq,
+          SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}));
+      await tester.tap(find.byKey(const Key('simple-run-start')));
+      await tester.pumpAndSettle();
+      expect(c.read(simpleMessagesProvider).single.title, said);
+      await tester.tap(find.text('Open Storage'));
+      await tester.pumpAndSettle();
+      expect(c.read(selectedSettingsPanelProvider), 'session.storage');
+    });
+  }
+
+  // A rig from before the reasons: the title alone, and its own words.
   testWidgets('no storage disk: the daemon\'s words and Open Storage, which asks the shell for Storage', (tester) async {
     final seq = _Seq()
       ..startError = DioException(
@@ -2224,7 +2588,10 @@ void main() {
     final prefs = _Prefs(true);
     final c = await _pump(tester, seq,
         SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
-        overrides: [simpleModePrefsProvider.overrideWithValue(prefs)]);
+        overrides: [
+          simpleModePrefsProvider.overrideWithValue(prefs),
+          simpleModeFeaturePrefsProvider.overrideWithValue(_Prefs(true)),
+        ]);
     await tester.tap(find.byKey(const Key('simple-run-start')));
     await tester.pumpAndSettle();
     expect(c.read(simpleMessagesProvider).single.title, 'There is no disk to save frames to.',
@@ -2235,6 +2602,183 @@ void main() {
     expect(c.read(selectedSettingsPanelProvider), 'session.storage');
     expect(c.read(selectedTabIndexProvider), kOptionsTabIndex);
     expect(prefs.value, isTrue, reason: 'Settings opens over Simple Mode (the shell shows it)');
+  });
+
+  testWidgets('Start refused for an unverified mount says to press Home', (tester) async {
+    // 2026-12-03: the run started anyway, its go-to was refused and the only
+    // target was skipped. Start now refuses with the go-to's own answer.
+    final seq = _Seq()
+      ..startError = DioException(
+        requestOptions: RequestOptions(),
+        response: Response(requestOptions: RequestOptions(), statusCode: 409, data: {
+          'title': "The mount's position is unverified",
+          'reason': 'mount-position-unverified',
+          'position_unverified_reason': 'at_home_on_connect',
+          'home_is_sensor_search': false,
+          'detail': 'Mount position unverified: the mount reported Home as soon as it connected. '
+              'The way out is Home: press Home.',
+        }),
+      );
+    final c = await _pump(tester, seq,
+        SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}));
+    await tester.tap(find.byKey(const Key('simple-run-start')));
+    await tester.pumpAndSettle();
+    expect(c.read(simpleMessagesProvider).single.title, _en.refusalMountPositionUnverified,
+        reason: "the app's own words in the app's language, which say to press Home");
+    expect(c.read(simpleRunProvider).noStorage, isFalse);
+  });
+
+  // Item L — the Simple shell asks "Is the mount at Home?" over the refusal;
+  // after a yes the start goes once more, with no pill.
+  testWidgets('Start refused for an unverified mount asks the shell, and a yes starts it', (tester) async {
+    final seq = _Seq()
+      ..startErrorOnce = true
+      ..startError = DioException(
+        requestOptions: RequestOptions(),
+        response: Response(requestOptions: RequestOptions(), statusCode: 409, data: {
+          'reason': 'mount-position-unverified',
+          'position_unverified_reason': 'at_home_on_connect',
+          'detail': 'Mount position unverified.',
+        }),
+      );
+    final c = await _pump(tester, seq,
+        SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}));
+    final asked = <Object>[];
+    c.read(simpleRunProvider.notifier).askHome = (e) async {
+      asked.add(e);
+      return true;
+    };
+    await tester.tap(find.byKey(const Key('simple-run-start')));
+    await tester.pumpAndSettle();
+    expect(asked, hasLength(1));
+    expect(c.read(simpleMessagesProvider), isEmpty, reason: 'no refusal pill after the yes');
+    expect(seq.startError, isNull);
+    expect(seq.calls.where((x) => x.startsWith('start ')), hasLength(1),
+        reason: 'the second start went');
+  });
+
+  const failedStep = 'A step failed in M31: Mount position unverified: '
+      'the mount reported Home as soon as it connected. The way out is Home: press Home.';
+
+  testWidgets('a finished run with a failed step says what went wrong', (tester) async {
+    final (c, seq) = await run(tester);
+    await create(tester);
+    await c.read(simpleRunProvider.notifier).start();
+    await imaging(tester, c, seq, _imaging(0));
+    await imaging(
+        tester,
+        c,
+        seq,
+        const SequenceRunStateInfo(
+          sequenceId: 'seq-1',
+          runId: 'r1',
+          state: SequenceRunState.completed,
+          reasonCode: 'instruction_failed',
+          reasonText: failedStep,
+        ));
+    expect(find.text('Night done'), findsOneWidget);
+    expect(find.text('Something failed, so not all of the plan ran.'), findsOneWidget);
+    expect(find.text(failedStep), findsOneWidget);
+  });
+
+  testWidgets('a run that ends with a failed step leaves an error pill with the reason', (tester) async {
+    // The pill is what Monitor's top line and the Plan pill show; without it a
+    // finished run read as a clean "Completed".
+    final (c, seq) = await run(tester);
+    await create(tester);
+    await c.read(simpleRunProvider.notifier).start();
+    await imaging(tester, c, seq, _imaging(0));
+    await imaging(
+        tester,
+        c,
+        seq,
+        const SequenceRunStateInfo(
+          sequenceId: 'seq-1',
+          runId: 'r1',
+          state: SequenceRunState.completed,
+          reasonCode: 'instruction_failed',
+          reasonText: failedStep,
+        ));
+    final errors = c.read(simpleMessagesProvider).where((m) => m.kind == SimpleMessageKind.error).toList();
+    expect(errors, hasLength(1));
+    expect((errors.single.title, errors.single.detail, errors.single.origin),
+        ('Something failed, so not all of the plan ran.', failedStep, SimpleStatusOrigin.plan));
+  });
+
+  testWidgets('a run the engine failed leaves an error pill with the reason', (tester) async {
+    const why = 'The run stopped on an error: the camera did not answer.';
+    final (c, seq) = await run(tester);
+    await create(tester);
+    await c.read(simpleRunProvider.notifier).start();
+    await imaging(tester, c, seq, _imaging(0));
+    await imaging(
+        tester,
+        c,
+        seq,
+        const SequenceRunStateInfo(
+          sequenceId: 'seq-1',
+          runId: 'r1',
+          state: SequenceRunState.failed,
+          reasonCode: 'run_failed',
+          reasonText: why,
+        ));
+    final errors = c.read(simpleMessagesProvider).where((m) => m.kind == SimpleMessageKind.error).toList();
+    expect((errors.single.title, errors.single.detail), ('Something failed, so not all of the plan ran.', why));
+  });
+
+  testWidgets('a list that never began is no night done: the shutter starts it again', (tester) async {
+    final (c, seq) = await run(tester);
+    await create(tester);
+    await c.read(simpleRunProvider.notifier).start();
+    await imaging(tester, c, seq, const SequenceRunStateInfo(sequenceId: 'seq-1', runId: 'r1', state: SequenceRunState.starting));
+    await imaging(
+        tester,
+        c,
+        seq,
+        const SequenceRunStateInfo(
+          sequenceId: 'seq-1',
+          runId: 'r1',
+          state: SequenceRunState.failed,
+          reasonCode: 'rig_not_free',
+          reasonText: 'The plan did not start: the last step of the stopped plan did not end in time.',
+        ));
+    expect(find.text('Night done'), findsNothing);
+    expect(find.byKey(const Key('simple-run-new-plan')), findsNothing);
+    final tracker = find.byKey(const Key('simple-run-tracker'));
+    expect(find.descendant(of: tracker, matching: find.text(_en.planSquareFailed)), findsNothing);
+
+    seq.calls.clear();
+    await tester.tap(find.byType(SimpleRunShutter));
+    await tester.pumpAndSettle();
+    expect(seq.calls, contains('start seq-1'));
+  });
+
+  testWidgets('a plan square whose target failed says Failed in red, not Done', (tester) async {
+    // The rig's run: the go-to failed, the target took none of its frames, and
+    // its square read a green "Done" beside the red pill.
+    final (c, seq) = await run(tester);
+    await create(tester);
+    await c.read(simpleRunProvider.notifier).start();
+    await imaging(tester, c, seq, _imaging(0));
+    await imaging(
+        tester,
+        c,
+        seq,
+        const SequenceRunStateInfo(
+          sequenceId: 'seq-1',
+          runId: 'r1',
+          state: SequenceRunState.completed,
+          reasonCode: 'instruction_failed',
+          reasonText: failedStep,
+        ));
+    final tracker = find.byKey(const Key('simple-run-tracker'));
+    expect(find.descendant(of: tracker, matching: find.text(_en.planSquareFailed)), findsOneWidget);
+    expect(find.descendant(of: tracker, matching: find.text(_en.planDone)), findsNothing);
+    final border = (tester.widget<Material>(find.descendant(of: tracker, matching: find.byType(Material)).first).shape!
+            as RoundedRectangleBorder)
+        .side
+        .color;
+    expect(border, AraColors.accentError);
   });
 
   testWidgets('Night done: how long, how it ended, where it stopped, and the frames the library filed per filter',
@@ -2275,15 +2819,16 @@ void main() {
     expect(find.text('6 × 5 s'), findsOneWidget);
     expect(find.text('2 × 5 s'), findsOneWidget);
     expect(find.text('0 × 5 s'), findsOneWidget);
-    expect(find.text('Image Library'), findsNothing, reason: 'the rail already has Library');
+    expect(find.text('Image Library'), findsNothing, reason: 'the menu already has Library');
   });
 
   testWidgets('Night done: a plan that dawn ended says so (#1560)', (tester) async {
-    const sydney = SiteSettings(
+    const sydney = TestSiteSettings(
         latitudeDeg: -33.856784, longitudeDeg: 151.215297, twilightDefinition: TwilightDefinition.astronomical);
     // 07:00 in Sydney: queued before dark, so the queue stops at dawn.
     final morning = DateTime.utc(2026, 1, 14, 20);
-    final dawn = nightEnd(sydney, darkStart(sydney, morning)!)!;
+    final dusk = DateTime.utc(2026, 1, 15, 10, 49);
+    final dawn = DateTime.utc(2026, 1, 15, 17, 21);
     final (c, seq) = await run(tester, overrides: [
       siteSettingsProvider.overrideWith(() => _SiteAt(sydney)),
       clockProvider.overrideWithValue(() => morning.toLocal()),
@@ -2294,7 +2839,7 @@ void main() {
     await create(tester);
     expect(c.read(simpleRunProvider).dawnStop, 'Astronomical Dawn');
     // Started at once, in daylight, waiting on the rig for dark.
-    expect(await c.read(simpleRunProvider.notifier).startQueue(startAt: darkStart(sydney, morning)!.toLocal()), isTrue);
+    expect(await c.read(simpleRunProvider.notifier).startQueue(startAt: dusk.toLocal()), isTrue);
     expect(c.read(simpleRunProvider).dawnStop, 'Astronomical Dawn', reason: 'it images from dark');
     SequenceRunStateInfo ended(DateTime end) => SequenceRunStateInfo(
         sequenceId: 'seq-1',
@@ -2414,7 +2959,7 @@ void main() {
       await create(tester);
       await pick(tester, c, _m42);
       await create(tester);
-      expect(find.descendant(of: find.byType(SimpleRunSheet), matching: find.text('QUEUE')), findsNothing,
+      expect(find.descendant(of: find.byType(SimpleRunSheet), matching: find.textContaining('QUEUE')), findsNothing,
           reason: 'the sheet only plans the next target');
       final panel = find.byType(SimpleRunPanel);
       expect(find.descendant(of: panel, matching: find.textContaining('QUEUE')), findsOneWidget);
@@ -2600,6 +3145,42 @@ void main() {
       expect(c.read(simpleRunProvider).targets.map((t) => t.name), ['M31', 'M42', 'M45']);
     });
 
+    testWidgets('a target the rig could not remove stays, and nothing says it was removed', (tester) async {
+      final (c, seq) = await queueOfThree(tester);
+      seq.updatesBeforeFail = 0;
+      await tester.drag(find.byKey(const Key('simple-run-edit-0')), const Offset(-400, 0));
+      await tester.pumpAndSettle();
+      final pill = c.read(simpleMessagesProvider).single;
+      expect(pill.kind, SimpleMessageKind.error);
+      expect(pill.actions, isEmpty, reason: 'no Undo: it would add the target twice');
+      expect(c.read(simpleRunProvider).targets.map((t) => t.name), ['M31', 'M42', 'M45']);
+      expect(seq.targets('seq-1'), ['M31', 'M42', 'M45']);
+    });
+
+    testWidgets('a swipe left removes the Flats block; its pill offers no Undo, which would add a target of that name',
+        (tester) async {
+      final seq = _Seq();
+      final c = await _pump(
+          tester,
+          seq,
+          SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+              SimpleRunPanel(onAdd: () {}, onEdit: (_) {}),
+            ]),
+          ));
+      c.read(simpleRunFlatsProvider.notifier).set(SimpleTargetFlats.endOfNight);
+      await create(tester);
+      expect(seq.targets('seq-1'), ['M31', kEndFlatsBlockName]);
+      await tester.drag(find.byKey(const Key('simple-run-edit-1')), const Offset(-400, 0));
+      await tester.pumpAndSettle();
+      expect(seq.targets('seq-1'), ['M31']);
+      final pill = c.read(simpleMessagesProvider).single;
+      expect(pill.title, 'Flats removed');
+      expect(pill.actions, isEmpty);
+      await tester.pump(kSimpleResultLife + const Duration(seconds: 1)); // the pill fades
+    });
+
     testWidgets('Undo still puts the target back after the queue panel has closed', (tester) async {
       final (c, seq) = await queueOfThree(tester);
       await tester.drag(find.byKey(const Key('simple-run-edit-0')), const Offset(-400, 0));
@@ -2655,11 +3236,8 @@ void main() {
       c.read(simpleRunPlanProvider.notifier).load(c.read(simpleRunProvider).targets[1].steps);
       await tester.pumpWidget(UncontrolledProviderScope(
         container: c,
-        child: MaterialApp(
-            home: Scaffold(
-                body: Center(
-                    child: SimpleRunSheet(
-                        editing: 1, onShowSky: () {}, onPickInSky: () {}, onCreated: () => closed++)))),
+        child: _inSheet(SimpleRunSheet(
+            editing: 'M42', onShowSky: () {}, onPickInSky: () {}, onCreated: () => closed++)),
       ));
       await tester.pumpAndSettle();
       expect(find.text('Edit M42'), findsOneWidget);
@@ -2687,11 +3265,8 @@ void main() {
       c.read(simpleRunPlanProvider.notifier).load(c.read(simpleRunProvider).targets[1].steps);
       await tester.pumpWidget(UncontrolledProviderScope(
         container: c,
-        child: MaterialApp(
-            home: Scaffold(
-                body: Center(
-                    child: SimpleRunSheet(
-                        editing: 1, onShowSky: () {}, onPickInSky: () {}, onCreated: () {})))),
+        child: _inSheet(SimpleRunSheet(
+            editing: 'M42', onShowSky: () {}, onPickInSky: () {}, onCreated: () {})),
       ));
       await tester.pumpAndSettle();
       seq.updatesBeforeFail = 1; // the remove goes through; adding it back does not
@@ -2715,6 +3290,61 @@ void main() {
   });
 
   group('the progress panel', () {
+    testWidgets('Start while another plan runs says which, and has the Pause and Stop of that one', (tester) async {
+      final seq = _Seq();
+      final c = await _pump(tester, seq, SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          SimpleRunPanel(onAdd: () {}, onEdit: (_) {}),
+          const SimpleRunShutter(),
+        ]),
+      ));
+      await create(tester);
+      expect(find.byKey(const Key('simple-run-stop')), findsNothing, reason: 'precondition: nothing runs here');
+      seq
+        ..startError = DioException(
+          requestOptions: RequestOptions(),
+          response: Response(requestOptions: RequestOptions(), statusCode: 409, data: {
+            'reason': 'another-plan-running',
+            'running_sequence_id': 'seq-9',
+            'running_sequence_name': 'M31 night',
+            'running_state': 'running',
+          }),
+        )
+        ..runState = const SequenceRunStateInfo(sequenceId: 'seq-9', state: SequenceRunState.running);
+
+      await tester.tap(find.byKey(const Key('simple-shutter')));
+      await tester.pumpAndSettle();
+      expect(c.read(simpleMessagesProvider).single.title,
+          'Not started: the plan "M31 night" is not over yet. Stop it first.');
+      expect(c.read(simpleRunProvider).started, isFalse);
+      expect(c.read(selectedSequenceIdProvider), 'seq-9');
+      expect(find.byKey(const Key('simple-run-stop')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('simple-shutter')));
+      await tester.pumpAndSettle();
+      expect(seq.calls.last, 'pause seq-9');
+    });
+
+    testWidgets('while another plan runs, a list of one target is still there to change', (tester) async {
+      final seq = _Seq();
+      final c = await _pump(tester, seq, SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          SimpleRunSheet(onShowSky: () {}, onPickInSky: () {}, onCreated: () {}),
+          SimpleRunPanel(onAdd: () {}, onEdit: (_) {}),
+        ]),
+      ));
+      await create(tester);
+      seq.runState = const SequenceRunStateInfo(sequenceId: 'seq-9', state: SequenceRunState.running);
+      c.read(selectedSequenceIdProvider.notifier).select('seq-9');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('simple-run-stop')), findsOneWidget, reason: 'precondition: the other plan shows');
+
+      await tester.tap(find.byKey(const Key('simple-run-remove-0')));
+      await tester.pumpAndSettle();
+      expect(seq.calls.last, 'delete seq-1', reason: 'its last target: the empty list goes too');
+      expect(c.read(simpleRunProvider).targets, isEmpty);
+    });
+
     testWidgets('a panic stop reads Mount stopped while paused; resuming clears it', (tester) async {
       final ws = StreamController<WsEvent>.broadcast();
       addTearDown(ws.close);
@@ -2723,7 +3353,7 @@ void main() {
           overrides: [wsEventsProvider.overrideWith((ref) => ws.stream)]);
       c.read(selectedSequenceIdProvider.notifier).select('seq-1');
       await imaging(tester, c, seq, _imaging(24));
-      ws.add(WsEvent(type: SlewWsEvents.aborted, ts: DateTime.utc(2026), seq: 1));
+      ws.add(WsEvent(type: WsEventTypes.telescopeSlewAborted, ts: DateTime.utc(2026), seq: 1));
       await tester.pumpAndSettle();
       // The daemon's pause lands after the abort.
       await imaging(tester, c, seq, _imaging(24, state: SequenceRunState.paused));
@@ -2734,6 +3364,167 @@ void main() {
       await imaging(tester, c, seq, _imaging(25, state: SequenceRunState.paused));
       expect(find.text('Mount stopped'), findsNothing);
     });
+
+    testWidgets('a pause after Ara itself stopped the mount for the plan does not read Mount stopped (#1185)', (tester) async {
+      final ws = StreamController<WsEvent>.broadcast();
+      addTearDown(ws.close);
+      final seq = _Seq();
+      final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}),
+          overrides: [wsEventsProvider.overrideWith((ref) => ws.stream)]);
+      c.read(selectedSequenceIdProvider.notifier).select('seq-1');
+      await imaging(tester, c, seq, _imaging(0, state: SequenceRunState.starting));
+      ws.add(WsEvent(type: WsEventTypes.telescopeSlewAborted, ts: DateTime.utc(2026), seq: 1, payload: const {'halted_ra_hours': null, 'halted_dec_degrees': null, 'reason': 'sky_flats'}));
+      await tester.pumpAndSettle();
+      await imaging(tester, c, seq, _imaging(24));
+      await imaging(tester, c, seq, _imaging(24, state: SequenceRunState.paused));
+      expect(find.text('Mount stopped'), findsNothing);
+      expect(find.byKey(const Key('simple-run-verify')), findsNothing);
+    });
+
+    group('Skip this target', () {
+      const single = [FilterPlanStep(filterName: 'L', exposureSeconds: 120, frameCount: 30)];
+      Future<(ProviderContainer, _Seq)> two(WidgetTester tester, SequenceRunStateInfo info,
+          {Map<String, List<int>>? frames, List<Object> overrides = const []}) async {
+        final seq = _Seq()..planFrames = frames;
+        final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}), overrides: overrides);
+        c.read(selectedSequenceIdProvider.notifier).select('seq-1');
+        c.read(simpleRunProvider.notifier).state = const SimpleRun(sequenceId: 'seq-1', started: true, targets: [
+          SimpleTarget(name: 'M 31', steps: single),
+          SimpleTarget(name: 'M 33', steps: single),
+        ]);
+        await imaging(tester, c, seq, info);
+        return (c, seq);
+      }
+
+      testWidgets('it asks in place, then ends the target in hand', (tester) async {
+        final (_, seq) = await two(tester, _imaging(4, block: 'M 31'));
+        await tester.tap(find.text('Skip this target'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Skip M 31?'), findsOneWidget);
+        expect(seq.calls, isNot(contains('skip-target seq-1')), reason: 'asked, not skipped');
+        await tester.tap(find.byKey(const Key('simple-run-skip-confirm')));
+        await tester.pumpAndSettle();
+        expect(seq.calls.last, 'skip-target seq-1', reason: 'a running plan needs no Resume');
+      });
+
+      testWidgets('after a stop it goes on with the next target, with no re-center on the old one', (tester) async {
+        final (_, seq) = await two(tester, _imaging(4, block: 'M 31', state: SequenceRunState.paused));
+        await tester.tap(find.byKey(const Key('simple-run-skip')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('simple-run-skip-confirm')));
+        await tester.pumpAndSettle();
+        expect(seq.calls.sublist(seq.calls.length - 2), ['skip-target seq-1', 'resume seq-1 no-recenter']);
+      });
+
+      testWidgets('a rig that has no such route: a message says to update it, and nothing resumes', (tester) async {
+        final (c, seq) = await two(tester, _imaging(4, block: 'M 31', state: SequenceRunState.paused));
+        seq.skipError = const SkipTargetUnsupported();
+        await tester.tap(find.byKey(const Key('simple-run-skip')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('simple-run-skip-confirm')));
+        await tester.pumpAndSettle();
+        expect(c.read(simpleMessagesProvider).single.title, _en.skipTargetUnsupported);
+        expect(seq.calls.where((call) => call.startsWith('resume')), isEmpty);
+      });
+
+      testWidgets('a skip that comes after the plan left the target says there is none to skip', (tester) async {
+        final (c, seq) = await two(tester, _imaging(4, block: 'M 31'));
+        seq.skipError = DioException(
+          requestOptions: RequestOptions(),
+          response: Response(requestOptions: RequestOptions(), statusCode: 409, data: const {
+            'title': 'The plan is not on a target',
+            'reason': 'no-target-in-hand',
+            'detail': 'THE DAEMON SENTENCE',
+          }),
+        );
+        await tester.tap(find.byKey(const Key('simple-run-skip')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('simple-run-skip-confirm')));
+        await tester.pumpAndSettle();
+        expect(c.read(simpleMessagesProvider).single.title, _en.refusalNoTargetInHand);
+      });
+
+      testWidgets("no target in hand (the plan's own start and end steps): no Skip", (tester) async {
+        await two(tester, _imaging(0));
+        expect(find.byKey(const Key('simple-run-stop')), findsOneWidget);
+        expect(find.byKey(const Key('simple-run-skip')), findsNothing);
+      });
+
+      testWidgets("the target after a skipped one shows its own frames, not the skipped one's", (tester) async {
+        // 4 of M 31's 30, then skipped; 2 on M 33 so far.
+        await two(tester, _imaging(6, block: 'M 33'), frames: const {'M 31': [4], 'M 33': [2]});
+        expect(find.text('2 / 30'), findsOneWidget);
+        expect(find.textContaining('M 33'), findsWidgets);
+      });
+    });
+
+    testWidgets('after a mount stop, Verify position shows where the mount points and moves nothing', (tester) async {
+      final ws = StreamController<WsEvent>.broadcast();
+      addTearDown(ws.close);
+      final seq = _Seq();
+      final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}), overrides: [
+        wsEventsProvider.overrideWith((ref) => ws.stream),
+        plateSolveApiProvider.overrideWith((ref) => _Solver()),
+      ]);
+      c.read(selectedSequenceIdProvider.notifier).select('seq-1');
+      await imaging(tester, c, seq, _imaging(24));
+      expect(find.byKey(const Key('simple-run-verify')), findsNothing);
+      ws.add(WsEvent(type: WsEventTypes.telescopeSlewAborted, ts: DateTime.utc(2026), seq: 1));
+      await tester.pumpAndSettle();
+      await imaging(tester, c, seq, _imaging(24, state: SequenceRunState.paused));
+      final before = [...seq.calls];
+      await tester.tap(find.text('Verify position'));
+      await tester.pumpAndSettle();
+      for (final line in _Solver.found.lines(_en)) {
+        expect(find.text(line), findsOneWidget);
+      }
+      expect(seq.calls, before);
+      expect(find.byKey(const Key('simple-run-stop')), findsOneWidget, reason: 'and End, as Stop plan…');
+    });
+
+    testWidgets('after a mount stop, Verify position answers in Brazilian Portuguese', (tester) async {
+      final ws = StreamController<WsEvent>.broadcast();
+      addTearDown(ws.close);
+      final seq = _Seq();
+      final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}),
+          locale: const Locale('pt', 'BR'),
+          overrides: [
+            wsEventsProvider.overrideWith((ref) => ws.stream),
+            plateSolveApiProvider.overrideWith((ref) => _Solver()),
+          ]);
+      c.read(selectedSequenceIdProvider.notifier).select('seq-1');
+      await imaging(tester, c, seq, _imaging(24));
+      ws.add(WsEvent(type: WsEventTypes.telescopeSlewAborted, ts: DateTime.utc(2026), seq: 1));
+      await tester.pumpAndSettle();
+      await imaging(tester, c, seq, _imaging(24, state: SequenceRunState.paused));
+      await tester.tap(find.byKey(const Key('simple-run-verify')));
+      await tester.pumpAndSettle();
+      expect(find.text('Imagem resolvida: AR 0,71h, Dec +41,30°'), findsOneWidget);
+      expect(find.text('A montagem indica: AR 0,70h, Dec +41,20° (diferença de 8,0′)'), findsOneWidget);
+    });
+
+    for (final (locale, says) in const [
+      (Locale('en'), 'No server connection — cannot take a verification image.'),
+      (Locale('pt', 'BR'), 'Sem conexão com o servidor — não é possível tirar a imagem de verificação.'),
+    ]) {
+      testWidgets('after a mount stop, Verify position with no server says so, $locale', (tester) async {
+        final ws = StreamController<WsEvent>.broadcast();
+        addTearDown(ws.close);
+        final seq = _Seq();
+        final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}), locale: locale, overrides: [
+          wsEventsProvider.overrideWith((ref) => ws.stream),
+          plateSolveApiProvider.overrideWith((ref) => null),
+        ]);
+        c.read(selectedSequenceIdProvider.notifier).select('seq-1');
+        await imaging(tester, c, seq, _imaging(24));
+        ws.add(WsEvent(type: WsEventTypes.telescopeSlewAborted, ts: DateTime.utc(2026), seq: 1));
+        await tester.pumpAndSettle();
+        await imaging(tester, c, seq, _imaging(24, state: SequenceRunState.paused));
+        await tester.tap(find.byKey(const Key('simple-run-verify')));
+        await tester.pumpAndSettle();
+        expect(find.text(says), findsOneWidget);
+      });
+    }
 
     group('Stop plan… (#1911)', () {
       Future<(ProviderContainer, _Seq, _EStopApi)> imagingPanel(WidgetTester tester) async {
@@ -2842,7 +3633,7 @@ void main() {
       final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}));
       c.read(selectedSequenceIdProvider.notifier).select('seq-1');
       await imaging(tester, c, seq, _imaging(24));
-      expect(find.textContaining('pause after this frame'), findsOneWidget);
+      expect(find.textContaining('Tap the shutter to pause now'), findsOneWidget);
       expect(find.text('Resume without re-centering'), findsNothing);
       expect(find.text('Re-center and refocus'), findsNothing);
 
@@ -2854,6 +3645,38 @@ void main() {
       await tester.tap(find.text('Re-center and refocus'));
       await tester.pumpAndSettle();
       expect(seq.calls.last, 'resume seq-1 refocus');
+    });
+
+    testWidgets('the Pause after this frame button shows while imaging', (tester) async {
+      // #2172 — next to Stop plan: the frame in hand finishes and is saved, then the run pauses.
+      final seq = _Seq();
+      final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}));
+      c.read(selectedSequenceIdProvider.notifier).select('seq-1');
+      await imaging(tester, c, seq, _imaging(24));
+      final button = find.byKey(const Key('simple-run-pause-after-frame'));
+      expect(find.descendant(of: button, matching: find.text('Pause after this frame')), findsOneWidget);
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(seq.calls.last, 'pause-after-frame seq-1');
+      expect(c.read(simpleRunProvider).pausingAfterFrame, isTrue);
+      expect(button, findsNothing, reason: 'gone once the pause is on its way');
+
+      await imaging(tester, c, seq, _imaging(24, state: SequenceRunState.paused));
+      expect(button, findsNothing, reason: 'not while paused');
+    });
+
+    testWidgets('the Pause after this frame button hides during the meridian wait', (tester) async {
+      // #2172 — no frame in hand while the rig waits out the meridian.
+      final seq = _Seq();
+      final c = await _pump(tester, seq, SimpleRunPanel(onAdd: () {}, onEdit: (_) {}));
+      c.read(selectedSequenceIdProvider.notifier).select('seq-1');
+      await imaging(tester, c, seq, _imaging(24));
+      expect(find.byKey(const Key('simple-run-pause-after-frame')), findsOneWidget);
+      await imaging(tester, c, seq, SequenceRunStateInfo(sequenceId: 'seq-1', state: SequenceRunState.running,
+          framesCaptured: 24, reasonCode: 'meridian', reasonText: 'Passing meridian — 00:04:32',
+          meridianWaitSecondsLeft: 272));
+      expect(find.byKey(const Key('simple-run-pause-after-frame')), findsNothing);
     });
   });
 
@@ -2867,6 +3690,7 @@ void main() {
       await tester.tap(find.byKey(const Key('simple-shutter')));
       await tester.pumpAndSettle();
       expect(_clockQuestions(c), hasLength(1), reason: 'a second tap adds no second pill');
+      expect(_clockQuestions(c).single.raised, greaterThan(_clockQuestions(c).single.id), reason: 'it asks again');
       expect(seq.calls.where((call) => call.startsWith('start ')), isEmpty);
       _clockQuestions(c).single.actions.last.onPressed();
       await tester.pumpAndSettle();
@@ -2953,6 +3777,19 @@ void main() {
       expect(find.text('Pausing…'), findsOneWidget);
       await imaging(tester, c, seq, _imaging(24, state: SequenceRunState.paused));
       expect(find.text('Paused'), findsOneWidget);
+      seq.resumeError = DioException(
+        requestOptions: RequestOptions(),
+        response: Response(requestOptions: RequestOptions(), statusCode: 409, data: const {
+          'title': 'The dome is not open',
+          'reason': 'dome-not-open',
+          'detail': 'THE DAEMON SENTENCE',
+          'dome': 'closed',
+        }),
+      );
+      await tester.tap(find.byKey(const Key('simple-shutter')));
+      await tester.pumpAndSettle();
+      expect(c.read(simpleMessagesProvider).single.title, 'The dome is closed. Open it, then press Resume.');
+      seq.resumeError = null;
       await tester.tap(find.byKey(const Key('simple-shutter')));
       await tester.pumpAndSettle();
       expect(seq.calls.last, 'resume seq-1');
@@ -2980,8 +3817,41 @@ void main() {
       await tester.tap(find.byKey(const Key('simple-shutter')));
       await tester.pump();
       expect(seq.calls.length, calls, reason: 'nothing more is sent');
-      expect(c.read(simpleMessagesProvider).map((m) => m.title), contains('Pausing after this frame'));
+      expect(c.read(simpleMessagesProvider).map((m) => m.title), contains('Pausing…'),
+          reason: 'the shutter pauses now, not after the frame (#2172)');
       await tester.pump(kSimpleResultLife);
+    });
+
+    testWidgets('the shutter pauses now; after Pause after this frame the tracker says so', (tester) async {
+      // #2172 — the shutter stops the frame in hand; Pause after this frame keeps it, and the tracker says which.
+      final (c, seq) = await run(tester);
+      await create(tester);
+      await tester.tap(find.byKey(const Key('simple-shutter')));
+      await tester.pumpAndSettle();
+      await imaging(tester, c, seq, _imaging(23));
+      expect(find.bySemanticsLabel('Pause'), findsOneWidget, reason: 'the shutter pauses now');
+
+      await c.read(simpleRunProvider.notifier).pauseAfterFrame();
+      await tester.pumpAndSettle();
+      expect(seq.calls.last, 'pause-after-frame seq-1');
+      expect(find.text('Pausing after this frame'), findsOneWidget);
+    });
+
+    testWidgets('after Pause after this frame the shutter still pauses now', (tester) async {
+      // #2172 — a change of mind mid-frame: the shutter steps the pause up and the frame stops.
+      final (c, seq) = await run(tester);
+      await create(tester);
+      await tester.tap(find.byKey(const Key('simple-shutter')));
+      await tester.pumpAndSettle();
+      await imaging(tester, c, seq, _imaging(23));
+      await c.read(simpleRunProvider.notifier).pauseAfterFrame();
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Pause'), findsOneWidget, reason: 'still offered as Pause now');
+      await tester.tap(find.byKey(const Key('simple-shutter')));
+      await tester.pumpAndSettle();
+      expect(seq.calls.last, 'pause seq-1');
+      expect(c.read(simpleRunProvider).pausingAfterFrame, isFalse);
+      expect(find.text('Pausing…'), findsOneWidget);
     });
 
     testWidgets('a slowish tap (0.45 s: gloves, cold hands) still pauses; 0.6 s is a cancelled hold, not a pause (#1911)',

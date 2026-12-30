@@ -14,6 +14,7 @@
 
 using Moq;
 using NUnit.Framework;
+using OpenAstroAra.Astrometry;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Image.Interfaces;
 using OpenAstroAra.PlateSolving;
@@ -86,6 +87,25 @@ namespace OpenAstroAra.Test {
                 "PlateSolveParameter scales the pixel size by the binning — the number the solver's field of view is built from");
         }
 
+        [TestCase("live", true)]
+        [TestCase("measurement", false)]
+        [TestCase("position check", false)]
+        public async Task Only_a_live_photo_that_does_not_solve_stays_out_of_the_messages(string photo, bool quiet) {
+            var (sut, seen) = NewSolver();
+            var frame = WriteFrame();
+
+            var outcome = photo switch {
+                "live" => await sut.SolveLiveAsync(frame, 1, 10, 85, CancellationToken.None).ConfigureAwait(false),
+                "measurement" => await sut.SolveAsync(frame, 1, 10, 85, CancellationToken.None).ConfigureAwait(false),
+                _ => await sut.SolveAsync(frame, 1, 10, 85, blindFailover: true, CancellationToken.None).ConfigureAwait(false),
+            };
+
+            Assert.That(outcome.Success, Is.False, "the caller still learns that it did not solve");
+            Assert.That(seen()!.QuietWhenUnsolved, Is.EqualTo(quiet));
+            Assert.That(seen()!.DisableNotifications, Is.False, "a solver that gives no answer at all is still shown");
+            Assert.That(seen()!.BlindFailoverEnabled, Is.EqualTo(photo == "position check"), "a live photo gets the same fast look");
+        }
+
         [Test]
         public async Task The_measuring_solve_searches_the_scale_and_reports_the_focal_length_it_implies() {
             // #1715: the profile says 375 mm, the guide frame is 6.04292"/px at 3.75 µm: 128 mm.
@@ -106,6 +126,103 @@ namespace OpenAstroAra.Test {
 
             Assert.That(seen!.SearchScale, Is.True, "no scale hint");
             Assert.That(measured, Is.EqualTo(128).Within(0.1));
+        }
+
+        // The solver counts the angle from J2000's north. North of date is somewhere else, by about 0.1° at Dec 0 and more
+        // toward the pole: the camera's roll must be counted from the north its coordinates are given in.
+        [TestCase(30.0, 20.0, 40.0)]
+        [TestCase(200.0, 85.0, 310.0)]
+        [TestCase(110.0, -60.0, 0.0)]
+        public void The_position_angle_of_date_points_at_the_same_star(double raDeg, double decDeg, double angleDeg) {
+            var j2000 = new Coordinates(raDeg, decDeg, Epoch.J2000, Coordinates.RAType.Degrees);
+            var ofDate = j2000.Transform(Epoch.JNOW);
+            // A star two degrees from the photo's middle, along the solver's angle.
+            var (starRa, starDec) = PolarAlignGeometry.AlongPositionAngle(raDeg, decDeg, angleDeg, 2.0);
+            var star = new Coordinates(starRa, starDec, Epoch.J2000, Coordinates.RAType.Degrees).Transform(Epoch.JNOW);
+
+            var angle = PolarAlignSolveOutcome.PositionAngleOfDate(new PlateSolveResult { Success = true, Coordinates = j2000, PositionAngle = angleDeg }, ofDate);
+
+            var expected = PolarAlignGeometry.PositionAngleDeg(ofDate.RADegrees, ofDate.Dec, star.RADegrees, star.Dec);
+            Assert.That(((angle!.Value - expected + 540.0) % 360.0) - 180.0, Is.EqualTo(0.0).Within(0.002));
+            Assert.That(Math.Abs(((angle.Value - angleDeg + 540.0) % 360.0) - 180.0), Is.GreaterThan(0.02), "and it is not the solver's number");
+            Assert.That(PolarAlignSolveOutcome.PositionAngleOfDate(new PlateSolveResult { Success = true, Coordinates = j2000, PositionAngle = double.NaN }, ofDate), Is.Null);
+        }
+
+        // A mirrored photo (a diagonal, or the camera's own row order) must tell the same turn of the camera as a straight one:
+        // its angle may start elsewhere, but it must grow the same way.
+        [TestCase(false)]
+        [TestCase(true)]
+        public void The_solvers_angle_grows_with_the_cameras_turn_in_a_straight_and_in_a_mirrored_photo(bool mirrored) {
+            // The image's up direction toward a position angle, as a WCS matrix: up = (sin, cos) and right = ±(cos, -sin) in
+            // (east, north).
+            static double Angle(double upDeg, bool mirrored) {
+                var (sin, cos) = Math.SinCos(upDeg * Math.PI / 180.0);
+                var right = mirrored ? 1.0 : -1.0;
+                const double Scale = 1.0 / 3600.0;
+                var wcs = new WorldCoordinateSystem(10.0, 20.0, 100.0, 100.0, right * cos * Scale, sin * Scale, -right * sin * Scale, cos * Scale);
+                return 360.0 - (wcs.Rotation - 180.0); // as ASTAPSolver reads it
+            }
+
+            foreach (var up in new[] { 5.0, 80.0, 170.0, 200.0, 300.0 }) {
+                var turned = Angle(up + 3.0, mirrored) - Angle(up, mirrored);
+                Assert.That(((turned + 540.0) % 360.0) - 180.0, Is.EqualTo(3.0).Within(1e-6), $"from {up}°");
+            }
+        }
+
+        [Test]
+        public async Task A_solved_frame_carries_the_plate_solves_position_angle() {
+            // #2067 ARA-13 — the field check between frames runs only on solves that carry the angle: one dropped here
+            // would switch the pier-flip check off for every real run.
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuideFocalLength = 200, GuidePixelSize = 3.75 });
+            var imageSolver = new Mock<IImageSolver>();
+            imageSolver.Setup(s => s.Solve(It.IsAny<IImageData>(), It.IsAny<PlateSolveParameter>(),
+                    It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PlateSolveResult {
+                    Success = true,
+                    Coordinates = new Coordinates(40.0, 85.0, Epoch.J2000, Coordinates.RAType.Degrees),
+                    PositionAngle = 123.4,
+                });
+            var factory = new Mock<IPlateSolverFactory>();
+            factory.Setup(f => f.GetPlateSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
+            factory.Setup(f => f.GetImageSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>())).Returns(imageSolver.Object);
+            var sut = new PolarAlignFrameSolver(new HeadlessProfileService(), store, factory.Object);
+
+            var outcome = await sut.SolveAsync(WriteFrame(), 1, null, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.That(outcome.Success, Is.True);
+            Assert.That(outcome.PositionAngleDeg, Is.EqualTo(123.4).Within(1e-9));
+            Assert.That(outcome.PositionAngleJnowDeg, Is.EqualTo(123.4).Within(5.0).And.Not.EqualTo(123.4).Within(0.01),
+                "and from north of date, which a shift of the mount is told by");
+        }
+
+        [Test]
+        public async Task A_solved_frame_carries_the_guide_pixel_scale_it_was_solved_at() {
+            // #2072: the fit's precision floor scales with it. 200 mm, 3.75 µm, 2×2: 206.265 × 7.5 / 200 = 7.73″/px.
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuideFocalLength = 200, GuidePixelSize = 3.75 });
+            var imageSolver = new Mock<IImageSolver>();
+            imageSolver.Setup(s => s.Solve(It.IsAny<IImageData>(), It.IsAny<PlateSolveParameter>(),
+                    It.IsAny<IProgress<ApplicationStatus>?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PlateSolveResult { Success = true, Coordinates = new Coordinates(10.0, 85.0, Epoch.J2000, Coordinates.RAType.Degrees) });
+            var factory = new Mock<IPlateSolverFactory>();
+            factory.Setup(f => f.GetPlateSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
+            factory.Setup(f => f.GetImageSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>())).Returns(imageSolver.Object);
+            var sut = new PolarAlignFrameSolver(new HeadlessProfileService(), store, factory.Object);
+
+            var outcome = await sut.SolveAsync(WriteFrame(), 2, 10, 85, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.That(outcome.Success, Is.True);
+            Assert.That(outcome.PixelScaleArcsec, Is.EqualTo(206.265 * 3.75 * 2 / 200).Within(1e-9));
+        }
+
+        [Test]
+        public void Optics_with_no_finite_positive_scale_give_no_pixel_scale() {
+            // #2072 review: a focal length of 0 would make the scale infinite; the outcome carries null (unknown) instead.
+            Assert.That(PolarAlignFrameSolver.PixelScaleArcsecOrNull(7.5, 200), Is.EqualTo(206.265 * 7.5 / 200).Within(1e-12));
+            Assert.That(PolarAlignFrameSolver.PixelScaleArcsecOrNull(7.5, 0), Is.Null);
+            Assert.That(PolarAlignFrameSolver.PixelScaleArcsecOrNull(0, 200), Is.Null);
+            Assert.That(PolarAlignFrameSolver.PixelScaleArcsecOrNull(double.NaN, 200), Is.Null);
         }
 
         [Test]

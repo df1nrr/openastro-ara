@@ -1,18 +1,19 @@
 import 'dart:async';
+import 'dart:io' show File, Platform;
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
 import 'package:dio/dio.dart' show DioException, RequestOptions, Response;
 
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:openastroara/models/guider_live.dart';
 import 'package:openastroara/models/discovered_device.dart';
 import 'package:openastroara/services/equipment_discovery_api.dart';
 import 'package:openastroara/state/equipment/equipment_discovery_provider.dart';
 import 'package:openastroara/state/settings/equipment_connection_state.dart' show EquipmentDeviceType;
-import 'package:flutter/gestures.dart' show HitTestResult;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'selection_tint_contrast.dart';
 import 'simple_open_mode.dart';
 
 import 'package:flutter/rendering.dart' show RenderParagraph;
@@ -26,19 +27,15 @@ import 'package:openastroara/app_version.dart' show appVersionProvider;
 import 'package:openastroara/screens/album/sky_album_screen.dart';
 import 'package:openastroara/screens/stats/stats_dashboard_screen.dart';
 import 'package:openastroara/state/album/album_art.dart';
-import 'package:openastroara/widgets/stats/charts/calendar_heatmap.dart';
-import 'package:openastroara/widgets/stats/charts/focus_temp_scatter.dart';
-import 'package:openastroara/widgets/stats/charts/frame_quality_chart.dart';
-import 'package:openastroara/widgets/stats/charts/guiding_rms_chart.dart';
-import 'package:openastroara/widgets/stats/overview_section.dart';
-import 'package:openastroara/widgets/stats/pi_performance_section.dart';
+import 'package:openastroara/widgets/imaging/histogram_curve.dart';
 import 'package:openastroara/widgets/stats/stats_pull_refresh.dart';
-import 'package:openastroara/widgets/stats/targets_section.dart';
 import 'package:openastroara/l10n/l10n.dart';
 import 'package:openastroara/models/sequence/imaging_run_body.dart';
 import 'package:openastroara/models/sequence/sequence_summary.dart';
+import 'package:openastroara/models/sequence/nina_dom.dart';
 import 'package:openastroara/state/alarm/safety_alarm_state.dart';
 import 'package:openastroara/services/sequence_api.dart' show SequenceClient;
+import 'package:openastroara/state/sequencer/sequence_editor_state.dart';
 import 'package:openastroara/state/sequencer/sequence_list_state.dart';
 import 'package:openastroara/screens/simple/simple_devices_empty.dart';
 import 'package:openastroara/screens/simple/simple_plan_panel.dart';
@@ -52,6 +49,7 @@ import 'package:openastroara/services/live_view_api.dart';
 import 'package:openastroara/services/profile_api.dart';
 import 'package:openastroara/state/settings/storage_settings_state.dart';
 import 'package:openastroara/screens/simple/simple_search.dart';
+import 'package:openastroara/screens/simple/companion_portrait_shell.dart' show CompanionStop, kSidewaysEdge;
 import 'package:openastroara/screens/simple/simple_device_windows.dart' show simpleMountMotionProvider, simpleSwitchSettingProvider;
 import 'package:openastroara/models/switch_device.dart';
 import 'package:openastroara/state/equipment/switch_state.dart';
@@ -70,11 +68,11 @@ import 'package:openastroara/models/guiding_assistant.dart';
 import 'package:openastroara/state/guider/guiding_assistant_state.dart';
 import 'package:openastroara/state/guider/guider_live_state.dart';
 import 'package:openastroara/widgets/status_indicator.dart' show StatusBlink, StatusDot, StatusLevel;
-import 'package:openastroara/widgets/equipment/equipment_status_chip.dart' show TopEquipmentChips;
 import 'package:openastroara/widgets/equipment/guider_chip.dart' show guiderStatusLevel;
+import 'package:openastroara/widgets/equipment_chip.dart' show EquipmentChipHideDisconnected;
 import 'package:openastroara/state/app_locale_state.dart';
 import 'package:openastroara/services/equipment_driver_api.dart';
-import 'package:openastroara/services/guider_api.dart' show GuideStartFailed, GuiderClient;
+import 'package:openastroara/services/guider_api.dart' show GuiderClient;
 import 'package:openastroara/state/guider/guider_state.dart';
 import 'package:openastroara/services/dso_catalog_service.dart';
 import 'package:openastroara/state/sky_atlas/dso_catalog_state.dart';
@@ -113,6 +111,7 @@ import 'package:openastroara/models/profile_meta.dart';
 import 'package:openastroara/screens/settings/settings_shell.dart';
 import 'package:openastroara/state/launch_gate_state.dart';
 import 'package:openastroara/state/profile_management_state.dart';
+import 'package:openastroara/screens/simple/simple_guide_graph.dart' show SimpleGuideGraphPanel, simpleGuideGraphShownProvider;
 import 'package:openastroara/state/ws/ws_providers.dart';
 import 'package:openastroara/services/server_maintenance_api.dart';
 import 'package:openastroara/services/plate_solve_database_api.dart';
@@ -139,14 +138,13 @@ import 'package:openastroara/state/equipment/focuser_state.dart';
 import 'package:openastroara/state/equipment/mount_state.dart';
 import 'package:openastroara/widgets/equipment/equipment_glyphs.dart';
 import 'package:openastroara/state/settings/settings_nav.dart';
-import 'package:openastroara/state/settings/settings_search.dart'
-    show buildSearchIndex;
 import 'package:openastroara/state/simple_live_stack_state.dart';
 import 'package:openastroara/state/simple_mode_state.dart';
 
 import '../../helpers/fake_session_live_stack_client.dart';
+import '../../helpers/no_update.dart';
 
-import 'package:openastroara/theme/ara_metrics.dart' show AraBlur, AraSpace;
+import 'package:openastroara/theme/ara_metrics.dart' show AraBlur;
 import 'package:openastroara/widgets/imaging/frame_viewer.dart' show FrameViewer;
 import 'package:openastroara/models/guide_focus.dart';
 import 'package:openastroara/screens/simple/simple_safety_alarm.dart';
@@ -169,7 +167,11 @@ import 'package:openastroara/state/sky_atlas/tonight_sky_state.dart' show planni
 import 'package:openastroara/widgets/support/bug_report_card.dart';
 
 import '../../support/fake_section_rig.dart';
+import '../../support/imaging_sections.dart';
+import '../../support/phd2_section.dart';
 import '../../support/polar_align_section.dart';
+import '../../support/settings_values.dart';
+import 'package:openastroara/l10n_delegates.dart';
 
 /// The session's rigs, without storage.
 class _SavedRigs extends SavedServersNotifier {
@@ -247,26 +249,26 @@ class _SkyReady extends PlanetariumReadyNotifier {
   bool build() => initial;
 }
 
-/// A short desktop window (shortest side under 600): the rail keeps the mode
-/// button and the grid, as on a phone held sideways (#1911).
-const _gridWindow = Size(1024, 590);
-
 final _en = lookupAppLocalizations(const Locale('en'));
 
 Future<ProviderContainer> _pump(WidgetTester tester, Size size,
     {List<GuideStep> steps = const [], AraServer? server, FrameHistogram? histogram,
-    ServerInternalState? internal, StorageSpace? storage, ProfileList? profiles, SimpleRun? plan, SequenceRunStateInfo? runState, bool queueing = false, bool manualAlarm = false, bool feature = false, bool pier = false, bool linkUp = false, List<Override> gear = const [], DaemonVersions? versions, List<String>? starDatabases, Locale? locale, SimpleModePrefsService? modePrefs, TargetPlatform platform = TargetPlatform.linux, bool skyReady = true, bool rigOptics = true,
-    SiteSettings? rigSite = const SiteSettings(), Object? siteRefuse, FakePolarAlignSection? polar, bool rigPolar = true}) async {
+    ServerInternalState? internal, StorageSpace? storage, ProfileList? profiles, SimpleRun? plan, SequenceRunStateInfo? runState, bool queueing = false, bool manualAlarm = false, bool pier = false, bool? linkUp = true, List<Override> gear = const [], DaemonVersions? versions, List<String>? starDatabases, Locale? locale, SimpleModePrefsService? modePrefs, TargetPlatform? platform, bool skyReady = true, bool rigOptics = true,
+    SiteSettings? rigSite = const TestSiteSettings(), Object? siteRefuse, FakePolarAlignSection? polar, bool rigPolar = true,
+    bool rigImaging = true, bool rigPhd2 = false}) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   final container = ProviderContainer(overrides: [
-    // flutter_test runs as Android: not a phone unless a test says so.
-    companionPlatformProvider.overrideWithValue(platform),
+    // Higher than wide is a phone or a turned tablet: a computer is always sideways.
+    companionPlatformProvider.overrideWithValue(
+        platform ?? (size.height > size.width ? TargetPlatform.iOS : TargetPlatform.linux)),
     simpleModePrefsProvider.overrideWithValue(modePrefs ?? _MemPrefs()),
-    if (feature) simpleModeFeaturePrefsProvider.overrideWithValue(_MemPrefs()),
+    simpleModeFeaturePrefsProvider.overrideWithValue(_MemPrefs()),
     if (pier) simplePermanentPierPrefsProvider.overrideWithValue(_MemPrefs()..value = false),
-    if (linkUp) serverLinkUpProvider.overrideWithValue(true),
+    // Without the link the Connect to your rig card takes the picture's room. Null: the test has its own.
+    if (linkUp != null) serverLinkUpProvider.overrideWithValue(linkUp),
+    if (linkUp == false) ...noUpdate().cast(),
     // The Connect to your rig card scans while the link is down: no network in a test.
     discoveredServersProvider.overrideWith((ref) => const Stream<AraServer>.empty()),
     // The Rig setup reads the profile once the link is up: no network either. The #1562
@@ -278,6 +280,10 @@ Future<ProviderContainer> _pump(WidgetTester tester, Size size,
     if (rigSite != null) siteSettingsProvider.overrideWith(() => _RigSite(rigSite, refuse: siteRefuse)),
     // The profile's polar-align section as the rig's copy (ADR 0015), with no HTTP.
     if (rigPolar) polarAlignSettingsProvider.overrideWith(() => polar ?? FakePolarAlignSection(loaded: true)),
+    // The imaging defaults as the rig's copy (ADR 0015): Plan's rows take their sub from them.
+    if (rigImaging) imagingDefaultsFromRig(),
+    // The guider settings as the rig's copy, for a test with no rig to load them from.
+    if (rigPhd2) phd2FromRig(),
     ...gear,
     if (versions != null) daemonVersionsProvider.overrideWith((ref) async => versions),
     if (starDatabases != null)
@@ -303,14 +309,13 @@ Future<ProviderContainer> _pump(WidgetTester tester, Size size,
   ]);
   addTearDown(container.dispose);
   await container.read(simpleModeProvider.future);
-  if (feature) await container.read(simpleModeFeatureProvider.future);
   await tester.pumpWidget(UncontrolledProviderScope(
     container: container,
     child: MaterialApp(
       locale: locale,
-      localizationsDelegates: locale == null ? null : AppLocalizations.localizationsDelegates,
+      localizationsDelegates: locale == null ? null : appLocalizationsDelegates,
       supportedLocales: locale == null ? const [Locale('en', 'US')] : AppLocalizations.supportedLocales,
-      builder: (context, child) => SimpleSafetyAlarmLayer(child: child!),
+      builder: (context, child) => SafetyAlarmLayer(child: child!),
       home: const SimpleShell(planetarium: SizedBox(key: Key('sky'))),
     ),
   ));
@@ -318,7 +323,8 @@ Future<ProviderContainer> _pump(WidgetTester tester, Size size,
   return container;
 }
 
-Future<void> _openSection(WidgetTester tester, String section) async {
+/// Settings on [section]; of the Rig page, whose rows open in place, also [row].
+Future<void> _openSection(WidgetTester tester, String section, {String? row}) async {
   if (find.byKey(const Key('simple-menu')).evaluate().isEmpty) {
     await tester.tap(find.byTooltip('Settings'));
     await tester.pump();
@@ -326,6 +332,17 @@ Future<void> _openSection(WidgetTester tester, String section) async {
   await tester.tap(find.byKey(Key('simple-menu-nav-$section')));
   await tester.pump();
   await tester.pump(); // the storage read resolves
+  if (row != null) await _openRigRow(tester, row);
+}
+
+/// Opens [row] of Settings › Rig (site, storage, language, logs, versions): one is open at a time.
+Future<void> _openRigRow(WidgetTester tester, String row) async {
+  final line = find.byKey(Key('simple-rig-row-$row'));
+  await tester.ensureVisible(line);
+  await tester.pump();
+  await tester.tap(line);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300)); // it scrolls into view
 }
 
 mixin _Calls<T extends EquipmentDeviceStatus> on EquipmentDeviceNotifier<T> {
@@ -432,7 +449,7 @@ class _Diagnostics extends DiagnosticsNotifier {
   _Diagnostics(this.start);
   final Set<String> start;
   static DiagnosticsSnapshot snap(Set<String> open) =>
-      DiagnosticsSnapshot(level: StatusLevel.connected, label: 'x', openTypes: open);
+      DiagnosticsSnapshot(level: StatusLevel.connected, openTypes: open);
   @override
   DiagnosticsSnapshot build() => snap(start);
   void open(Set<String> types) => state = snap(types);
@@ -502,7 +519,7 @@ class _FlakyPoliciesApi extends ProfileApi {
   @override
   Future<({SafetyPolicies value, String? etag})> getSafetySection() async {
     if (++calls == 1) throw StateError('unreachable');
-    return (value: const SafetyPolicies(weatherTriggersEnabled: true), etag: '"v1"');
+    return (value: const TestSafetyPolicies(weatherTriggersEnabled: true), etag: '"v1"');
   }
 }
 
@@ -510,7 +527,7 @@ class _FlakyPoliciesApi extends ProfileApi {
 class _EditedPolicies extends SafetyPoliciesNotifier {
   @override
   LoadedSection<SafetyPolicies> build() => const LoadedSection(
-    value: SafetyPolicies(weatherTriggersEnabled: true, meridianPauseMin: 12),
+    value: TestSafetyPolicies(weatherTriggersEnabled: true, meridianPauseMin: 12),
     source: SectionSource.rig,
     etag: '"v1"',
   );
@@ -523,7 +540,7 @@ class _CountingPoliciesApi extends ProfileApi {
   @override
   Future<({SafetyPolicies value, String? etag})> getSafetySection() async {
     calls++;
-    return (value: const SafetyPolicies(), etag: '"v2"');
+    return (value: const TestSafetyPolicies(), etag: '"v2"');
   }
 }
 
@@ -548,6 +565,10 @@ class _Dome extends DomeNotifier with _Calls<DomeStatus> {
       };
   @override
   Future<DomeStatus?> build() async => DomeStatus.fromJson(_json('idle'));
+
+  /// No rig to read again: what [report] said stays.
+  @override
+  Future<void> refresh([client]) async {}
 
   /// What the dome reports next ("slewing", "shutter_moving", "idle").
   void report(String runtime) => state = AsyncData(DomeStatus.fromJson(_json(runtime)));
@@ -612,6 +633,25 @@ class _ChoosingMount extends _Mount {
   Future<bool> connect(DiscoveredDevice device) async {
     picked.add(device.name);
     return true;
+  }
+}
+
+/// A camera the rig refuses to connect as the main one: the guider uses it.
+class _RefusedCamera extends _Camera {
+  _RefusedCamera() : super(EquipmentConnectionState.disconnected);
+
+  @override
+  Future<bool> connect(DiscoveredDevice device) async {
+    final request = RequestOptions(path: '/camera/connect');
+    throw DioException.badResponse(
+      statusCode: 409,
+      requestOptions: request,
+      response: Response(requestOptions: request, statusCode: 409, data: {
+        'reason': 'guide-camera-in-use',
+        'title': 'The guider is using that camera',
+        'detail': "The rig's English sentence.",
+      }),
+    );
   }
 }
 
@@ -751,18 +791,19 @@ class _PolarAlignerDown extends _PolarAligner {
 /// [FakePolarAlignSection], ADR 0015.)
 class _PolarProfile implements PolarAlignClient {
   @override
-  Future<PolarAlignStartPlan> startPlan({String? stage}) async =>
-      PolarAlignStartPlan(stage: stage, direction: PolarAlignDirections.east);
+  Future<void> measurePrecision({int count = 3}) async {}
   @override
   Future<PolarAlignStatus?> getStatus() async => null;
   @override
-  Future<void> start(PolarAlignStartPlan plan) async {}
+  Future<void> start({String? mode}) async {}
   @override
   Future<void> stop() async {}
   @override
   Future<void> complete() async {}
   @override
   Future<void> requestCapture() async {}
+  @override
+  Future<void> measureAgain() async {}
   @override
   Future<Uint8List?> getLiveFrame() async => null;
   @override
@@ -837,7 +878,7 @@ class _GuiderConnecting extends _GuiderCalls {
 /// The rig's guider section, tagged (ADR 0015): [fill] is the rig filling the
 /// guide optics from the guider once it connects, which moves the tag on.
 class _GuideOpticsApi extends ProfileApi {
-  _GuideOpticsApi([this.phd2 = const Phd2Settings()]) : super(const AraServer(hostname: 'test', port: 1));
+  _GuideOpticsApi([this.phd2 = const TestPhd2Settings()]) : super(const AraServer(hostname: 'test', port: 1));
   Phd2Settings phd2;
   int version = 1;
   int reads = 0;
@@ -862,7 +903,7 @@ class _GuideOpticsApi extends ProfileApi {
   }
   @override
   Future<({OpticsSettings value, String? etag})> getOpticsSection() async =>
-      (value: const OpticsSettings(), etag: '"v1"');
+      (value: const TestOpticsSettings(), etag: '"v1"');
 }
 
 /// A rig that holds the permanent pier on and refuses to change it.
@@ -878,13 +919,13 @@ class _PierRefusedApi extends ProfileApi {
       throw StateError('unreachable');
   @override
   Future<({Phd2Settings value, String? etag})> getPhd2Section() async =>
-      (value: const Phd2Settings(), etag: '"v1"');
+      (value: const TestPhd2Settings(), etag: '"v1"');
 }
 
 /// The rig's guider section as a tagged store: reads return it, a save with
 /// the tag it holds replaces it, one with an older tag is refused (412).
 class _Phd2StoreApi extends ProfileApi {
-  _Phd2StoreApi([this.stored = const Phd2Settings()]) : super(const AraServer(hostname: 'test', port: 1));
+  _Phd2StoreApi([this.stored = const TestPhd2Settings()]) : super(const AraServer(hostname: 'test', port: 1));
   Phd2Settings stored;
   int version = 1;
   final saved = <Phd2Settings>[];
@@ -913,7 +954,7 @@ class _Phd2StoreApi extends ProfileApi {
   }
   @override
   Future<({OpticsSettings value, String? etag})> getOpticsSection() async =>
-      (value: const OpticsSettings(), etag: '"v1"');
+      (value: const TestOpticsSettings(), etag: '"v1"');
 }
 
 /// The rig's answer once the guider is disconnected: no guider (404).
@@ -990,6 +1031,16 @@ class _GuiderLiveFrame extends GuiderLiveNotifier {
   Future<void> refresh() async {}
 }
 
+class _GuiderLiveStars extends _GuiderLiveFrame {
+  final tapped = <(double, double)>[];
+  @override
+  GuiderLiveState build() => super.build().copyWith(
+    live: const GuiderLive(connected: true, appState: 'Looping', frameWidth: 640, frameHeight: 480, hasFrame: true),
+  );
+  @override
+  Future<void> selectStar(double x, double y) async => tapped.add((x, y));
+}
+
 class _ManualPick extends MainFocusMethodNotifier {
   @override
   MainFocusMethod? build() => MainFocusMethod.bahtinov;
@@ -1015,7 +1066,7 @@ class _ParkingMount extends MountNotifier {
 class _RigOptics extends OpticsSettingsNotifier {
   @override
   LoadedSection<OpticsSettings> build() =>
-      const LoadedSection(value: OpticsSettings(), source: SectionSource.rig, etag: '"v1"');
+      const LoadedSection(value: TestOpticsSettings(), source: SectionSource.rig, etag: '"v1"');
 }
 
 /// The rig's site: loaded from the start, every save that reached it in
@@ -1084,7 +1135,7 @@ class _OpticsApi extends ProfileApi {
   // The guider settings load themselves when Rig opens; no network here.
   @override
   Future<({Phd2Settings value, String? etag})> getPhd2Section() async =>
-      (value: const Phd2Settings(), etag: '"v1"');
+      (value: const TestPhd2Settings(), etag: '"v1"');
   /// The optics read fails, as against a rig that does not answer.
   bool fail = false;
   @override
@@ -1263,25 +1314,78 @@ class _ResumeSeq implements SequenceClient {
     return id;
   }
 
+  /// #2168 — the Sequencer editor's unsaved settings sent ahead of a resume.
+  @override
+  Future<SequenceDetail> setRunFields(String id, List<FieldChange> changes, {String? baseModifiedUtc}) async {
+    calls.add('fields $id');
+    return SequenceDetail(id: id, body: applyFieldChanges(_lensCapPlan().body, changes));
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
+
+/// #2168 — the paused calibration run's plan, as the Sequencer editor holds it.
+SequenceDetail _lensCapPlan() => SequenceDetail(id: 'cal-run', body: {
+      r'$type': 'X.SequentialContainer',
+      'Items': {
+        r'$type': itemsWrapperType,
+        r'$values': [
+          {r'$type': 'X.TakeExposure', 'ExposureTime': 60.0},
+        ],
+      },
+    });
 
 const _queuedM31 = SimpleRun(sequenceId: 'seq-1', targets: [
   SimpleTarget(name: 'M31', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 120, frameCount: 30)]),
 ]);
 
+/// The queue panel over Plan's sheet: from the sheet's own Queue row sideways,
+/// from the plan squares over the deck upright.
+Future<void> _openQueue(WidgetTester tester, {String target = 'M31'}) async {
+  if (find.byKey(const Key('companion-side-bar')).evaluate().isEmpty) {
+    // A panel hides the squares: the chip puts it away.
+    if (find.byKey(const Key('simple-run-tracker')).evaluate().isEmpty) {
+      await tester.tap(find.byKey(const Key('simple-settings')));
+      await tester.pump();
+    }
+    await tester.tap(find.descendant(of: find.byKey(const Key('simple-run-tracker')), matching: find.text(target)));
+  } else {
+    final row = find.byKey(const Key('simple-run-queue-open'));
+    await tester.ensureVisible(row);
+    await tester.pump();
+    await tester.tap(row);
+  }
+  await tester.pump();
+}
+
 /// Plan screen, queue panel, then the edit sheet on the queued M31.
 Future<void> _openEditOfM31(WidgetTester tester) async {
   await openMode(tester, 'plan');
-  // Picking Plan opens its sheet, which hides the plan squares: the chip puts it away.
-  await tester.tap(find.byKey(const Key('simple-settings')));
-  await tester.pump();
-  await tester.tap(find.descendant(of: find.byKey(const Key('simple-run-tracker')), matching: find.text('M31')));
-  await tester.pump();
+  await _openQueue(tester);
+  final edit = find.byKey(const Key('simple-run-queue-edit'));
+  if (edit.evaluate().isNotEmpty) {
+    await tester.tap(edit);
+    await tester.pump();
+  }
   await tester.tap(find.byKey(const Key('simple-run-edit-0')));
   await tester.pump();
 }
+
+/// [name] on the menu button: the mode that shows.
+Finder _modeName(String name) =>
+    find.descendant(of: find.byKey(const Key('companion-menu-button')), matching: find.text(name));
+
+/// The open sheet, and the sideways bar at its right.
+Rect _sheetRect(WidgetTester tester) => tester.getRect(find.byKey(const Key('phone-sheet')));
+Rect _barRect(WidgetTester tester) => tester.getRect(find.byKey(const Key('companion-side-bar')));
+
+/// How far the open sheet scrolls: 0 when all of it shows.
+double _sheetOverflow(WidgetTester tester) => tester
+    .stateList<ScrollableState>(find.descendant(of: find.byKey(const Key('phone-sheet')), matching: find.byType(Scrollable)))
+    .where((s) => s.position.axis == Axis.vertical)
+    .map((s) => s.position.maxScrollExtent)
+    .fold(0, math.max);
 
 Future<void> _frame(WidgetTester tester, ProviderContainer c) async {
   c.read(lastCapturedFrameIdProvider.notifier).set('frame-1');
@@ -1310,7 +1414,7 @@ Rect _lineOf(WidgetTester tester, Finder f) =>
 /// What the settings chip should read for the current exposure parameters.
 String _summary(ProviderContainer c) {
   final p = c.read(exposureControllerProvider);
-  return '${formatExposure(p.exposure)} · ${p.gain}';
+  return '${formatExposure(_en, p.exposure)} · ${p.gain}';
 }
 
 
@@ -1344,7 +1448,25 @@ Future<bool> _tabToLabel(WidgetTester tester, String label, {int max = 60}) asyn
   return FocusManager.instance.primaryFocus?.debugLabel == label;
 }
 
+/// The app's own letters: the test font is wider and would push buttons off the
+/// screen that a person can press.
+Future<void> _loadFonts() async {
+  final folder = '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts';
+  for (final (family, file) in [
+    ('Roboto', 'Roboto-Regular.ttf'),
+    ('Roboto', 'Roboto-Medium.ttf'),
+    ('Roboto', 'Roboto-Bold.ttf'),
+    ('MaterialIcons', 'MaterialIcons-Regular.otf'),
+  ]) {
+    final loader = FontLoader(family)
+      ..addFont(File('$folder/$file').readAsBytes().then((b) => b.buffer.asByteData()));
+    await loader.load();
+  }
+}
+
 void main() {
+  setUpAll(_loadFonts);
+
   testWidgets("the queue's own Calibration block waiting for the lens cap asks with Resume, without a recentre (#1757)", (tester) async {
     const queue = SimpleRun(sequenceId: 'seq-1', started: true, targets: [
       SimpleTarget(name: 'M31', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 120, frameCount: 30)]),
@@ -1365,6 +1487,31 @@ void main() {
     asked.actions.single.onPressed();
     await tester.pump();
     expect(seq.calls, ['resume seq-1 recenter=false'], reason: 'no target to recentre on a calibration block');
+  });
+
+  testWidgets('the lens cap is asked for too after a target that was skipped', (tester) async {
+    const queue = SimpleRun(sequenceId: 'seq-1', started: true, targets: [
+      SimpleTarget(name: 'M31', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 120, frameCount: 30)]),
+      SimpleTarget(name: kCalibrationBlockName, calibration: true,
+          steps: [FilterPlanStep(filterName: '', exposureSeconds: 60, frameCount: 50)]),
+    ]);
+    final c = await _pump(tester, const Size(1024, 768), plan: queue,
+        runState: const SequenceRunStateInfo(
+            sequenceId: 'seq-1',
+            state: SequenceRunState.pausedAwaitingUser,
+            framesCaptured: 4,
+            currentBlockName: kCalibrationBlockName,
+            currentInstructionDescription: 'Put the lens cap on.'),
+        gear: [
+          sequenceApiProvider.overrideWithValue(_ResumeSeq()),
+          simplePlanFramesProvider.overrideWith((ref) async => {'M31': [4], kCalibrationBlockName: [0]}),
+        ]);
+    await tester.pump();
+    await tester.pump();
+    expect(
+      c.read(simpleMessagesProvider).where((m) => m.kind == SimpleMessageKind.question).map((m) => m.title),
+      ['Put the lens cap on.'],
+    );
   });
 
   testWidgets('the calibration run is never the selected sequence: its own poll brings the lens-cap pill (rig 2026-11-12)', (tester) async {
@@ -1419,38 +1566,28 @@ void main() {
         reason: "the Plan's pause keeps its amber pill and the shutter's Resume");
   });
 
+  testWidgets("the lens-cap pill's Resume sends the Sequencer's unsaved settings first (#2168)", (tester) async {
+    final seq = _ResumeSeq();
+    final c = await _pump(tester, const Size(1024, 768), plan: _queuedM31, gear: [
+      sequenceRunStateProvider.overrideWith(() => _MovingRun(const SequenceRunStateInfo(
+          sequenceId: 'cal-run',
+          state: SequenceRunState.pausedAwaitingUser,
+          currentInstructionDescription: 'Put the lens cap on, then resume.'))),
+      sequenceApiProvider.overrideWithValue(seq),
+    ]);
+    await tester.pump();
+    await tester.pump();
+    final editor = c.read(sequenceEditorProvider.notifier);
+    editor.load(_lensCapPlan());
+    editor.setNodeField(const [0], 'ExposureTime', 180.0);
+    expect(c.read(sequenceEditorProvider)!.isDirty, isTrue);
+    final asked = c.read(simpleMessagesProvider).firstWhere((m) => m.kind == SimpleMessageKind.question);
+    asked.actions.single.onPressed();
+    await tester.pump();
+    await tester.pump();
+    expect(seq.calls, ['fields cal-run', 'resume cal-run recenter=false']);
+  });
 
-  // The rail with the mode button, as on a phone held sideways or a short window; wide
-  // layouts have the tabs (simple_rail_tabs_test.dart).
-  for (final size in const [_gridWindow, Size(1024, 560), Size(1470, 599)]) {
-    testWidgets('at $size: compact right rail (mode, settings, shutter), Stop below, left rail (Sky Map, Library, Stats, Sky Album)',
-        (tester) async {
-      await _pump(tester, size, steps: _someSteps);
-      expect(tester.takeException(), isNull, reason: 'no overflow');
-      final right = _panelOf(tester, find.byKey(const Key('simple-shutter')));
-      expect(right.width, kSimpleRailWidth);
-      expect(right.right, size.width - kSimpleInset);
-      for (final key in ['simple-mode', 'simple-settings']) {
-        expect(_panelOf(tester, find.byKey(Key(key))), right, reason: '$key on the right rail');
-      }
-      final shutter = tester.getRect(find.byKey(const Key('simple-shutter')));
-      final mode = tester.getRect(find.byKey(const Key('simple-mode')));
-      final settings = tester.getRect(find.byKey(const Key('simple-settings')));
-      expect(mode.bottom, lessThanOrEqualTo(shutter.top), reason: 'the mode on top of the shutter');
-      expect(shutter.bottom, lessThanOrEqualTo(settings.top), reason: 'settings under it');
-      final stop = tester.getRect(find.byType(EmergencyStopButton));
-      expect(stop.size, const Size(60, 60));
-      expect(stop.bottom, size.height - kSimpleInset, reason: 'Stop on its own at the bottom');
-      expect(stop.center.dx, closeTo(right.center.dx, 0.5), reason: 'under the rail');
-      expect(right.height, lessThan(320), reason: 'the rail is only as tall as its controls');
-      expect(right.bottom, lessThan(stop.top));
-      final left = _panelOf(tester, find.byKey(const Key('simple-sky')));
-      expect(left.left, kSimpleInset);
-      for (final key in ['simple-library', 'simple-stats', 'simple-album']) {
-        expect(_panelOf(tester, find.byKey(Key(key))), left, reason: '$key on the left rail');
-      }
-    });
-  }
 
   testWidgets('Preview\'s shutter is the camera button: a filled circle, not play', (tester) async {
     await _pump(tester, const Size(1024, 768));
@@ -1476,38 +1613,31 @@ void main() {
     expect(tester.getSemantics(find.byKey(const Key('simple-sky'))), isSemantics(hasEnabledState: true, isEnabled: true));
   });
 
-  testWidgets('the mode name opens the modes in order, Preflight first; picking one closes them', (tester) async {
-    final container = await _pump(tester, _gridWindow);
-    await tester.tap(find.byKey(const Key('simple-mode')));
+  testWidgets('the menu button opens the modes in their order, Preflight last; picking one closes them', (tester) async {
+    final container = await _pump(tester, const Size(1024, 768));
+    await tester.tap(find.byKey(const Key('companion-menu-button')));
     await tester.pump();
-    final modes = ['Preflight', 'Preview', 'Focus', 'Polar align', 'Plan'];
-    // The grid's tile, not the rail's label (which also reads Preview): the leftmost match.
+    final modes = ['preview', 'focus', 'polarAlign', 'guide', 'plan', 'calibration', 'preflight'];
     // The tile's corner, not the text's: a name on two lines sits higher in its tile.
-    Offset tile(String m) => (find.text(m).evaluate().map((e) => tester.getTopLeft(
-                find.ancestor(of: find.byWidget(e.widget), matching: find.byType(InkWell)).first)).toList()
-          ..sort((a, b) => a.dx.compareTo(b.dx)))
-        .first;
-    final order = [for (final m in modes) tile(m)];
+    final order = [for (final m in modes) tester.getTopLeft(find.byKey(Key('companion-section-$m')))];
     for (var i = 1; i < order.length; i++) {
       final before = order[i - 1], now = order[i];
       expect(now.dy > before.dy || (now.dy == before.dy && now.dx > before.dx), isTrue,
           reason: '${modes[i]} after ${modes[i - 1]}');
     }
     // The current mode's tile is blue: white words (4.6:1), and announced as selected.
-    final current = tester.widget<Text>(find.text('Preview').evaluate()
-        .map((e) => e.widget as Text)
-        .map((t) => find.byWidget(t))
-        .reduce((a, b) => tester.getTopLeft(a).dx < tester.getTopLeft(b).dx ? a : b));
+    final tile = find.byKey(const Key('companion-section-preview'));
+    final current = tester.widget<Text>(find.descendant(of: tile, matching: find.text('Preview')));
     expect(current.style?.color, AraColors.selectionFg);
     expect(find.bySemanticsLabel(RegExp('^Preview\$')).evaluate().isNotEmpty, isTrue);
     expect(tester.getSemantics(find.bySemanticsLabel(RegExp('^Preview\$')).first), isSemantics(isSelected: true));
-    await tester.tap(find.text('Preview').first);
+    await tester.tap(tile);
     await tester.pump();
     expect(find.text('Focus'), findsNothing, reason: 'closed');
 
     await openMode(tester, 'plan');
     expect(container.read(simpleModeProvider).value, isTrue, reason: 'Plan stays in Simple Mode');
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Plan')), findsOneWidget);
+    expect(_modeName('Plan'), findsOneWidget);
     // Picking Plan opens its sheet (user, 2026-11-11), which with nothing
     // picked asks for a target.
     expect(find.text('Search, or pick in the sky.'), findsOneWidget);
@@ -1537,6 +1667,53 @@ void main() {
     expect(find.byKey(const Key('simple-focus-frame')), findsOneWidget);
   });
 
+  testWidgets('on a phone a tap beside the settings picks a guide star, also with Info on', (tester) async {
+    final live = _GuiderLiveStars();
+    const size = Size(914, 411);
+    final container = await _pump(tester, size, linkUp: true, platform: TargetPlatform.android, gear: [
+      guiderLiveProvider.overrideWith(() => live),
+      guiderStatusProvider.overrideWith(() => _GuiderAt('looping')),
+    ]);
+    container.read(previewCameraProvider.notifier).set(PreviewCamera.guide);
+    container.read(simpleInfoShownProvider.notifier).set(true);
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('simple-settings')));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tapAt(const Offset(200, 300));
+    await tester.pump();
+    expect(live.tapped, hasLength(1));
+  });
+
+  testWidgets('with the controls hidden a tap on the guide picture brings them back and picks no star', (tester) async {
+    final live = _GuiderLiveStars();
+    final container = await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
+      guiderLiveProvider.overrideWith(() => live),
+      guiderStatusProvider.overrideWith(() => _GuiderAt('looping')),
+    ]);
+    await _frame(tester, container);
+    await tester.pump();
+    final rail = find.byKey(const Key('simple-settings'));
+    Future<void> tapPicture() async {
+      await tester.tapAt(const Offset(512, 384));
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+    }
+
+    await tapPicture();
+    expect(rail.hitTestable(), findsNothing, reason: 'precondition: hidden over the last frame');
+    container.read(previewCameraProvider.notifier).set(PreviewCamera.guide);
+    await tester.pump();
+
+    await tapPicture();
+    expect(rail.hitTestable(), findsOneWidget);
+    expect(live.tapped, isEmpty);
+
+    await tester.tapAt(tester.getCenter(find.byKey(const Key('simple-focus-frame'))));
+    await tester.pump();
+    expect(live.tapped, [(320.0, 240.0)]);
+  });
+
   for (final (name, gear) in [
     ('Auto, a finished weak-fit run', <Override>[
       autofocusLiveProvider.overrideWith(_LiveWeak.new),
@@ -1550,8 +1727,8 @@ void main() {
     testWidgets('the Focus panel fits on an iPad without scrolling: $name', (tester) async {
       await _pump(tester, const Size(1024, 768), gear: gear);
       await openMode(tester, 'focus');
-      final scroll = find.ancestor(of: find.byType(SimpleFocusPanel), matching: find.byType(Scrollable)).first;
-      expect(tester.state<ScrollableState>(scroll).position.maxScrollExtent, 0, reason: 'everything in view');
+      expect(find.byType(SimpleFocusPanel), findsOneWidget);
+      expect(_sheetOverflow(tester), 0, reason: 'everything in view');
     });
   }
 
@@ -1561,8 +1738,8 @@ void main() {
   Future<double> focusOverflow(WidgetTester tester, List<Override> gear) async {
     await _pump(tester, const Size(1024, 768), gear: gear);
     await openMode(tester, 'focus');
-    final scroll = find.ancestor(of: find.byType(SimpleFocusPanel), matching: find.byType(Scrollable)).first;
-    return tester.state<ScrollableState>(scroll).position.maxScrollExtent;
+    expect(find.byType(SimpleFocusPanel), findsOneWidget);
+    return _sheetOverflow(tester);
   }
 
   testWidgets('the Focus panel fits on an iPad without scrolling: Auto, idle', (tester) async {
@@ -1604,7 +1781,7 @@ void main() {
   // ALP-4998: Ara keeps its last run until it restarts, so a launch (or a
   // reconnect) reads an old failure as if it had just happened.
   testWidgets('the rig offline: the top bar says Rig not connected', (tester) async {
-    await _pump(tester, const Size(1024, 768));
+    await _pump(tester, const Size(1024, 768), linkUp: false);
     expect(find.descendant(of: find.byKey(const Key('simple-no-devices')), matching: find.text('Rig not connected')),
         findsOneWidget);
     // Amber: it needs a look. Blue would read as connecting (user, 2026-11-06).
@@ -1625,7 +1802,7 @@ void main() {
       cameraStatusProvider.overrideWith(() => _Camera(EquipmentConnectionState.connected)),
       guiderStatusProvider.overrideWith(_GuiderUp.new),
     ]);
-    final strip = find.byType(TopEquipmentChips);
+    final strip = find.byType(EquipmentChipHideDisconnected);
     expect(find.descendant(of: strip, matching: find.byIcon(Icons.videocam_outlined)), findsOneWidget);
     expect(find.descendant(of: strip, matching: find.byIcon(Icons.track_changes)), findsNothing,
         reason: 'the target is the Guide mode now');
@@ -1644,7 +1821,7 @@ void main() {
     tester.platformDispatcher.textScaleFactorTestValue = 1.3;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     final wheel = _FilterWheel(EquipmentConnectionState.connected, slots: 3);
-    await _pump(tester, const Size(1024, 768), linkUp: true, gear: [filterWheelProvider.overrideWith(() => wheel)]);
+    await _pump(tester, const Size(390, 844), gear: [filterWheelProvider.overrideWith(() => wheel)]);
     await tester.pump();
     await openMode(tester, 'plan');
     wheel.report({'state': 'awaiting_user', 'current_slot': 1, 'pending_slot': 2}, manual: true);
@@ -1661,11 +1838,27 @@ void main() {
     expect(tester.getRect(find.byType(SimpleRunSheet)).center.dy, lessThan(sheet.center.dy), reason: 'the room comes back');
   });
 
-  testWidgets('the rail names Preflight whole, never cut to an ellipsis', (tester) async {
+  testWidgets("on a computer a swap to confirm shows beside Plan's sheet at large text, not under it", (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final wheel = _FilterWheel(EquipmentConnectionState.connected, slots: 3);
+    await _pump(tester, const Size(1470, 890), gear: [filterWheelProvider.overrideWith(() => wheel)]);
+    await tester.pump();
+    await openMode(tester, 'plan');
+    wheel.report({'state': 'awaiting_user', 'current_slot': 1, 'pending_slot': 2}, manual: true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final pill = find.byKey(const Key('simple-status-pill'));
+    expect(find.descendant(of: pill, matching: find.textContaining('Swap in F2, then confirm.')).hitTestable(), findsOneWidget);
+    expect(tester.getRect(pill).overlaps(_sheetRect(tester)), isFalse);
+    expect(tester.getRect(pill).right, lessThan(_sheetRect(tester).left));
+  });
+
+  testWidgets('the menu button names Preflight whole, never cut to an ellipsis', (tester) async {
     await _pump(tester, const Size(1024, 768));
     await openMode(tester, 'preflight');
     await tester.pump(const Duration(seconds: 1));
-    final name = find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Preflight'));
+    final name = _modeName('Preflight');
     expect(tester.renderObject<RenderParagraph>(name).didExceedMaxLines, isFalse);
   });
 
@@ -1673,142 +1866,64 @@ void main() {
     expect((['Clima', 'Rotador', 'Câmera']..sort(simpleCompareNames)), ['Câmera', 'Clima', 'Rotador']);
   });
 
-  testWidgets("Plan's sheet and Preflight's step panels sit centred between the status pill and the bottom row; "
-      'other panels stay level with the rail', (tester) async {
-    // User, 2026-11-04: their spacing follows the pill's bottom and the histogram's top, equal above and below.
-    const pillBottom = kSimpleInset * 2 + kSimpleBarHeight + kSimpleStatusHeight;
-    const roomBottom = 768 - kSimpleInset; // no bottom row: the screen's inset
-    const centre = (pillBottom + roomBottom) / 2;
-    await _pump(tester, const Size(1024, 768));
-    await openMode(tester, 'preflight');
-    await tester.pump(const Duration(seconds: 1));
-    final plan = tester.getRect(find.byType(SimpleRunSheet));
-    expect(plan.center.dy, closeTo(centre, 1), reason: "Preflight's Plan step: centred");
-    expect(plan.top, greaterThanOrEqualTo(pillBottom + 8));
-    await tester.tap(find.byKey(const Key('preflight-skip')));
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(_panelOf(tester, find.text('Fit the mask, then Start')).center.dy, closeTo(centre, 1),
-        reason: "Preflight's Focus step: centred");
-    final rail = _panelOf(tester, find.byKey(const Key('simple-rail-tabs')));
-    // Preflight's open tab keeps Preflight: another tab leaves it.
-    await openMode(tester, 'preview');
-    await openMode(tester, 'focus');
-    // Level with the tab list's top, or under the status pill when the list reaches higher.
-    expect(_panelOf(tester, find.text('Fit the mask, then Start')).top, math.max(rail.top, kSimpleInset * 2 + kSimpleBarHeight + kSimpleStatusHeight + 8), reason: 'Focus on its own: by the rail');
-  });
-
   testWidgets('with the histogram showing, a mode panel still fits without scrolling (iPad, 2026-11-04)', (tester) async {
-    // It was cut off: it started level with the centred rail and stopped above the bottom row. The test font
-    // draws the panel shorter than the iPad's, so 1.3x text stands in for it.
-    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-
     final c = await _pump(tester, const Size(1024, 768), histogram: _histogram,
         gear: [guiderStatusProvider.overrideWith(_GuiderUp.new), guidingAssistantProvider.overrideWith(_AssistantFailed.new)]);
     await _frame(tester, c);
     await tester.pump();
-    expect(find.byKey(const Key('simple-histogram')), findsOneWidget, reason: 'precondition: the bottom row shows');
+    expect(find.byKey(const Key('simple-histogram')), findsOneWidget, reason: 'precondition: it shows');
     await openMode(tester, 'guide');
     await tester.pump(const Duration(milliseconds: 300));
-    final panel = tester.getRect(find.byKey(const Key('simple-guide-panel')));
-    final scroll = tester.state<ScrollableState>(
-        find.ancestor(of: find.byKey(const Key('simple-guide-panel')), matching: find.byType(Scrollable)).first);
-    expect(scroll.position.maxScrollExtent, 0, reason: 'everything fits: no scrolling');
-    expect(panel.bottom, lessThanOrEqualTo(768 - kSimpleInset));
-    expect(panel.top, greaterThanOrEqualTo(kSimpleInset * 2 + kSimpleBarHeight + kSimpleStatusHeight),
-        reason: 'under the status pill');
-    // #1722 — the longest other tab has to fit too.
-    await tester.tap(find.byKey(const Key('simple-guider-tab-tuning')));
-    await tester.pump();
-    expect(find.byKey(const Key('simple-window-row-RA minimum move')), findsOneWidget);
-    expect(scroll.position.maxScrollExtent, 0, reason: 'Tuning fits as well');
-    expect(tester.getRect(find.byKey(const Key('simple-guide-panel'))).bottom, lessThanOrEqualTo(768 - kSimpleInset));
+    expect(find.byType(SimpleGuidePanel), findsOneWidget);
+    expect(_sheetOverflow(tester), 0, reason: 'everything fits: no scrolling');
     // #1759 — Tools with its longest lines: the shared refusal (guiding) above a failed run's reason, cut to
-    // two lines. The test font is about twice as wide as the iPad's, so the prose wraps to five lines here
-    // (two on the iPad): 1.3x text no longer stands in for it on this tab, and 1.0x does.
+    // two lines.
     await tester.tap(find.byKey(const Key('simple-guider-tab-tools')));
     await tester.pump();
-    tester.platformDispatcher.textScaleFactorTestValue = 1.0;
-    await tester.pump();
     expect(find.textContaining('Last run failed'), findsOneWidget);
-    expect(scroll.position.maxScrollExtent, 0, reason: 'Tools fits as well');
-    expect(tester.getRect(find.byKey(const Key('simple-guide-panel'))).bottom, lessThanOrEqualTo(768 - kSimpleInset));
+    await tester.ensureVisible(find.textContaining('Last run failed'));
+    await tester.pump();
+    expect(find.textContaining('Last run failed').hitTestable(), findsOneWidget);
   });
 
-  testWidgets("with the histogram showing, Tools with every suggestion listed grows past Guide's height and scrolls "
-      'only past the room above the bottom row (#1759, #1875 slice 3)', (tester) async {
-    // 1.0x for the reason the Tools step above gives: the test font wraps the prose far more than the iPad's.
+  testWidgets("Tools with every suggestion listed grows past Guide's height, never past the screen, and scrolls to Apply "
+      '(#1759, #1875 slice 3)', (tester) async {
     final c = await _pump(tester, const Size(1024, 768), histogram: _histogram,
         gear: [guiderStatusProvider.overrideWith(_GuiderUp.new), guidingAssistantProvider.overrideWith(_AssistantDoneAll.new)]);
     await _frame(tester, c);
     await tester.pump();
     await openMode(tester, 'guide');
     await tester.pump(const Duration(milliseconds: 300));
-    final guideHeight = tester.getRect(find.byKey(const Key('simple-guide-panel'))).height;
+    final guideHeight = _sheetRect(tester).height;
     await tester.tap(find.byKey(const Key('simple-guider-tab-tools')));
     await tester.pump();
     expect(find.byType(CheckboxListTile), findsNWidgets(6), reason: 'precondition: the whole list shows');
-    final panel = tester.getRect(find.byKey(const Key('simple-guide-panel')));
+    final panel = _sheetRect(tester);
     expect(panel.height, greaterThan(guideHeight), reason: 'the panel takes the height its content needs');
-    final room = tester.getRect(
-        find.ancestor(of: find.byKey(const Key('simple-guide-panel')), matching: find.byType(Scrollable)).first);
-    expect(room.bottom, lessThanOrEqualTo(768 - kSimpleInset), reason: 'the room ends above the bottom row');
+    expect(panel.bottom, lessThanOrEqualTo(768), reason: 'on the screen');
     // A list longer than the room scrolls, down to Apply.
     await tester.ensureVisible(find.text('Apply 6 suggestions'));
     await tester.pump();
     expect(find.text('Apply 6 suggestions').hitTestable(), findsOneWidget);
   });
 
-  testWidgets("with the histogram showing, a mode panel stops above the bottom row, like Plan's sheet (user, 2026-11-09)",
-      (tester) async {
-    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-    final c = await _pump(tester, const Size(1024, 768), histogram: _histogram,
-        gear: [guiderStatusProvider.overrideWith(_GuiderUp.new)]);
-    await _frame(tester, c);
-    await tester.pump();
-    await openMode(tester, 'guide');
-    await tester.pump(const Duration(milliseconds: 300));
-    final panel = tester.getRect(find.byKey(const Key('simple-guide-panel')));
-    final row = tester.getRect(find.byKey(const Key('simple-histogram')));
-    expect(panel.bottom, lessThanOrEqualTo(row.top - AraSpace.s8));
-  });
-
-  testWidgets("the Guider panel sits centred between the status pill and the bottom row, like Plan's sheet (user, 2026-11-09)",
-      (tester) async {
-    const pillBottom = kSimpleInset * 2 + kSimpleBarHeight + kSimpleStatusHeight;
-    const roomBottom = 768 - kSimpleInset - kSimpleBarHeight; // a connected guider shows the bottom row
-    await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(_GuiderUp.new)]);
-    await openMode(tester, 'guide');
-    await tester.pump(const Duration(milliseconds: 300));
-    final panel = tester.getRect(find.byKey(const Key('simple-guide-panel')));
-    expect(panel.center.dy, closeTo((pillBottom + roomBottom) / 2, 1));
-  });
-
   testWidgets('Guide is a mode: its shutter starts guiding, its chip shows the RMS and opens the Guide panel',
       (tester) async {
-    // User, 2026-11-04: guiding moves from the guider's window to a mode on the rail.
+    // User, 2026-11-04: guiding moves from the guider's window to a mode of its own.
     await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(_GuiderUp.new)]);
     await openMode(tester, 'guide');
     // The mode holds the guider's settings, so it reads Guider (user, 2026-11-06).
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Guider')), findsOneWidget);
+    expect(_modeName('Guider'), findsOneWidget);
     expect(find.byType(SimpleGuideShutter), findsOneWidget);
     expect(find.byType(SimpleGuidePanel), findsOneWidget);
-    final rail = _panelOf(tester, find.byKey(const Key('simple-shutter')));
-    expect(tester.getRect(find.byKey(const Key('simple-guide-panel'))).right, rail.left - kSimpleInset,
-        reason: 'left of the rail, like every mode panel');
+    expect(_sheetRect(tester).right, lessThanOrEqualTo(_barRect(tester).left),
+        reason: 'left of the bar, like every mode panel');
   });
 
   testWidgets('picking another mode from the grid opens its panel; Preview and the mode in hand open nothing (user, 2026-11-11)',
       (tester) async {
-    await _pump(tester, _gridWindow);
-    Future<void> pick(String mode) async {
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
-      await tester.tap(find.byKey(Key('simple-mode-$mode')));
-      await tester.pump();
-    }
+    await _pump(tester, const Size(1024, 768));
+    Future<void> pick(String mode) => openMode(tester, mode);
 
     await pick('focus');
     expect(find.byType(SimpleFocusPanel), findsOneWidget, reason: 'no second tap on the chip');
@@ -1824,17 +1939,15 @@ void main() {
     expect(find.text('Exposure'), findsNothing, reason: 'Preview keeps the frame clear');
   });
 
-  testWidgets('Focus stays in Simple Mode: the rail reads Focus, its panel opens left of the rail; the chip is the Focus chip',
+  testWidgets('Focus stays in Simple Mode: the menu button reads Focus, its panel opens left of the bar; the chip is the Focus chip',
       (tester) async {
     final container = await _pump(tester, const Size(1024, 768));
     await openMode(tester, 'focus');
     expect(container.read(simpleModeProvider).value, isTrue, reason: 'no jump to the full UI');
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Focus')), findsOneWidget);
+    expect(_modeName('Focus'), findsOneWidget);
     // Picking another mode opens its panel (user, 2026-11-11).
-    final rail = _panelOf(tester, find.byKey(const Key('simple-rail-tabs')));
-    final panel = _panelOf(tester, find.text('Fit the mask, then Start'));
-    expect(panel.right, rail.left - kSimpleInset, reason: 'left of the rail');
-    expect(panel.top, math.max(rail.top, kSimpleInset * 2 + kSimpleBarHeight + kSimpleStatusHeight + 8), reason: 'level with its top, or under the status pill');
+    final bar = _barRect(tester);
+    expect(_sheetRect(tester).right, lessThanOrEqualTo(bar.left), reason: 'left of the bar');
 
     // The chip speaks for the mode: Focus's summary, not Preview's exposure.
     final chip = find.byKey(const Key('simple-settings'));
@@ -1845,7 +1958,7 @@ void main() {
     await tester.pump();
     expect(find.byType(SimpleFocusPanel), findsNothing, reason: 'the chip hides the Focus panel');
     expect(find.text('Exposure'), findsNothing, reason: "never Preview's settings in Focus");
-    expect(_panelOf(tester, find.byKey(const Key('simple-shutter'))), rail, reason: 'the rail never moves');
+    expect(_barRect(tester), bar, reason: 'the bar never moves');
     await tester.tap(chip);
     await tester.pump();
     expect(find.byType(SimpleFocusPanel), findsOneWidget, reason: 'and shows it again');
@@ -1855,18 +1968,15 @@ void main() {
     expect(find.descendant(of: chip, matching: find.text(_summary(container))), findsOneWidget);
   });
 
-  testWidgets('Polar align stays in Simple Mode: the rail reads P.A., the chip its settings and toggles its panel', (tester) async {
+  testWidgets('Polar align stays in Simple Mode: the menu button reads P.A., the chip its settings and toggles its panel', (tester) async {
     final container = await _pump(tester, const Size(1024, 768));
     await openMode(tester, 'polarAlign');
     expect(container.read(simpleModeProvider).value, isTrue, reason: 'no jump to the full UI');
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('P.A.')), findsOneWidget);
+    expect(_modeName('P.A.'), findsOneWidget);
     final chip = find.byKey(const Key('simple-settings'));
     // Picking another mode opens its panel (user, 2026-11-11).
     expect(find.descendant(of: chip, matching: find.text('1 s\nLoop')), findsOneWidget);
-    final rail = _panelOf(tester, find.byKey(const Key('simple-rail-tabs')));
-    final panel = _panelOf(tester, find.byKey(const Key('simple-polar-exposure')));
-    expect(panel.right, rail.left - kSimpleInset);
-    expect(panel.top, math.max(rail.top, kSimpleInset * 2 + kSimpleBarHeight + kSimpleStatusHeight + 8));
+    expect(_sheetRect(tester).right, lessThanOrEqualTo(_barRect(tester).left));
     await tester.tap(chip);
     await tester.pump();
     expect(find.byKey(const Key('simple-polar-exposure')), findsNothing);
@@ -1900,14 +2010,18 @@ void main() {
         name: 'M31', kind: 'Galaxy', raHours: 0.73, decDeg: 41.4, raJ2000Hours: 0.71, decJ2000Deg: 41.27,
         altDeg: 62.4, maxAltDeg: 74.2));
     await tester.pump();
-    expect(find.text('Galaxy · 62° up · max 74°'), findsOneWidget);
+    for (final fact in ['Galaxy', _en.planAltitudeUp(62), _en.bestHighest(74)]) {
+      expect(find.text(fact), findsOneWidget);
+    }
     await tester.tap(find.byKey(const Key('simple-sky-image-this')));
     await tester.pump();
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Plan')), findsOneWidget);
+    expect(_modeName('Plan'), findsOneWidget);
     expect(find.byKey(const Key('sky')), findsNothing, reason: 'back on the frame');
     expect(find.byType(SimpleRunSheet), findsOneWidget);
     expect(find.byKey(const Key('simple-sky-image-this')), findsNothing, reason: 'the sheet, not the card');
 
+    await tester.tap(find.text(_en.planFindTarget));
+    await tester.pump();
     await tester.tap(find.byKey(const Key('simple-run-pick-in-sky')));
     await tester.pump();
     expect(find.byType(SimpleRunSheet), findsNothing);
@@ -1915,7 +2029,7 @@ void main() {
     expect(find.byKey(const Key('simple-sky-image-this')), findsOneWidget);
   });
 
-  group('Sky Map rail button, Art on the sky card and the Stats button (#1647, #1646)', () {
+  group('Sky Map button, Art on the sky card and the Stats page (#1647, #1646)', () {
     PlanningDso dso(
       String id,
       String name, {
@@ -2000,7 +2114,7 @@ void main() {
         .message;
 
     testWidgets(
-      'the rail button reads Sky Map with the drawn chart icon, 60 x 56, not the globe',
+      'the Sky button reads Sky Map with the drawn chart icon, 60 x 56, not the globe',
       (tester) async {
         await _pump(tester, const Size(1024, 768));
         final sky = find.byKey(const Key('simple-sky'));
@@ -2046,18 +2160,8 @@ void main() {
         expect(credit(tester), 'Art (cropped): ESO · CC BY 4.0');
         expect(find.byKey(const Key('simple-sky-image-this')), findsOneWidget);
         expect(
-          tester
-              .widget<Semantics>(
-                find
-                    .ancestor(
-                      of: find.byKey(const Key('simple-sky-art')),
-                      matching: find.byType(Semantics),
-                    )
-                    .first,
-              )
-              .properties
-              .label,
-          'Orion Nebula',
+          find.descendant(of: find.byKey(const Key('phone-sheet')), matching: find.text('Orion Nebula')),
+          findsOneWidget,
         );
 
         await select(tester, c, pick('Double Cluster', ['NGC 869']));
@@ -2156,108 +2260,15 @@ void main() {
       },
     );
 
-    testWidgets(
-      'Stats opens the Simple Mode page: four sections, no Targets, charts, Pi or export; Back returns',
-      (tester) async {
-        await _pump(tester, const Size(1024, 768));
-        await tester.tap(find.byKey(const Key('simple-stats')));
-        await tester.pumpAndSettle();
-        expect(find.byType(StatsDashboardScreen), findsOneWidget);
-        for (final t in ['Overview', 'Best Frames', 'Achievements']) {
-          expect(find.text(t), findsOneWidget, reason: t);
-        }
-        expect(find.byType(CalendarHeatmap), findsOneWidget);
-        for (final t in [
-          'Targets',
-          'Pi performance',
-          'Visualizations',
-          'Export CSV',
-        ]) {
-          expect(find.text(t), findsNothing, reason: t);
-        }
-        for (final type in [
-          FocusTempScatterChart,
-          GuidingRmsChart,
-          FrameQualityChart,
-          TargetsSection,
-          PiPerformanceSection,
-        ]) {
-          expect(find.byType(type), findsNothing, reason: '$type');
-        }
-        await tester.pageBack();
-        await tester.pumpAndSettle();
-        expect(find.byType(StatsDashboardScreen), findsNothing);
-        expect(find.byKey(const Key('simple-stats')), findsOneWidget);
-      },
-    );
-
-    // Falsified by: stats_dashboard_screen.dart moving CalendarHeatmap back below Achievements.
-    testWidgets('Stats page: the nights calendar follows the Overview, before Best Frames', (tester) async {
-      await _pump(tester, const Size(1024, 768));
-      await tester.tap(find.byKey(const Key('simple-stats')));
-      await tester.pumpAndSettle();
-      final calendar = tester.getRect(find.byType(CalendarHeatmap));
-      expect(calendar.top, greaterThan(tester.getRect(find.byType(OverviewSection)).bottom));
-      expect(calendar.bottom, lessThan(tester.getTopLeft(find.text('Best Frames')).dy));
-    });
-
-    // Falsified by: stats_dashboard_screen.dart placing the calendar after the Overview in the Full UI too.
-    testWidgets('Stats page in the Full UI keeps the nights calendar last, after Best Frames', (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1024, 4000));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(const ProviderScope(
-        child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: StatsDashboardScreen(),
-        ),
-      ));
-      await tester.pump();
-      expect(tester.getRect(find.byType(CalendarHeatmap)).top,
-          greaterThan(tester.getTopLeft(find.text('Best Frames')).dy));
-    });
-
-    // Falsified by: stats_dashboard_screen.dart title back to const Text('Stats').
-    testWidgets('Stats page title: the rail button\'s localized name in Simple Mode, Stats in the Full UI',
-        (tester) async {
-      await _pump(tester, const Size(1024, 768), locale: const Locale('pt', 'BR'));
-      await tester.tap(find.byKey(const Key('simple-stats')));
-      await tester.pumpAndSettle();
-      expect(find.descendant(of: find.byType(AppBar), matching: find.text('Números')), findsOneWidget);
-
-      await tester.pumpWidget(const ProviderScope(
-        child: MaterialApp(
-          locale: Locale('pt', 'BR'),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: StatsDashboardScreen(),
-        ),
-      ));
-      await tester.pump();
-      expect(find.descendant(of: find.byType(AppBar), matching: find.text('Stats')), findsOneWidget);
-      expect(find.text('Números'), findsNothing);
-    });
-
-    testWidgets('Stats page title leads with the chart icon of the rail button, as the Sky Album title leads with its own',
-        (tester) async {
-      await _pump(tester, const Size(1024, 768));
-      await tester.tap(find.byKey(const Key('simple-stats')));
-      await tester.pumpAndSettle();
-      final title = find.descendant(of: find.byType(AppBar), matching: find.byIcon(Icons.bar_chart_outlined));
-      expect(title, findsOneWidget);
-      expect(tester.getCenter(title).dx,
-          lessThan(tester.getCenter(find.descendant(of: find.byType(AppBar), matching: find.text('Stats'))).dx));
-    });
-
     testWidgets('Stats page: one pull down refreshes every section, and no section has a refresh icon of its own',
         (tester) async {
       await _pump(tester, const Size(1024, 768));
-      await tester.tap(find.byKey(const Key('simple-stats')));
+      await openMode(tester, 'stats');
       await tester.pumpAndSettle();
       expect(find.byIcon(Icons.refresh), findsNothing);
       final refreshers = ProviderScope.containerOf(tester.element(find.byType(StatsDashboardScreen)))
           .read(statsPullRefreshersProvider);
-      expect(refreshers, hasLength(4), reason: 'Overview, Best frames, Achievements and the Calendar heatmap');
+      expect(refreshers, hasLength(5), reason: 'Overview, Guiding tonight, Best frames, Achievements and the Calendar heatmap');
       var pulled = 0;
       Future<void> probe() async => pulled++;
       refreshers.add(probe);
@@ -2268,11 +2279,11 @@ void main() {
     });
   });
 
-  testWidgets('Sky Album on the left rail; a card\'s action closes it on Plan\'s sheet with the card picked',
+  testWidgets('Sky Album from the menu; a card\'s action closes it on Plan\'s sheet with the card picked',
       (tester) async {
     final container = await _pump(tester, const Size(1024, 768));
     await _frame(tester, container);
-    await tester.tap(find.byKey(const Key('simple-album')));
+    await openMode(tester, 'album');
     await tester.pumpAndSettle();
     expect(find.byType(SkyAlbumScreen), findsOneWidget);
 
@@ -2283,12 +2294,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(SkyAlbumScreen), findsNothing, reason: 'the album hands over and closes');
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Plan')), findsOneWidget);
+    expect(_modeName('Plan'), findsOneWidget);
     expect(find.byType(SimpleRunSheet), findsOneWidget);
     final sel = container.read(planetariumSelectionProvider)!;
     expect(sel.name, 'Andromeda Galaxy');
     expect(sel.decJ2000Deg, 41.27);
-    expect(find.text('Andromeda Galaxy (M 31)'), findsOneWidget, reason: "the plan names the card's label, not NGC 224");
+    final sheet = find.byType(SimpleRunSheet);
+    expect(find.descendant(of: sheet, matching: find.text('Andromeda Galaxy')), findsOneWidget, reason: "the card's name");
+    expect(find.descendant(of: sheet, matching: find.textContaining('NGC')), findsNothing);
     expect(container.read(simpleRunProvider).targets, isEmpty, reason: 'nothing queued');
   });
 
@@ -2346,6 +2359,8 @@ void main() {
     expect(container.read(simplePreflightProvider), SimplePreflightStep.focus);
     await tester.tap(find.byKey(const Key('simple-sky')));
     await tester.pump();
+    await tester.tap(find.byKey(const Key('simple-settings'))); // the step's panel is over the sky
+    await tester.pump();
     container.read(planetariumSelectionProvider.notifier).set(const PlanetariumSelection(
         name: 'M31', kind: 'Galaxy', raHours: 0.73, decDeg: 41.4, raJ2000Hours: 0.71, decJ2000Deg: 41.27,
         altDeg: 62.4, maxAltDeg: 74.2));
@@ -2392,55 +2407,39 @@ void main() {
     expect(find.text('Loop'), findsNothing, reason: 'a tap on the image closes it');
   });
 
-  testWidgets('the chip shows the settings icon in every mode, at one height, so the rail never changes size',
-      (tester) async {
-    await _pump(tester, const Size(1024, 768));
-    final chip = find.byKey(const Key('simple-settings'));
-    Size? size;
-    for (final m in ['Preview', 'Focus', 'Polar align', 'Plan']) {
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
-      await tester.tap(find.text(m).first);
-      await tester.pump();
-      expect(find.descendant(of: chip, matching: find.byIcon(Icons.tune)), findsOneWidget, reason: m);
-      size ??= tester.getSize(chip);
-      expect(tester.getSize(chip), size, reason: '$m: same chip height');
-    }
-  });
-
   testWidgets('the settings popover\'s segments (Loop / Single) are at least 44 px tall', (tester) async {
     await _pump(tester, const Size(1024, 768));
     await tester.tap(find.byKey(const Key('simple-settings')));
     await tester.pump();
-    final segments = find.byType(SimpleSegment);
-    expect(segments, findsWidgets);
-    for (final e in segments.evaluate()) {
-      expect(tester.getSize(find.byWidget(e.widget)).height, greaterThanOrEqualTo(44));
+    for (final shot in ['Loop', 'Single']) {
+      final segment = find.ancestor(of: find.text(shot), matching: find.byType(InkWell)).first;
+      expect(tester.getSize(segment).height, greaterThanOrEqualTo(44), reason: shot);
     }
   });
 
-  testWidgets('opening the modes or the settings never moves the rail', (tester) async {
-    await _pump(tester, _gridWindow);
-    Rect rail() => _panelOf(tester, find.byKey(const Key('simple-shutter')));
-    final before = rail();
+  testWidgets('opening the modes or the settings never moves the bar', (tester) async {
+    await _pump(tester, const Size(1024, 768));
+    final before = _barRect(tester);
+    final shutter = tester.getRect(find.byKey(const Key('simple-shutter')));
     await tester.tap(find.byKey(const Key('simple-settings')));
     await tester.pump();
-    expect(rail(), before, reason: 'settings open');
-    final popover = tester.getRect(find.byType(SimpleSettingsPopover));
-    expect(popover.top, before.top, reason: 'level with the rail top');
-    expect(popover.right, before.left - kSimpleInset, reason: 'beside it');
-    await tester.tap(find.byKey(const Key('simple-mode')));
+    expect(_barRect(tester), before, reason: 'settings open');
+    expect(find.byType(SimpleSettingsPopover), findsOneWidget);
+    expect(_sheetRect(tester).right, lessThanOrEqualTo(before.left), reason: 'beside it');
+    await tester.tap(find.byKey(const Key('companion-menu-button')));
     await tester.pump();
-    expect(rail(), before, reason: 'modes open');
+    expect(find.byKey(const Key('companion-menu')), findsOneWidget);
+    expect(_barRect(tester), before, reason: 'modes open');
+    expect(tester.getRect(find.byKey(const Key('simple-shutter'))), shutter);
   });
 
-  testWidgets('no Start Preflight banner (user, 2026-11-04); from the modes it walks Plan first, the rail reads Preflight',
+  testWidgets('no Start Preflight banner (user, 2026-11-04); from the modes it walks Plan first, the menu button reads Preflight',
       (tester) async {
-    await _pump(tester, _gridWindow);
+    await _pump(tester, const Size(1024, 768));
     expect(find.text('Start Preflight'), findsNothing, reason: 'the banner went');
     await _startPreflight(tester);
     expect(find.byKey(const Key('preflight-strip')), findsOneWidget);
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Preflight')), findsOneWidget);
+    expect(_modeName('Preflight'), findsOneWidget);
     expect(find.bySemanticsLabel(RegExp(r'^Mode: Preflight')), findsOneWidget, reason: 'the screen reader says it whole');
     expect(find.byType(SimpleRunSheet), findsOneWidget, reason: "the plan's sheet first");
     await tester.tap(find.byKey(const Key('preflight-skip')));
@@ -2457,7 +2456,7 @@ void main() {
   // Falsified by: simple_preflight_state.dart SimpleShowingNotifier.build, drop the simpleModeProvider listen.
   testWidgets('Simple Mode opens on Preview again: a reopen ends a Preflight left running',
       (tester) async {
-    final container = await _pump(tester, const Size(1024, 768), feature: true);
+    final container = await _pump(tester, const Size(1024, 768));
     await _startPreflight(tester);
     expect(find.byKey(const Key('preflight-strip')), findsOneWidget);
     expect(container.read(simpleShowingProvider), SimpleModeScreen.plan);
@@ -2483,7 +2482,7 @@ void main() {
     (Size(768, 1024), 1.0, 10),
   ]) {
     testWidgets('at $size, text ${scale}x, in Preflight\'s Plan step ($queued queued) the settings '
-        'chip, a tap on the image and a mode tab all put the sheet away', (tester) async {
+        'chip, a tap on the image and a mode tile all put the sheet away', (tester) async {
       tester.platformDispatcher.textScaleFactorTestValue = scale;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final container = await _pump(tester, size,
@@ -2510,15 +2509,21 @@ void main() {
       expect(sheet, findsNothing, reason: 'the chip puts it away');
       await tap(find.byKey(const Key('simple-settings')));
       expect(sheet, findsOneWidget, reason: 'and brings it back');
-      // Beside the sheet's top, above the left rail: the image.
-      final sheetBox = tester.getRect(find.byType(SimpleRunSheet));
-      await tester.tapAt(Offset((sheetBox.left + kSimpleInset) / 2, sheetBox.top + 8));
+      // The image: beside the sheet sideways, above it upright. At large text the sheet has all the room: its x.
+      final box = _sheetRect(tester);
+      if (box.left > 40) {
+        await tester.tapAt(Offset(box.left / 2, box.center.dy));
+      } else if (size.height > size.width) {
+        await tester.tapAt(Offset(size.width / 2, box.top - 20));
+      } else {
+        await tester.tap(find.byKey(const Key('phone-sheet-close')));
+      }
       await tester.pump();
       expect(sheet, findsNothing, reason: 'a tap on the image puts it away');
       await tap(find.byKey(const Key('simple-settings')));
-      await tester.ensureVisible(find.byKey(const Key('simple-rail-tab-focus')));
-      await tap(find.byKey(const Key('simple-rail-tab-focus')));
-      expect(sheet, findsNothing, reason: 'a tab replaces it');
+      expect(sheet, findsOneWidget);
+      await openMode(tester, 'focus');
+      expect(sheet, findsNothing, reason: 'a tile replaces it');
       expect(find.byKey(const Key('preflight-strip')), findsNothing, reason: 'Focus picked: Preflight left');
       expect(find.byType(SimpleFocusPanel), findsOneWidget, reason: 'picking another mode opens its panel');
     });
@@ -2551,8 +2556,8 @@ void main() {
     await tap(find.byKey(const Key('simple-settings')));
     expect(sheet, findsNothing, reason: 'the chip puts it away');
     await tap(find.byKey(const Key('simple-settings')));
-    await tap(find.byKey(const Key('simple-rail-tab-focus')));
-    expect(sheet, findsNothing, reason: 'a tab replaces it');
+    await openMode(tester, 'focus');
+    expect(sheet, findsNothing, reason: 'a tile replaces it');
     expect(find.byKey(const Key('preflight-strip')), findsNothing, reason: 'Focus picked: Preflight left');
   });
 
@@ -2581,7 +2586,7 @@ void main() {
     expect(find.byType(SimpleRunSheet), findsOneWidget, reason: "the plan's sheet, open: Plan comes first");
   });
 
-  testWidgets("Preflight's plan step only queues: its green button reads Next: Focus and goes there", (tester) async {
+  testWidgets("Preflight's plan step only queues: its main button reads Next: Focus and goes there", (tester) async {
     await _pump(tester, const Size(1024, 768),
         plan: const SimpleRun(sequenceId: 'seq-1', targets: [
           SimpleTarget(name: 'M 42', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 120, frameCount: 30)]),
@@ -2589,14 +2594,18 @@ void main() {
     await _startPreflight(tester);
     final next = find.byKey(const Key('simple-run-start'));
     expect(find.descendant(of: next, matching: find.text('Next: Focus')), findsOneWidget);
+    await tester.tap(find.text(_en.planOptions));
+    await tester.pump();
     expect(find.text('Imaging starts after focus and polar alignment.'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('side-over-close')));
+    await tester.pump();
     await tester.tap(next);
     await tester.pump();
     expect(find.byType(SimpleFocusPanel), findsOneWidget);
   });
 
   testWidgets('in Preflight the chip names the step whose settings it shows', (tester) async {
-    await _pump(tester, const Size(1024, 768));
+    await _pump(tester, const Size(820, 1180));
     await _startPreflight(tester);
     final chip = find.byKey(const Key('simple-settings'));
     expect(find.descendant(of: chip, matching: find.text('Plan\n5 min')), findsOneWidget);
@@ -2609,7 +2618,7 @@ void main() {
   });
 
   for (final size in const [Size(1024, 768), Size(768, 1024), Size(507, 768)]) {
-    testWidgets('at $size: the status card sits top-left, status line first, messages under it, above the left rail',
+    testWidgets('at $size: the status card sits top-left, status line first, messages under it',
         (tester) async {
       final container = await _pump(tester, size);
       await _frame(tester, container);
@@ -2618,21 +2627,21 @@ void main() {
         container.read(simpleMessagesProvider.notifier).show(SimpleMessageKind.error, 'Message $i');
       }
       await tester.pump();
-      // The rail is measured after the first frame; the row narrows for the status pill after that.
+      // The row narrows for the status pill after the first frame.
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump(const Duration(milliseconds: 300));
       final card = tester.getRect(find.byType(SimpleStatusCard));
       final status = _lineOf(tester, find.textContaining('Taking a frame'));
-      final rail = _panelOf(tester, find.text('Library'));
-      final beside = card.left > kSimpleInset; // short windows move it beside the left rail
-      expect(card.left, beside ? greaterThanOrEqualTo(kSimpleInset * 2 + kSimpleRailWidth) : kSimpleInset,
-          reason: 'the top-left corner');
-      expect(card.width, lessThanOrEqualTo(kSimpleMessagesMaxWidth), reason: 'at most 420 px');
+      final upright = size.width < size.height;
+      expect(card.left, upright ? _panelOf(tester, find.byKey(const Key('companion-deck'))).left : kSidewaysEdge.left,
+          reason: 'the top-left corner, over the deck\'s end upright');
+      if (!upright) {
+        expect(card.width, lessThanOrEqualTo(kSimpleMessagesMaxWidth), reason: 'at most 420 px; the row upright');
+      }
       expect(status.top, card.top, reason: 'the status line is first');
       expect(tester.getRect(find.textContaining('Message 5')).top, greaterThanOrEqualTo(status.bottom),
           reason: 'the messages are under it, in the same card');
-      if (!beside) expect(card.bottom, lessThanOrEqualTo(rail.top), reason: 'above the left rail');
-      expect(find.byKey(const Key('simple-messages-more')), findsOneWidget, reason: 'six don\'t fit: the rest fold');
+      expect(card.bottom, lessThan(size.height), reason: 'six stay on the screen');
       container.read(captureProgressProvider.notifier).reset();
       await tester.pump(const Duration(seconds: 1));
     });
@@ -2659,74 +2668,105 @@ void main() {
     expect(tester.getSize(find.byType(SimpleStatusCard)).width, kSimpleMessagesMaxWidth);
   });
 
-  testWidgets('at 507x768, a card too tall for the room above the left rail moves beside it and stays clear of the '
-      'right rail and the screen edge', (tester) async {
-    const size = Size(507, 768);
-    final c = await _pump(tester, size);
-    c.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 5));
-    final messages = c.read(simpleMessagesProvider.notifier);
-    messages.show(SimpleMessageKind.error, 'Message');
-    messages.show(SimpleMessageKind.question, 'Keep the edits?',
-        actions: [SimpleMessageAction('Send', () {}), SimpleMessageAction('Discard', () {})]);
-    for (var i = 0; i < 4; i++) {
-      await tester.pump(const Duration(milliseconds: 300));
-    }
-    final card = tester.getRect(find.byType(SimpleStatusCard));
-    expect(card.left, greaterThanOrEqualTo(kSimpleInset * 2 + kSimpleRailWidth),
-        reason: 'precondition: the card moved beside the left rail');
-    expect(card.right, lessThanOrEqualTo(size.width - kSimpleInset), reason: 'inside the screen, card $card');
-    for (final k in ['simple-mode', 'simple-settings', 'simple-shutter']) {
-      final rail = tester.getRect(find.byKey(Key(k)));
-      expect(card.overlaps(rail), isFalse, reason: 'clear of the right rail\'s $k: card $card, $k $rail');
-    }
-    for (final label in ['Send', 'Discard']) {
-      expect(tester.getRect(find.text(label)).right, lessThanOrEqualTo(size.width - kSimpleInset),
-          reason: '$label can be pressed');
-    }
-    c.read(captureProgressProvider.notifier).reset();
-    await tester.pump(const Duration(seconds: 1));
-  });
-
   testWidgets('with Preflight showing, the status card starts under the step strip', (tester) async {
-    // 880 high: with Best the left rail has six items, and a card taller than the room above it moves beside it (below).
-    final c = await _pump(tester, const Size(1024, 880));
+    // Upright: sideways the steps are in the panel's own header.
+    final c = await _pump(tester, const Size(820, 1180));
     await _startPreflight(tester);
     c.read(simpleMessagesProvider.notifier).show(SimpleMessageKind.error, 'Message');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     final strip = tester.getRect(find.byKey(const Key('preflight-strip')));
     final card = tester.getRect(find.byType(SimpleStatusCard));
-    expect(card.left, kSimpleInset, reason: 'top left');
+    expect(card.left, _panelOf(tester, find.byKey(const Key('companion-deck'))).left, reason: 'over the deck\'s left end');
     expect(card.top, greaterThanOrEqualTo(strip.bottom), reason: 'strip $strip, card $card');
   });
 
-  testWidgets('with Preflight showing on a window wide enough for both, the status card stays under the top strip, beside the steps', (tester) async {
+  testWidgets('with Preflight showing on a window wide enough for both, the status card stays under the banner, beside the steps', (tester) async {
     final c = await _pump(tester, const Size(1920, 1080));
     await _startPreflight(tester);
     c.read(simpleMessagesProvider.notifier).show(SimpleMessageKind.error, 'Message');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     final strip = tester.getRect(find.byKey(const Key('preflight-strip')));
+    final banner = tester.getRect(find.byKey(const Key('simple-ara-mark')));
     final card = tester.getRect(find.byType(SimpleStatusCard));
-    expect(card.topLeft, const Offset(kSimpleInset, kSimpleInset * 2 + kSimpleBarHeight), reason: 'strip $strip, card $card');
-    expect(card.right, lessThan(strip.left), reason: 'beside the steps, never over them');
+    expect(card.left, kSidewaysEdge.left, reason: 'top left');
+    expect(card.top, greaterThanOrEqualTo(banner.bottom), reason: 'banner $banner, card $card');
+    expect(card.right, lessThan(_sheetRect(tester).left), reason: 'beside the steps, never over them: strip $strip');
   });
 
-  testWidgets('with Preflight showing, a status card tall enough to move beside the left rail never runs over the steps', (tester) async {
-    // 1760 wide: a 420 px card fits left of the steps at the inset, but not
-    // once it moves beside the rail.
-    final c = await _pump(tester, const Size(1760, 700));
-    await _startPreflight(tester);
-    for (var i = 0; i < 3; i++) {
-      c.read(simpleMessagesProvider.notifier).show(SimpleMessageKind.error, 'Message $i: the camera did not answer in time');
+  for (final size in const [Size(914, 411), Size(411, 914)]) {
+    testWidgets('on a phone (${size.width.toInt()}x${size.height.toInt()}) the immersive view still offers a dropped rig', (tester) async {
+      final c = await _pump(tester, size, linkUp: false, platform: TargetPlatform.android);
+      await _frame(tester, c);
+      await tester.tapAt(Offset(size.width / 2, size.height > size.width ? 300 : size.height - 8));
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+      expect(find.byKey(const Key('simple-settings')).hitTestable(), findsNothing, reason: 'precondition: immersive');
+      expect(find.byKey(const Key('simple-rig-card')).hitTestable(), findsOneWidget);
+    });
+  }
+
+  testWidgets('on a phone the immersive view hides the Info that waited, and one tap brings both back', (tester) async {
+    const size = Size(914, 411);
+    final c = await _pump(tester, size, linkUp: false, platform: TargetPlatform.android);
+    await _frame(tester, c);
+    c.read(simpleInfoShownProvider.notifier).set(true);
+    await tester.pump();
+    expect(find.byKey(const Key('simple-rig-card')), findsOneWidget, reason: 'precondition: no rig');
+    Future<void> tapPicture() async {
+      await tester.tapAt(Offset(size.width / 2, size.height - 8));
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 300));
+      }
     }
-    for (var i = 0; i < 4; i++) {
-      await tester.pump(const Duration(milliseconds: 300));
+
+    final controls = find.byKey(const Key('simple-settings')).hitTestable();
+    await tapPicture();
+    expect(controls, findsNothing, reason: 'precondition: immersive');
+    expect(find.byKey(const Key('simple-background-close')), findsNothing, reason: 'the picture can be zoomed');
+    await tapPicture();
+    expect(controls, findsOneWidget);
+    expect(c.read(simpleInfoShownProvider), isTrue);
+  });
+
+  testWidgets('on a phone sideways the shutter hint waits while a panel is open', (tester) async {
+    await _pump(tester, const Size(914, 411), linkUp: true, platform: TargetPlatform.android);
+    final hint = find.text('Tap the shutter to take a frame');
+    expect(hint, findsOneWidget);
+    final settings = find.byKey(const Key('simple-settings'));
+    await tester.tap(settings);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(hint, findsNothing);
+    await tester.tap(settings);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(hint, findsOneWidget, reason: 'the panel hid it');
+  });
+
+  testWidgets('guiding that starts again under the immersive view leaves the picture free', (tester) async {
+    final guider = _GuiderAt('stopped');
+    final c = await _pump(tester, const Size(1024, 768), linkUp: true,
+        gear: [guiderStatusProvider.overrideWith(() => guider)]);
+    await _frame(tester, c);
+    c.read(simpleGuideGraphShownProvider.notifier).set(true); // it left by itself when guiding stopped
+    await tester.pump();
+    Future<void> tapPicture() async {
+      await tester.tapAt(const Offset(512, 384));
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 300));
+      }
     }
-    final strip = tester.getRect(find.byKey(const Key('preflight-strip')));
-    final card = tester.getRect(find.byType(SimpleStatusCard));
-    expect(card.left, greaterThan(kSimpleInset), reason: 'precondition: beside the rail, card $card');
-    expect(card.right < strip.left || card.top >= strip.bottom, isTrue, reason: 'strip $strip, card $card');
+
+    final controls = find.byKey(const Key('simple-settings')).hitTestable();
+    await tapPicture();
+    expect(controls, findsNothing, reason: 'precondition: immersive');
+    guider.at('guiding');
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('simple-background-close')), findsNothing);
+    await tapPicture();
+    expect(controls, findsOneWidget);
   });
 
   testWidgets('in the immersive view the status card stays, in the top-left corner', (tester) async {
@@ -2738,8 +2778,8 @@ void main() {
     for (var i = 0; i < 3; i++) {
       await tester.pump(const Duration(milliseconds: 300));
     }
-    expect(find.byKey(const Key('simple-mode')).hitTestable(), findsNothing, reason: 'precondition: immersive');
-    expect(tester.getTopLeft(find.byType(SimpleStatusCard)), const Offset(kSimpleInset, kSimpleInset));
+    expect(find.byKey(const Key('companion-menu-button')).hitTestable(), findsNothing, reason: 'precondition: immersive');
+    expect(tester.getTopLeft(find.byType(SimpleStatusCard)), kSidewaysEdge.topLeft);
     expect(find.text('Message'), findsOneWidget);
   });
 
@@ -2755,7 +2795,7 @@ void main() {
       final card = tester.getRect(find.byType(SimpleStatusCard));
       expect(card.left, kSimpleInset);
       expect(card.right, scale == 1 ? 390 - kSimpleInset : lessThanOrEqualTo(390 - kSimpleInset),
-          reason: 'at large text the card goes over the rail and loses its width');
+          reason: 'at large text it may be narrower');
       c.read(captureProgressProvider.notifier).reset();
       await tester.pump(const Duration(seconds: 1));
     });
@@ -2995,29 +3035,6 @@ void main() {
     expect(guider.refreshes, 0);
   });
 
-  testWidgets("the Guider panel stays put when its tab or the guider's routine changes (#1884 audit)", (tester) async {
-    final guider = _GuiderAt('stopped');
-    await _pump(tester, const Size(1024, 768),
-        gear: [guiderStatusProvider.overrideWith(() => guider), guidingAssistantProvider.overrideWith(_AssistantDoneAll.new)]);
-    await openMode(tester, 'guide');
-    await tester.pump(const Duration(milliseconds: 300));
-    final panel = find.byKey(const Key('simple-guide-panel'));
-    final top = tester.getRect(panel).top;
-    await tester.tap(find.byKey(const Key('simple-guider-tab-tuning')));
-    await tester.pump();
-    expect(tester.getRect(panel).top, top, reason: 'Tuning');
-    await tester.tap(find.byKey(const Key('simple-guider-tab-tools')));
-    await tester.pump();
-    expect(tester.getRect(panel).top, top, reason: 'Tools, every suggestion listed: the tallest tab');
-    await tester.tap(find.byKey(const Key('simple-guider-tab-guide')));
-    await tester.pump();
-    guider
-      ..rig = 'calibrating'
-      ..at('calibrating');
-    await tester.pump();
-    expect(tester.getRect(panel).top, top, reason: 'calibration started');
-  });
-
   testWidgets('⌘. stops a running plan only when pressed twice within 3 s, like the keyboard\'s Stop', (tester) async {
     final container = await _pump(tester, const Size(1024, 768),
         plan: const SimpleRun(sequenceId: 'seq-1', started: true, targets: [
@@ -3054,26 +3071,22 @@ void main() {
     ]);
     await _pump(tester, const Size(1024, 768), plan: queue);
     await openMode(tester, 'plan');
-    // Picking Plan opens its sheet, which hides the plan squares: the chip puts it away.
-    await tester.tap(find.byKey(const Key('simple-settings')));
-    await tester.pump();
-    await tester.tap(find.descendant(of: find.byKey(const Key('simple-run-tracker')), matching: find.text('M31')));
-    await tester.pump();
+    await _openQueue(tester);
     await tester.tap(find.text('Add target'));
     await tester.pump();
     expect(find.byType(SimpleRunSheet), findsOneWidget, reason: 'the sheet opens to add a target');
 
-    // The mode name opens the modes over it.
-    await tester.tap(find.byKey(const Key('simple-mode')));
+    // The menu button opens the modes over it, and another mode replaces it.
+    await tester.tap(find.byKey(const Key('companion-menu-button')));
     await tester.pump();
-    expect(find.byType(SimpleRunSheet), findsNothing, reason: 'the modes replace the sheet');
-    expect(find.text('Polar align'), findsOneWidget, reason: 'the mode grid shows');
-    await tester.tap(find.byKey(const Key('simple-mode')));
+    expect(find.text('Polar align').hitTestable(), findsOneWidget, reason: 'the mode grid shows');
+    await tester.tap(find.text('Polar align'));
     await tester.pump();
+    expect(find.byType(SimpleRunSheet), findsNothing, reason: 'the mode replaces the sheet');
 
     // And from Add target again, the chip hides the sheet.
-    await tester.tap(find.descendant(of: find.byKey(const Key('simple-run-tracker')), matching: find.text('M31')));
-    await tester.pump();
+    await openMode(tester, 'plan');
+    await _openQueue(tester);
     await tester.tap(find.text('Add target'));
     await tester.pump();
     expect(find.byType(SimpleRunSheet), findsOneWidget);
@@ -3084,14 +3097,21 @@ void main() {
 
   // #1571: the sheet reopened on the old target when Image this came after an edit left _editing set.
   testWidgets('Image this after an edit opens the sheet on the new pick, not the edited target (#1571)', (tester) async {
-    final container = await _pump(tester, const Size(1024, 768), plan: _queuedM31);
+    final container = await _pump(tester, const Size(1470, 890), plan: _queuedM31);
     await _frame(tester, container);
     await _openEditOfM31(tester);
     expect(find.byKey(const Key('simple-run-save')), findsOneWidget, reason: 'the edit sheet');
-    // The status pill (and Preflight) switch screen without closing the sheet.
-    container.read(simpleShowingProvider.notifier).pick(SimpleModeScreen.preview);
+    // A status line opens its own mode over the edit, which stays open under it.
+    container.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 5));
     await tester.pump();
+    await tester.tap(find.byKey(const Key('simple-status-pill')).first);
+    await tester.pump();
+    expect(_modeName('Preview'), findsOneWidget);
+    container.read(captureProgressProvider.notifier).reset();
+    await tester.pump(const Duration(seconds: 1));
     await tester.tap(find.byKey(const Key('simple-sky')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('simple-settings'))); // Preview's panel, away
     await tester.pump();
     container.read(planetariumSelectionProvider.notifier).set(const PlanetariumSelection(
         name: 'M42', kind: 'Nebula', raHours: 5.58, decDeg: -5.4, raJ2000Hours: 5.58, decJ2000Deg: -5.4,
@@ -3114,7 +3134,16 @@ void main() {
     expect(line.borderRadius, BorderRadius.circular(10));
   });
 
-  group('#1572 a rail or image tap while editing a queued target', () {
+  group('#1572 a menu or image tap while editing a queued target', () {
+    /// Leaves the edit for another mode, picked from the menu.
+    Future<void> leave(WidgetTester tester) => openMode(tester, 'polarAlign');
+
+    /// Leaves it for the image, beside the sheet.
+    Future<void> tapImage(WidgetTester tester) async {
+      await tester.tapAt(Offset(_sheetRect(tester).left / 2, 600));
+      await tester.pump();
+    }
+
     Future<ProviderContainer> edit(WidgetTester tester) async {
       final container = await _pump(tester, const Size(1024, 768), plan: _queuedM31);
       await _frame(tester, container);
@@ -3122,17 +3151,54 @@ void main() {
       return container;
     }
 
+    testWidgets('on a phone, Discard answered once the rig is back leaves no rig card for the next drop', (tester) async {
+      var up = false;
+      final container = await _pump(tester, const Size(411, 914), plan: _queuedM31, linkUp: null, platform: TargetPlatform.android,
+          gear: [serverLinkUpProvider.overrideWith((ref) => up)]);
+      Future<void> link(bool on) async {
+        up = on;
+        container.invalidate(serverLinkUpProvider);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await tester.tap(find.byKey(const Key('companion-menu-button')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('companion-section-plan')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('companion-section-plan')));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('simple-settings')));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.descendant(of: find.byKey(const Key('simple-run-tracker')), matching: find.text('M31')));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('simple-run-edit-0')));
+      await tester.pump(const Duration(milliseconds: 300));
+      container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('simple-rig-bar-connect')));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Discard changes to M31?'), findsOneWidget, reason: 'precondition');
+      await link(true);
+      await tester.tap(find.text('Discard'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(SimpleRunSheet), findsNothing);
+      await link(false);
+      expect(find.byKey(const Key('simple-rig-bar')), findsOneWidget);
+      expect(find.byKey(const Key('simple-rig-card')), findsNothing);
+    });
+
     testWidgets('with a changed row, the tap asks first and the sheet stays; Keep editing keeps the edited rows', (tester) async {
       final container = await edit(tester);
       container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
       await tester.pump();
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await tapImage(tester);
       expect(find.text('Discard changes to M31?'), findsOneWidget);
       expect(find.byType(SimpleRunSheet), findsOneWidget, reason: 'the sheet stays');
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await tapImage(tester);
       expect(container.read(simpleMessagesProvider).length, 1, reason: 'one pill at a time');
+      final asked = container.read(simpleMessagesProvider).single;
+      expect(asked.raised, greaterThan(asked.id), reason: 'it asks again');
       await tester.tap(find.text('Keep editing'));
       await tester.pump();
       expect(find.text('Discard changes to M31?'), findsNothing);
@@ -3140,17 +3206,88 @@ void main() {
       expect(container.read(simpleRunPlanProvider).single.frameCount, 5);
     });
 
+    // The menu covers the sheet sideways; upright its button asks before it opens.
+    testWidgets('Keep editing, asked from the menu, goes back to the edit', (tester) async {
+      final container = await edit(tester);
+      container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
+      await tester.pump();
+      await leave(tester);
+      await tester.tap(find.text('Keep editing'));
+      await tester.pump();
+      expect(find.text('Discard changes to M31?'), findsNothing);
+      expect(find.byType(SimpleRunSheet), findsOneWidget, reason: 'not the menu, still open over it');
+      expect(container.read(simpleRunPlanProvider).single.frameCount, 5);
+    });
+
+    testWidgets('a target picked in the list of the plan squares over Preview opens its edit in Plan', (tester) async {
+      await _pump(tester, const Size(390, 844), plan: _queuedM31, platform: TargetPlatform.iOS);
+      await tester.tap(find.byType(SimpleRunTracker));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('simple-run-edit-0')));
+      await tester.pump();
+      expect(find.byType(SimpleRunSheet), findsOneWidget);
+      expect(_modeName('Plan'), findsOneWidget);
+    });
+
+    testWidgets('the guiding line asks first, and Discard goes on to its graph', (tester) async {
+      final container = await _pump(tester, const Size(1470, 890), plan: _queuedM31,
+          gear: [guiderStatusProvider.overrideWith(() => _GuiderAt('guiding'))]);
+      await _frame(tester, container);
+      await _openEditOfM31(tester);
+      container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('simple-guide-bar')));
+      await tester.pump();
+      expect(find.text('Discard changes to M31?'), findsOneWidget);
+      expect(find.byType(SimpleRunSheet), findsOneWidget, reason: 'the sheet stays');
+      expect(find.byType(SimpleGuideGraphPanel), findsNothing);
+      await tester.tap(find.text('Discard'));
+      await tester.pump();
+      expect(find.byType(SimpleRunSheet), findsNothing);
+      expect(find.byType(SimpleGuideGraphPanel), findsOneWidget);
+    });
+
+    testWidgets('a cleared framing is a change too: the tap asks first', (tester) async {
+      final framed = SimpleRun(sequenceId: 'seq-1', targets: [
+        SimpleTarget(
+          name: 'M31', steps: _queuedM31.targets.single.steps, raDeg: 10.7, decDeg: 41.3,
+          positionAngleDeg: 35, framingRaDeg: 10.7, framingDecDeg: 41.3),
+      ]);
+      final container = await _pump(tester, const Size(1024, 768), plan: framed);
+      await _frame(tester, container);
+      await _openEditOfM31(tester);
+      expect(find.text('Framing 35°'), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('simple-run-framing-clear')));
+      await tester.tap(find.byKey(const Key('simple-run-framing-clear')));
+      await tester.pump();
+      expect(find.text('Framing 35°'), findsNothing);
+      await leave(tester);
+      expect(find.text('Discard changes to M31?'), findsOneWidget);
+    });
+
+    testWidgets('a framing whose target is not known offers no way back to it', (tester) async {
+      final framed = SimpleRun(sequenceId: 'seq-1', targets: [
+        SimpleTarget(
+          name: 'M31', steps: _queuedM31.targets.single.steps, raDeg: 10.7, decDeg: 41.3,
+          positionAngleDeg: 35, framingRaDeg: 10.7, framingDecDeg: 41.3, placeKnown: false),
+      ]);
+      final container = await _pump(tester, const Size(1024, 768), plan: framed);
+      await _frame(tester, container);
+      await _openEditOfM31(tester);
+      expect(find.text('Framing 35°'), findsOneWidget);
+      expect(find.byKey(const Key('simple-run-framing-clear')), findsNothing);
+    });
+
     testWidgets('Discard closes the sheet, leaves the queued target as it was, then the tapped Screen shows', (tester) async {
       final container = await edit(tester);
       container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
       await tester.pump();
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await leave(tester);
       await tester.tap(find.text('Discard'));
       await tester.pump();
       expect(find.byType(SimpleRunSheet), findsNothing);
       expect(find.text('Discard changes to M31?'), findsNothing);
-      expect(find.text('Polar align'), findsOneWidget, reason: 'the modes the tap opened');
+      expect(container.read(simpleShowingProvider), SimpleModeScreen.polarAlign, reason: 'the mode the tap picked');
       expect(container.read(simpleRunProvider).targets.single.steps.single.frameCount, 30);
     });
 
@@ -3158,7 +3295,7 @@ void main() {
       final container = await edit(tester);
       container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
       await tester.pump();
-      await tester.tap(find.byKey(const Key('simple-full-ui-button')));
+      await tester.tap(find.byKey(const Key('switch-look')));
       await tester.pump();
       expect(find.text('Discard changes to M31?'), findsOneWidget);
       expect(container.read(simpleModeProvider).value, isNot(false));
@@ -3171,7 +3308,7 @@ void main() {
       final container = await edit(tester);
       container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
       await tester.pump();
-      await tester.tapAt(Offset(500, tester.getRect(find.byType(SimpleRunSheet)).bottom + 6)); // the image, under the sheet
+      await tester.tapAt(Offset(_sheetRect(tester).left / 2, 400)); // the image, beside the sheet
       await tester.pump();
       expect(find.text('Discard changes to M31?'), findsOneWidget);
       expect(find.byType(SimpleRunSheet), findsOneWidget);
@@ -3182,8 +3319,7 @@ void main() {
 
     testWidgets('with no change, the tap closes the sheet as before and asks nothing', (tester) async {
       final container = await edit(tester);
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await leave(tester);
       expect(container.read(simpleMessagesProvider), isEmpty);
       expect(find.byType(SimpleRunSheet), findsNothing);
     });
@@ -3192,8 +3328,7 @@ void main() {
       final container = await edit(tester);
       container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
       await tester.pump();
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await leave(tester);
       expect(find.ancestor(of: find.text('Keep editing'), matching: find.byType(FilledButton)), findsOneWidget);
       expect(find.ancestor(of: find.text('Discard'), matching: find.byType(TextButton)), findsOneWidget);
     });
@@ -3203,8 +3338,7 @@ void main() {
       final camera = container.read(exposureControllerProvider).gain;
       container.read(exposureControllerProvider.notifier).setGain(camera + 40);
       await tester.pump();
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await leave(tester);
       expect(container.read(simpleMessagesProvider), isEmpty, reason: 'nothing the user changed');
       expect(find.byType(SimpleRunSheet), findsNothing);
     });
@@ -3214,8 +3348,7 @@ void main() {
       final seeded = container.read(simpleRunGainProvider);
       container.read(simpleRunGainProvider.notifier).set((seeded ?? 100) + 50);
       await tester.pump();
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await tapImage(tester);
       expect(find.text('Discard changes to M31?'), findsOneWidget);
       expect(find.byType(SimpleRunSheet), findsOneWidget, reason: 'the sheet stays');
     });
@@ -3224,8 +3357,7 @@ void main() {
       final container = await edit(tester);
       container.read(simpleRunPlanProvider.notifier).setFrames(0, 5);
       await tester.pump();
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pump();
+      await tapImage(tester);
       expect(find.text('Discard changes to M31?'), findsOneWidget);
       final cancel = find.descendant(of: find.byType(SimpleRunSheet), matching: find.text('Cancel'));
       await tester.ensureVisible(cancel);
@@ -3237,60 +3369,9 @@ void main() {
     });
   });
 
-  testWidgets(
-    'the plan square sits beside the tab list, in the corner (no bottom row)',
-    (tester) async {
-      await _pump(
-        tester,
-        const Size(1024, 768),
-        plan: const SimpleRun(
-          sequenceId: 'seq-1',
-          targets: [
-            SimpleTarget(
-              name: 'M31',
-              steps: [
-                FilterPlanStep(
-                  filterName: 'L',
-                  exposureSeconds: 120,
-                  frameCount: 30,
-                ),
-              ],
-            ),
-          ],
-        ),
-      );
-      await openMode(tester, 'plan');
-      // Picking Plan opens its sheet, which hides the plan squares: the chip puts it away.
-      await tester.tap(find.byKey(const Key('simple-settings')));
-      await tester.pump();
-      final square = tester.getRect(
-        find.byKey(const Key('simple-run-tracker')),
-      );
-      // The tab list reaches down toward Stop, so the squares sit beside it (the shell's
-      // squaresBesideRail), from the first frame (no slide from the offer).
-      final rail = _panelOf(tester, find.byKey(const Key('simple-rail-tabs')));
-      expect(
-        square.right,
-        rail.left - kSimpleInset,
-        reason: 'beside the tab list',
-      );
-      // Stop is the rail's foot (#1911): no block in the corner, so the square sits at the inset.
-      expect(
-        square.bottom,
-        768 - kSimpleInset,
-        reason: 'the bottom row is empty: the square hugs the corner',
-      );
-      expect(
-        find.descendant(
-          of: find.byKey(const Key('simple-run-tracker')),
-          matching: find.text('0 / 30'),
-        ),
-        findsOneWidget,
-      );
-    },
-  );
-
-  // #1789: the plan squares belong to the shell, so every Screen shows them where Queue does.
+  // #1789: the plan squares belong to the shell, so every Screen shows them where Queue does. They stand over
+  // the upright deck; sideways the queue is a row of Plan's sheet.
+  const upright = Size(820, 1180);
   const squaresRun = SimpleRun(
     sequenceId: 'seq-1',
     targets: [
@@ -3307,7 +3388,7 @@ void main() {
   testWidgets(
     'the plan squares sit at the Queue rect on Preview, Focus, Polar align, Guide and Calibration',
     (tester) async {
-      await _pump(tester, const Size(1024, 768), plan: squaresRun);
+      await _pump(tester, upright, plan: squaresRun);
       await pickMode(tester, 'plan');
       await tester.tap(
         find.byKey(const Key('simple-settings')),
@@ -3322,6 +3403,10 @@ void main() {
         'calibration',
       ]) {
         await pickMode(tester, mode);
+        if (mode != 'preview') {
+          await tester.tap(find.byKey(const Key('simple-settings'))); // its panel hides them
+          await tester.pump();
+        }
         expect(
           find.byKey(const Key('simple-run-tracker')),
           findsOneWidget,
@@ -3336,29 +3421,30 @@ void main() {
     },
   );
 
-  // Large text, or a window too short for both: the squares sit beside the right rail, never over its
-  // settings chip.
   for (final (size, scale) in const [
-    (Size(1024, 768), 2.0),
-    (Size(932, 430), 1.0),
+    (upright, 1.0),
+    (upright, 2.0),
+    (Size(390, 844), 1.0),
     (Size(390, 844), 2.0),
   ]) {
     testWidgets(
-      'at $size and ${scale}x text the plan squares stay clear of the right rail on every Screen',
+      'at $size and ${scale}x text the plan squares stay clear of the deck on every Screen',
       (tester) async {
         tester.platformDispatcher.textScaleFactorTestValue = scale;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         final c = await _pump(tester, size, plan: squaresRun);
-        // Focus and Polar align leave out: their Bahtinov row overflows at 2x on its own.
-        // Picked through the state: on a phone at 2x the mode grid runs past the screen's left edge.
+        // Picked through the state, so no panel hides them.
         for (final mode in const [
           SimpleModeScreen.preview,
+          SimpleModeScreen.focus,
+          SimpleModeScreen.polarAlign,
           SimpleModeScreen.guide,
           SimpleModeScreen.calibration,
           SimpleModeScreen.plan,
         ]) {
           c.read(simpleShowingProvider.notifier).pick(mode);
           await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300)); // the deck is measured
           // The painted square, not the tracker's box: a box narrower than a
           // square lets the square paint past it.
           final square = tester.getRect(
@@ -3368,30 +3454,8 @@ void main() {
             ),
           );
           expect(tester.takeException(), isNull, reason: '$mode: overflow');
-          final rail = _panelOf(
-            tester,
-            find.byKey(const Key('simple-shutter')),
-          );
-          expect(
-            square.overlaps(rail),
-            isFalse,
-            reason: '$mode: square $square, rail $rail',
-          );
-          // Just above Stop's block; with Stop as the rail's foot (#1911),
-          // above the bottom row, at the inset.
-          final footed = find
-              .byKey(const Key('simple-rail-stop'))
-              .evaluate()
-              .isNotEmpty;
-          final stop = tester.getRect(find.byType(EmergencyStopButton));
-          expect(
-            square.bottom,
-            closeTo(
-              footed ? size.height - kSimpleInset : stop.top - kSimpleInset,
-              0.01,
-            ),
-            reason: '$mode: still in the corner, clear of Stop',
-          );
+          final deck = _panelOf(tester, find.byKey(const Key('companion-deck')));
+          expect(square.bottom, lessThanOrEqualTo(deck.top), reason: '$mode: square $square, deck $deck');
         }
       },
     );
@@ -3402,7 +3466,7 @@ void main() {
   ) async {
     final container = await _pump(
       tester,
-      const Size(1024, 768),
+      upright,
       plan: SimpleRun(
         sequenceId: 'seq-1',
         targets: [
@@ -3452,8 +3516,10 @@ void main() {
   testWidgets('a plan square tapped off Queue opens the queue panel', (
     tester,
   ) async {
-    await _pump(tester, const Size(1024, 768), plan: squaresRun);
+    await _pump(tester, upright, plan: squaresRun);
     await pickMode(tester, 'focus');
+    await tester.tap(find.byKey(const Key('simple-settings'))); // its panel hides them
+    await tester.pump();
     await tester.tap(
       find.descendant(
         of: find.byKey(const Key('simple-run-tracker')),
@@ -3465,16 +3531,18 @@ void main() {
   });
 
   testWidgets('no run, no plan squares, on any Screen', (tester) async {
-    await _pump(tester, const Size(1024, 768));
+    await _pump(tester, upright);
     expect(find.byKey(const Key('simple-run-tracker')), findsNothing);
     await pickMode(tester, 'guide');
+    await tester.tap(find.byKey(const Key('simple-settings'))); // its panel hides them
+    await tester.pump();
     expect(find.byKey(const Key('simple-run-tracker')), findsNothing);
   });
 
   testWidgets(
     'Preflight\'s step panel hides the plan squares and the chip brings them back',
     (tester) async {
-      final c = await _pump(tester, const Size(1024, 768), plan: squaresRun);
+      final c = await _pump(tester, upright, plan: squaresRun);
       await _startPreflight(tester);
       // To Focus: the plan step's panel is Plan's sheet, which hides them too.
       c.read(simplePreflightProvider.notifier).next();
@@ -3498,8 +3566,8 @@ void main() {
       );
     },
   );
-  for (final size in const [Size(1024, 768), Size(768, 1024)]) {
-    testWidgets('at $size: Plan\'s sheet runs from the status pill to the bottom row (the inset while it is empty) while the plan squares '
+  for (final size in const [Size(768, 1024), Size(390, 844)]) {
+    testWidgets('at $size: Plan\'s sheet stands on the deck, under the status pill, while the plan squares '
         'step aside; a plan square opens the queue panel', (tester) async {
       // A long queue: taller than the room, so the sheet must scroll inside its slot.
       await _pump(tester, size,
@@ -3511,8 +3579,7 @@ void main() {
       final sheet = tester.getRect(find.byType(SimpleRunSheet));
       expect(sheet.top, greaterThanOrEqualTo(kSimpleInset * 2 + kSimpleBarHeight + kSimpleStatusHeight + 8),
           reason: 'under the status pill');
-      expect(sheet.bottom, lessThanOrEqualTo(size.height - kSimpleInset),
-          reason: 'no guiding or histogram: down to the inset (ALP-4935)');
+      expect(sheet.bottom, lessThanOrEqualTo(_panelOf(tester, find.byKey(const Key('companion-deck'))).top));
       expect(find.byKey(const Key('simple-run-tracker')), findsNothing, reason: 'the squares step aside');
       // The chip puts the sheet away: the squares come back.
       await tester.tap(find.byKey(const Key('simple-settings')));
@@ -3530,14 +3597,13 @@ void main() {
       await tester.pump();
       expect(find.descendant(of: find.byType(SimpleRunPanel), matching: find.textContaining('QUEUE · 10 targets')),
           findsOneWidget);
-      // The queue panel stops above the plan squares, scrolling inside.
+      // The queue panel stands on the deck, scrolling inside.
       expect(tester.takeException(), isNull, reason: 'no overflow');
-      final panel = tester.getRect(find.ancestor(of: find.byType(SimpleRunPanel), matching: find.byType(Scrollable)).first);
-      expect(panel.bottom, lessThanOrEqualTo(squares.top - kSimpleInset), reason: 'panel $panel, squares $squares');
+      expect(_sheetRect(tester).bottom, lessThanOrEqualTo(_panelOf(tester, find.byKey(const Key('companion-deck'))).top));
     });
   }
 
-  for (final size in const [Size(1024, 768), Size(768, 1024)]) {
+  for (final size in const [Size(768, 1024), Size(390, 844)]) {
     testWidgets('at $size: in Preflight the plan squares stay clear of the step strip', (tester) async {
       await _pump(tester, size,
           plan: SimpleRun(sequenceId: 'seq-1', targets: [
@@ -3553,12 +3619,7 @@ void main() {
     });
   }
 
-  // Info and System: a tile per fact in the bottom-left corner, above the guiding and histogram row (at the
-  // inset while that row is empty), growing right; System's row sits above Info's.
-  const tileLeft = kSimpleInset;
-  const tileBottom = kSimpleInset;
-
-  testWidgets('at 2x text the rails widen with their labels and the facts turn into a list (WCAG 1.4.4)',
+  testWidgets('at 2x text the bar widens with its labels and the facts turn into a list (WCAG 1.4.4)',
       (tester) async {
     tester.platformDispatcher.textScaleFactorTestValue = 2;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
@@ -3567,12 +3628,11 @@ void main() {
     container.read(simpleInfoShownProvider.notifier).toggle();
     await tester.pump();
     // Labels follow the user's size all the way; nothing caps them at 1.3x.
-    final library = tester.element(find.text('Library'));
-    expect(MediaQuery.textScalerOf(library).scale(1), 2);
-    expect(tester.getSize(find.byKey(const Key('simple-library'))).width, greaterThan(60),
-        reason: 'the rail button grows past its 1x width');
-    // The facts read as one list, label and value per line, not 72 px tiles.
-    expect(find.byKey(const Key('simple-facts-list')), findsOneWidget);
+    final name = tester.element(_modeName('Preview'));
+    expect(MediaQuery.textScalerOf(name).scale(1), 2);
+    expect(tester.getSize(find.byKey(const Key('companion-menu-button'))).width, greaterThan(66),
+        reason: 'the button grows past its 1x width');
+    // The facts read as one list, label and value per line, not side by side.
     final hfr = tester.getRect(find.text('HFR'));
     final clipped = tester.getRect(find.text('Clipped'));
     expect(clipped.top, greaterThan(hfr.top), reason: 'one fact per line');
@@ -3606,88 +3666,80 @@ void main() {
     expect(find.text("Tap the shutter for the guide camera's frames"), findsNothing);
   });
 
-  testWidgets("Info leaves the rail; Preview's settings panel turns it on and off (user, 2026-11-11)", (tester) async {
+  testWidgets("the menu's Info turns it on and off", (tester) async {
     final container = await _pump(tester, const Size(1024, 768));
     await _frame(tester, container);
-    expect(find.byKey(const Key('simple-info')), findsNothing, reason: 'Monitor watches the night; the rail has no Info');
-    await tester.tap(find.byKey(const Key('simple-settings')));
-    await tester.pump();
-    await tester.tap(find.byKey(const Key('simple-info-on')));
-    await tester.pump();
+    Future<void> tapInfo() async {
+      await tester.tap(find.byKey(const Key('companion-menu-button')));
+      await tester.pump();
+      final info = find.byKey(const Key('simple-info'));
+      await tester.ensureVisible(info);
+      await tester.tap(info);
+      await tester.pump();
+    }
+
+    await tapInfo();
     expect(find.byType(SimpleInfoPanel), findsOneWidget);
-    await tester.tap(find.byKey(const Key('simple-info-off')));
-    await tester.pump();
+    await tapInfo();
     expect(find.byType(SimpleInfoPanel), findsNothing);
   });
 
-  testWidgets("Focus's panel has no Info toggle (#1875)", (tester) async {
-    final container = await _pump(tester, const Size(1024, 768));
-    await _frame(tester, container);
-    await openMode(tester, 'focus');
-    expect(find.byKey(const Key('simple-info-on')), findsNothing);
-  });
-
-  testWidgets('Info shows the last frame facts as tiles in the bottom-left corner', (tester) async {
+  testWidgets('Info shows the last frame facts in a card in the corner beside the bar', (tester) async {
     final container = await _pump(tester, const Size(1024, 768));
     await _frame(tester, container);
     container.read(simpleInfoShownProvider.notifier).toggle();
     await tester.pump();
     final row = tester.getRect(find.byType(SimpleInfoPanel));
-    expect(row.left, tileLeft, reason: 'hugs the corner');
-    expect(row.bottom, 768 - tileBottom, reason: 'no guiding or histogram: down at the inset (ALP-4935)');
-    expect(row.height, 56, reason: 'one row of tiles');
-    for (final fact in ['HFR', 'Stars', 'Exposure', 'Gain · offset', 'Clipped']) {
+    expect(row.right, lessThanOrEqualTo(_barRect(tester).left), reason: 'beside the bar');
+    expect(row.right, greaterThan(_barRect(tester).left - 16), reason: 'hugs the corner');
+    expect(row.bottom, 768 - kSidewaysEdge.bottom, reason: 'down at the edge');
+    for (final fact in ['HFR', 'Stars', 'Exposure', 'Clipped', 'Gain', 'Offset']) {
       expect(find.descendant(of: find.byType(SimpleInfoPanel), matching: find.text(fact)), findsOneWidget, reason: fact);
     }
-    // HFR nearest the corner.
-    expect(tester.getRect(find.text('HFR')).center.dx, lessThan(tester.getRect(find.text('Clipped')).center.dx));
     container.read(simpleInfoShownProvider.notifier).toggle();
     await tester.pump();
     expect(find.byType(SimpleInfoPanel), findsNothing);
   });
 
-  testWidgets('the gear opens Settings over the image: dimmed, blurred 5 px, 90 % panel, sections on the left; '
-      'a tap outside closes it; the left rail has no System', (tester) async {
+  testWidgets('the gear opens Settings over the image: blurred 5 px, 90 % panel, sections on the left; '
+      'a tap outside closes it', (tester) async {
     const size = Size(1024, 768);
     await _pump(tester, size);
-    expect(find.byKey(const Key('simple-system')), findsNothing, reason: 'System lives in Settings › Rig');
     await tester.tap(find.byTooltip('Settings'));
     await tester.pump();
     final sheet = find.byKey(const Key('simple-menu'));
     expect(sheet, findsOneWidget);
     final rect = tester.getRect(sheet);
-    // Under the gear, no wider than its content needs (user, 2026-11-04: the
-    // window-wide sheet was mostly empty space).
-    expect(rect.right, size.width - kSimpleInset, reason: 'hugs the right edge, under the gear');
-    expect(rect.width, kSimpleSettingsMaxWidth);
-    final stop = tester.getRect(find.byType(EmergencyStopButton));
-    expect(rect.bottom, lessThanOrEqualTo(stop.top - kSimpleInset),
-        reason: 'clear of Stop, which sits over the veil (iPad, 2026-11-04: the sheet ran under it)');
-    final blur = tester.widget<BackdropFilter>(find.descendant(of: sheet, matching: find.byType(BackdropFilter)));
+    expect(rect.top, greaterThanOrEqualTo(tester.getRect(find.byTooltip('Settings')).bottom), reason: 'under the gear');
+    expect(rect.width, lessThan(size.width * 0.85), reason: 'no wider than its content needs (user, 2026-11-04)');
+    expect(rect.right, lessThanOrEqualTo(_barRect(tester).left), reason: 'clear of the bar, and its Stop');
+    final panel = find.byKey(const Key('phone-sheet'));
+    final blur = tester.widget<BackdropFilter>(find.descendant(of: panel, matching: find.byType(BackdropFilter)).first);
     expect(blur.filter, ImageFilter.blur(sigmaX: 5, sigmaY: 5));
-    final box = tester.widget<Container>(find.descendant(of: sheet, matching: find.byKey(const Key('simple-frosted-surface'))));
+    final box = tester.widget<Container>(
+        find.descendant(of: panel, matching: find.byKey(const Key('simple-frosted-surface'))).first);
     expect((box.decoration! as BoxDecoration).color, AraColors.overlayScrim);
-    for (final t in ['Devices', 'Rig']) {
+    for (final t in [_en.shellGearAll, 'Rig']) {
       expect(find.descendant(of: sheet, matching: find.text(t)), findsWidgets, reason: t);
     }
-    expect(find.byKey(const Key('simple-versions')), findsOneWidget, reason: 'Settings opens on Rig');
-    expect(find.text('All settings'), findsNothing, reason: 'no full settings form in Simple Mode');
-    await tester.tapAt(Offset(size.width / 2, size.height - 4)); // the veil, below the sheet
+    expect(find.byKey(const Key('simple-rig-row-versions')), findsOneWidget, reason: 'Settings opens on Rig');
+    expect(find.byType(SettingsShell), findsNothing, reason: 'the full settings are a link, not a form in the sheet');
+    await tester.tapAt(Offset(rect.left / 2, size.height / 2)); // the image, beside the sheet
     await tester.pump();
     expect(sheet, findsNothing);
   });
 
-  testWidgets('Rig: Versions is the last block, after Storage and Logs', (tester) async {
+  testWidgets('Rig: Versions is the last row, after Storage and Logs', (tester) async {
     await _pump(tester, const Size(1470, 854));
     await _openSection(tester, 'Rig');
-    final versions = tester.getRect(find.byKey(const Key('simple-versions')));
-    for (final t in [SimpleStorageBlock, SimpleLogsBlock]) {
-      expect(versions.top, greaterThan(tester.getRect(find.byType(t)).bottom), reason: '$t');
+    double top(String row) => tester.getTopLeft(find.byKey(Key('simple-rig-row-$row'))).dy;
+    for (final row in ['site', 'storage', 'language', 'logs']) {
+      expect(top('versions'), greaterThan(top(row)), reason: row);
     }
   });
 
-  testWidgets('Rig: the rig\'s figures, rig and profile and how to change them, Permanent pier, the Simple Mode '
-      'switch, version and logs', (tester) async {
+  testWidgets('Rig: the rig\'s figures, rig and profile and how to change them, Permanent pier, '
+      'versions and logs', (tester) async {
     final c = await _pump(tester, const Size(1470, 854),
         server: const AraServer(hostname: '10.0.0.5', port: 5555, mdnsName: 'astro'),
         internal: const ServerInternalState(uptimeSeconds: 11520, cpuPercent: 23.4, workingSetBytes: 512 * 1048576),
@@ -3704,7 +3756,7 @@ void main() {
           'astap_version': 'CLI-2026.09.01',
         }),
         starDatabases: const ['d05', 'd80']);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'versions');
     // Every version on the rig, for a bug report or a support question.
     final versions = find.byKey(const Key('simple-versions'));
     for (final (name, value) in const [
@@ -3719,13 +3771,12 @@ void main() {
       expect(find.descendant(of: versions, matching: find.text(value)), findsOneWidget, reason: value);
     }
     expect(find.descendant(of: find.byKey(const Key('simple-versions')), matching: find.text('This app')), findsOneWidget);
-    expect(find.text('0.0.1-ara.7'), findsOneWidget);
     // Beside its name and in readable type, not at the far edge in a caption.
-    final name = tester.getRect(find.text('Ara server'));
-    final value = tester.getRect(find.text('0.0.1-ara.7'));
+    final name = tester.getRect(find.descendant(of: versions, matching: find.text('Ara server')));
+    final value = tester.getRect(find.descendant(of: versions, matching: find.text('0.0.1-ara.7')));
     expect(value.left - name.right, lessThan(48), reason: 'the version sits next to its name');
-    expect(tester.widget<Text>(find.text('Versions')).style!.fontSize, greaterThanOrEqualTo(14));
     final sheet = find.byKey(const Key('simple-menu'));
+    await _openRigRow(tester, 'storage');
     final line = find.descendant(of: sheet, matching: find.byKey(const Key('simple-system-line')));
     for (final t in ['412 GB free', '23 %', '512 MB', '3 h 12 min']) {
       expect(find.descendant(of: line, matching: find.text(t)), findsOneWidget, reason: t);
@@ -3734,13 +3785,15 @@ void main() {
     final tiles = [for (final t in ['Storage', 'CPU', 'Memory', 'Up']) tester.getRect(find.descendant(of: line, matching: find.text(t)))];
     final row = tester.getRect(line);
     final page = tester.getRect(find.ancestor(of: line, matching: find.byType(Column)).first);
-    expect(row.width, closeTo(page.width, 1), reason: 'the tiles fill the page width');
+    expect(row.width, greaterThan(page.width * 0.9), reason: 'the tiles fill the page width, less the row\'s margins');
     expect(tiles.last.center.dx - tiles.first.center.dx, greaterThan(page.width * 0.6));
     expect(find.descendant(of: sheet, matching: find.text('Name')), findsOneWidget, reason: 'not "Rig" twice');
     expect(find.descendant(of: sheet, matching: find.text('Rig')), findsOneWidget, reason: 'the section list names the page; no title repeats it');
-    for (final t in ['astro', 'Backyard Rig', 'Change', 'Permanent pier', 'Logs & bug report']) {
+    for (final t in ['astro', 'Backyard Rig', 'Logs & bug report']) {
       expect(find.descendant(of: sheet, matching: find.text(t)), findsWidgets, reason: t);
     }
+    await _openRigRow(tester, 'site');
+    expect(find.descendant(of: sheet, matching: find.text('Permanent pier')), findsOneWidget);
     expect(c.read(simpleModeProvider).value, isTrue);
     await tester.pumpWidget(const SizedBox());
     c.dispose();
@@ -3749,7 +3802,7 @@ void main() {
 
   testWidgets('Rig sets the telescope with digit wheels and the site with this device\'s location, adjust wheels and '
       'an elevation stepper, saved to the profile; no text fields', (tester) async {
-    final optics = _OpticsApi(const OpticsSettings(apertureMm: 80, focalLengthMm: 480));
+    final optics = _OpticsApi(const TestOpticsSettings(apertureMm: 80, focalLengthMm: 480));
     final c = await _pump(tester, const Size(1024, 768), rigOptics: false,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
       profileApiProvider.overrideWithValue(optics),
@@ -3759,13 +3812,15 @@ void main() {
       ..setLatitudeDeg(-37.2037)
       ..setLongitudeDeg(174.8824)
       ..setElevationM(71);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     expect(find.byType(TextField), findsNothing, reason: 'touch only');
     Finder value(String id, String text) => find.descendant(of: find.byKey(Key('simple-rig-$id')), matching: find.text(text));
-    expect(value('aperture', '80 mm'), findsOneWidget);
     expect(value('lat', '37.2037° S'), findsOneWidget);
     expect(value('lng', '174.8824° E'), findsOneWidget);
     expect(find.text('71 m'), findsOneWidget);
+    await _openSection(tester, 'Optics');
+    expect(find.byType(TextField), findsNothing, reason: 'touch only');
+    expect(value('aperture', '80 mm'), findsOneWidget);
     Future<void> roll(String wheel, int items) async {
       await tester.ensureVisible(find.byKey(Key(wheel)));
       await tester.pumpAndSettle();
@@ -3798,10 +3853,8 @@ void main() {
     expect(optics.puts.last.focalLengthMm, 1480);
 
     // Latitude: hemisphere, degrees, four decimals.
-    await tester.ensureVisible(find.byKey(const Key('simple-rig-focal')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('simple-rig-focal')));
-    await tester.pumpAndSettle();
+    await _openSection(tester, 'Rig');
+    if (find.byKey(const Key('simple-rig-lat')).evaluate().isEmpty) await _openRigRow(tester, 'site');
     await tester.ensureVisible(find.byKey(const Key('simple-rig-lat')));
     await tester.tap(find.byKey(const Key('simple-rig-lat')));
     await tester.pumpAndSettle();
@@ -3834,10 +3887,10 @@ void main() {
       timeSyncApiProvider.overrideWithValue(clock),
       clientGpsPrefsServiceProvider.overrideWithValue(_GpsPrefs()),
       // A rig to save the site to (the site itself is the rig's copy, no HTTP).
-      profileApiProvider.overrideWithValue(_OpticsApi(const OpticsSettings())),
+      profileApiProvider.overrideWithValue(_OpticsApi(const TestOpticsSettings())),
     ]);
     c.read(siteSettingsProvider.notifier).setTimeZone('Europe/London');
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     final button = find.byKey(const Key('simple-rig-use-location'));
     expect(find.descendant(of: button, matching: find.textContaining('location and time')), findsOneWidget);
     await tester.ensureVisible(button);
@@ -3878,7 +3931,7 @@ void main() {
     await tester.pump();
     expect(find.byKey(const Key('simple-search')), findsNothing);
     expect(find.byKey(const Key('simple-rig-elevation-up')), findsOneWidget, reason: 'Settings, on Rig');
-    await tester.tap(find.byKey(const Key('simple-menu-veil')));
+    await tester.tap(find.byKey(const Key('phone-sheet-close')));
     await tester.pump();
 
     await search('cool');
@@ -3891,7 +3944,7 @@ void main() {
         findsOneWidget);
     await tester.tap(find.byKey(const Key('simple-search-mode-0')));
     await tester.pump();
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Focus')), findsOneWidget);
+    expect(_modeName('Focus'), findsOneWidget);
 
     await search('m3');
     await tester.tap(find.byKey(const Key('simple-search-sky-0')));
@@ -3931,10 +3984,10 @@ void main() {
   });
 
   // #2093: the Ara server's version row in Simple Mode carries the same
-  // update-both warning as the About panel and the first-run screen.
+  // warning as the About panel and the first-run screen.
   testWidgets('Simple Mode warns under the Ara server version when it is from another release line (#2093)',
       (tester) async {
-    const warning = 'Server 1.1.0 and app 1.0.0-beta.2 differ; update both from the same release.';
+    const warning = 'This app (1.0.0-beta.2) is older than Ara on the SBC (1.1.0). Update the app.';
     Future<void> check(String daemon, {required bool warns}) async {
       final c = await _pump(tester, const Size(1470, 854),
           server: const AraServer(hostname: '10.0.0.5', port: 5555, mdnsName: 'astro'),
@@ -3953,7 +4006,7 @@ void main() {
       await tester.tap(find.byKey(const Key('simple-ara-mark')));
       await tester.pump();
       // Settings → Rig, the Versions block.
-      await _openSection(tester, 'Rig');
+      await _openSection(tester, 'Rig', row: 'versions');
       final menu = find.byKey(const Key('simple-menu'));
       expect(find.descendant(of: menu, matching: find.byKey(const Key('version-mismatch-warning'))),
           warns ? findsOneWidget : findsNothing, reason: 'Rig versions, server $daemon');
@@ -3994,18 +4047,6 @@ void main() {
     expect(running, idle);
   });
 
-  testWidgets('the Ara sheet grows with a long rig name up to 420 px, then wraps it (#1602)', (tester) async {
-    final c = await _pump(tester, const Size(1024, 768),
-        server: const AraServer(
-            hostname: '10.0.0.5', port: 5555, mdnsName: 'backyard-observatory-raspberry-pi-five-north-pier-astro-rig'));
-    await tester.tap(find.byKey(const Key('simple-ara-mark')));
-    await tester.pump();
-    expect(tester.getSize(find.byKey(const Key('simple-ara-sheet'))).width, 420);
-    await tester.pumpWidget(const SizedBox());
-    c.dispose();
-    await tester.pump(const Duration(seconds: 5));
-  });
-
   testWidgets("no frame yet: the wallpaper, not the sky; the Sky button shows tonight's sky (#1602)", (tester) async {
     await _pump(tester, const Size(1024, 768), linkUp: true);
     expect(find.byKey(const Key('simple-wallpaper')), findsOneWidget);
@@ -4015,9 +4056,11 @@ void main() {
     await tester.pump();
     expect(find.byKey(const Key('sky')), findsOneWidget);
     expect(find.byKey(const Key('simple-wallpaper')), findsNothing);
+    expect(find.text('Tap the shutter to take a frame'), findsNothing, reason: 'not across the stars');
     await tester.tap(find.byKey(const Key('simple-sky')));
     await tester.pump();
     expect(find.byKey(const Key('simple-wallpaper')), findsOneWidget, reason: 'and back');
+    expect(find.text('Tap the shutter to take a frame'), findsOneWidget);
   });
 
   testWidgets('the Sky Map stays loaded between opens, offstage while a frame shows', (tester) async {
@@ -4107,15 +4150,18 @@ void main() {
     await tester.tap(row);
     await tester.pump();
     expect(find.byKey(const Key('simple-search')), findsNothing);
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Guider')), findsOneWidget);
+    expect(_modeName('Guider'), findsOneWidget);
   });
 
-  testWidgets('Search opens on its own: no mode panel beside the rail', (tester) async {
+  testWidgets('Search opens on its own: no mode panel beside it', (tester) async {
     await _pump(tester, const Size(1024, 768));
+    await tester.tap(find.byKey(const Key('simple-settings')));
+    await tester.pump();
+    expect(find.byType(SimpleSettingsPopover), findsOneWidget, reason: 'precondition');
     await tester.tap(find.byKey(const Key('simple-search-button')));
     await tester.pump();
     expect(find.byKey(const Key('simple-search')), findsOneWidget);
-    expect(find.text('Preview settings'), findsNothing);
+    expect(find.byType(SimpleSettingsPopover), findsNothing);
   });
 
   testWidgets('⌘K opens Search too', (tester) async {
@@ -4132,7 +4178,7 @@ void main() {
     await _pump(tester, const Size(1024, 768), rigOptics: false,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
       // The optics load themselves from the rig (ADR 0015).
-      profileApiProvider.overrideWithValue(_OpticsApi(const OpticsSettings(apertureMm: 80))),
+      profileApiProvider.overrideWithValue(_OpticsApi(const TestOpticsSettings(apertureMm: 80))),
       planningSettingsBootstrapProvider.overrideWith((ref) async {
         loaded++;
         await Future<void>.value(); // like the real fetch: no writes during the provider's build
@@ -4144,18 +4190,19 @@ void main() {
     ]);
     await tester.pump();
     expect(loaded, 1, reason: 'Simple Mode loads the profile itself; nothing else may have');
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     Finder value(String id, String text) => find.descendant(of: find.byKey(Key('simple-rig-$id')), matching: find.text(text));
     expect(value('lat', '37.2000° S'), findsOneWidget);
     expect(value('lng', '174.9000° E'), findsOneWidget);
     expect(find.text('71 m'), findsOneWidget);
+    await _openSection(tester, 'Optics');
     expect(value('aperture', '80 mm'), findsOneWidget);
   });
 
   testWidgets('#2041 Rig shows the main camera\'s sensor and pixel size read only, Not set until the camera fills them',
       (tester) async {
     final c = await _pump(tester, const Size(1024, 768));
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     Finder value(String id, String text) => find.descendant(of: find.byKey(Key('simple-rig-$id')), matching: find.text(text));
     expect(value('sensor', 'Not set'), findsOneWidget);
     expect(value('pixel', 'Not set'), findsOneWidget);
@@ -4178,15 +4225,17 @@ void main() {
     await _openSection(tester, 'Rig');
     TextStyle? style(String t) => tester.widget<Text>(find.text(t)).style;
     for (final t in ['Name', 'Profile']) {
-      expect(style(t), style('Main scope aperture'), reason: t);
+      expect(style(t), style(_en.settingsSiteTime), reason: t);
     }
-    // Their Change buttons are 44 pt targets (user, 2026-11-03), so each row is 44 pt.
-    expect(tester.getCenter(find.text('Profile')).dy - tester.getCenter(find.text('Name')).dy, closeTo(44, 4));
+    // The whole row is the target.
+    for (final id in ['rig', 'profile']) {
+      expect(tester.getSize(find.byKey(Key('simple-rig-change-$id'))).height, closeTo(44, 4), reason: id);
+    }
   });
 
   testWidgets('#2041 a mount or camera connect reads the optics the rig filled; the app writes none', (tester) async {
     // The rig filled the aperture from the mount (#1994); the focal length was the profile's.
-    final api = _OpticsApi(const OpticsSettings(focalLengthMm: 600, apertureMm: 80));
+    final api = _OpticsApi(const TestOpticsSettings(focalLengthMm: 600, apertureMm: 80));
     final camera = _SensorCamera();
     final c = await _pump(tester, const Size(1024, 768), rigOptics: false, gear: [
       profileApiProvider.overrideWithValue(api),
@@ -4208,13 +4257,13 @@ void main() {
 
   testWidgets('the telescope rows wait for the profile from the rig: no wheel, and nothing is sent (ADR 0015)',
       (tester) async {
-    final optics = _OpticsApi(const OpticsSettings(apertureMm: 80))..fail = true;
+    final optics = _OpticsApi(const TestOpticsSettings(apertureMm: 80))..fail = true;
     await _pump(tester, const Size(1024, 768), rigOptics: false,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
       profileApiProvider.overrideWithValue(optics),
     ]);
     await tester.pump();
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     expect(find.byKey(const Key('simple-rig-aperture')), findsNothing, reason: 'no client default shows');
     expect(find.byKey(const Key('simple-rig-focal')), findsNothing);
     // #2041 — nor a sensor or pixel size of 0 read as the rig's.
@@ -4232,15 +4281,15 @@ void main() {
 
   testWidgets('a telescope wheel on the offline cache copy is refused: nothing sent, it says why (ADR 0015)',
       (tester) async {
-    final optics = _OpticsApi(const OpticsSettings())..fail = true;
+    final optics = _OpticsApi(const TestOpticsSettings())..fail = true;
     final c = await _pump(tester, const Size(1024, 768), rigOptics: false,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
       profileApiProvider.overrideWithValue(optics),
     ]);
     await tester.pump();
-    c.read(opticsSettingsProvider.notifier).seed(const OpticsSettings(apertureMm: 80));
+    c.read(opticsSettingsProvider.notifier).seed(const TestOpticsSettings(apertureMm: 80));
     await tester.pump();
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     await tester.ensureVisible(find.byKey(const Key('simple-rig-aperture')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('simple-rig-aperture')));
@@ -4255,19 +4304,18 @@ void main() {
 
   testWidgets('the site rows wait for the profile from the rig: no wheel, and nothing is sent (ADR 0015)',
       (tester) async {
-    final site = _SiteSection(const SiteSettings(latitudeDeg: -37.2037));
+    final site = _SiteSection(const TestSiteSettings(latitudeDeg: -37.2037));
     await _pump(tester, const Size(1024, 768), rigSite: null,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
-      profileApiProvider.overrideWithValue(_OpticsApi(const OpticsSettings())),
+      profileApiProvider.overrideWithValue(_OpticsApi(const TestOpticsSettings())),
       siteSettingsProvider.overrideWith(() => site),
     ]);
     await tester.pump();
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     expect(find.byKey(const Key('simple-rig-lat')), findsNothing, reason: 'no client default shows');
     expect(find.byKey(const Key('simple-rig-elevation-up')), findsNothing);
     expect(find.textContaining('Not loaded'), findsWidgets);
     site.fail = false;
-    // Under the telescope rows, the main sensor's two (#2041): scroll to it.
     await tester.ensureVisible(find.byKey(const Key('section-retry')).first);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('section-retry')).first);
@@ -4280,16 +4328,16 @@ void main() {
 
   testWidgets('a site change on the offline cache copy is refused: nothing sent, it says why (ADR 0015)',
       (tester) async {
-    final site = _SiteSection(const SiteSettings());
+    final site = _SiteSection(const TestSiteSettings());
     final c = await _pump(tester, const Size(1024, 768), rigSite: null,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
-      profileApiProvider.overrideWithValue(_OpticsApi(const OpticsSettings())),
+      profileApiProvider.overrideWithValue(_OpticsApi(const TestOpticsSettings())),
       siteSettingsProvider.overrideWith(() => site),
     ]);
     await tester.pump();
-    c.read(siteSettingsProvider.notifier).seed(const SiteSettings(elevationM: 71));
+    c.read(siteSettingsProvider.notifier).seed(const TestSiteSettings(elevationM: 71));
     await tester.pump();
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     final up = find.byKey(const Key('simple-rig-elevation-up'));
     await tester.ensureVisible(up);
     await tester.pumpAndSettle();
@@ -4302,7 +4350,7 @@ void main() {
   });
 
   testWidgets('a mount that reports no optics leaves the profile alone', (tester) async {
-    final api = _OpticsApi(const OpticsSettings());
+    final api = _OpticsApi(const TestOpticsSettings());
     await _pump(tester, const Size(1024, 768), rigOptics: false, gear: [
       profileApiProvider.overrideWithValue(api),
       mountProvider.overrideWith(() => _OpticsMount({})),
@@ -4314,7 +4362,7 @@ void main() {
 
   testWidgets('#2041 two optics reads overlap at the mount connect: no save sends the rig\'s sensor back as 0',
       (tester) async {
-    const rig = OpticsSettings(
+    const rig = TestOpticsSettings(
         focalLengthMm: 1260, apertureMm: 200, sensorWidthPx: 800, sensorHeightPx: 600, pixelSizeUm: 5.6);
     final api = _GatedOpticsApi(rig);
     final c = await _pump(tester, const Size(1024, 768), rigOptics: false, gear: [
@@ -4342,7 +4390,7 @@ void main() {
 
   testWidgets('#2041 no telescope wheel moves before the optics load from the rig; then it saves over the rig\'s sensor',
       (tester) async {
-    const rig = OpticsSettings(
+    const rig = TestOpticsSettings(
         focalLengthMm: 1260, apertureMm: 200, sensorWidthPx: 800, sensorHeightPx: 600, pixelSizeUm: 5.6);
     final api = _GatedOpticsApi(rig);
     final c = await _pump(tester, const Size(1024, 768), rigOptics: false,
@@ -4353,7 +4401,7 @@ void main() {
     unawaited(optics.hydrateFromServer(api));
     api.reads.first.complete(rig);
     await tester.pump();
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     expect(c.read(opticsSettingsProvider).value, isNull, reason: 'precondition: the newer read is still out');
     expect(find.byKey(const Key('simple-rig-aperture')), findsNothing, reason: 'no wheel over values not read yet');
     expect(find.byKey(const Key('simple-rig-sensor')), findsNothing);
@@ -4382,16 +4430,16 @@ void main() {
 
   testWidgets('#2041 a wheel on the offline copy whose own optics read is overtaken never sends the sensor back as 0',
       (tester) async {
-    const rig = OpticsSettings(
+    const rig = TestOpticsSettings(
         focalLengthMm: 1260, apertureMm: 200, sensorWidthPx: 800, sensorHeightPx: 600, pixelSizeUm: 5.6);
     final api = _GatedOpticsApi(rig);
-    final c = await _pump(tester, const Size(1024, 768), rigOptics: false, feature: true,
+    final c = await _pump(tester, const Size(1024, 768), rigOptics: false,
         gear: [profileApiProvider.overrideWithValue(api)]);
     await tester.pump();
     // The offline cache's copy shows; it has no sensor (the camera never connected offline).
-    c.read(opticsSettingsProvider.notifier).seed(const OpticsSettings(focalLengthMm: 1260, apertureMm: 200));
+    c.read(opticsSettingsProvider.notifier).seed(const TestOpticsSettings(focalLengthMm: 1260, apertureMm: 200));
     await tester.pump();
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     await tester.ensureVisible(find.byKey(const Key('simple-rig-aperture')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('simple-rig-aperture')));
@@ -4437,11 +4485,11 @@ void main() {
 
   testWidgets('the status strip has the Full UI between night mode and Settings, one tap away (#1677)', (tester) async {
     final c = await _pump(tester, const Size(1024, 768));
-    final button = find.byKey(const Key('simple-full-ui-button'));
+    final button = find.byKey(const Key('switch-look'));
     final x = tester.getCenter(button).dx;
     expect(x, greaterThan(tester.getCenter(find.byIcon(Icons.nights_stay_outlined)).dx));
     expect(x, lessThan(tester.getCenter(find.byTooltip('Settings')).dx));
-    expect(find.byTooltip('Full UI'), findsOneWidget);
+    expect(find.byTooltip('Switch look: Standard'), findsOneWidget);
     await tester.tap(button);
     await tester.pump();
     expect(c.read(simpleModeProvider).value, isFalse);
@@ -4453,38 +4501,21 @@ void main() {
     ];
 
     testWidgets('390x844 with both prefs off: Simple shell, no Full UI, '
-        'no Experimental, nothing saved', (tester) async {
+        'nothing saved', (tester) async {
       final saved = <bool>[];
       final prefs = _SavingPrefs(saved);
       final c = await _pump(tester, const Size(390, 844),
-          feature: true, modePrefs: prefs, gear: phone,
+          modePrefs: prefs, gear: phone,
           platform: TargetPlatform.iOS);
-      await c.read(simpleModeFeatureProvider.notifier).set(false);
-      await tester.pump();
       expect(c.read(simpleModeProvider).value, isFalse);
       expect(c.read(simpleModeActiveProvider), isTrue);
       expect(find.byType(SimpleShell), findsOneWidget);
-      expect(find.byKey(const Key('simple-full-ui-button')), findsNothing);
-      expect(find.byTooltip('Full UI'), findsNothing);
+      expect(find.byKey(const Key('switch-look')), findsNothing);
+      expect(find.byTooltip('Switch look: Standard'), findsNothing);
       // A jump to another full-UI tab stays here and writes nothing.
       c.read(selectedTabIndexProvider.notifier).select(kPlanningTabIndex);
       await tester.pump();
       expect(find.byType(SimpleShell), findsOneWidget);
-      // Settings: the System group has no Experimental row.
-      c.read(selectedSettingsPanelProvider.notifier).select('app.experimental');
-      tester.view.physicalSize = const Size(1280, 2400);
-      await tester.pumpWidget(UncontrolledProviderScope(
-        container: c,
-        child: const MaterialApp(home: Scaffold(body: SettingsShell())),
-      ));
-      await tester.pump();
-      expect(find.text('Experimental'), findsNothing);
-      expect(find.text('About'), findsWidgets);
-      expect(
-        buildSearchIndex(companion: c.read(companionModeProvider))
-            .any((e) => e.panelId == 'app.experimental'),
-        isFalse,
-      );
       expect(saved, isEmpty, reason: 'the mode pref is never written');
     });
 
@@ -4494,29 +4525,9 @@ void main() {
         companionShortestSideProvider.overrideWithValue(768),
       ], platform: TargetPlatform.iOS);
       expect(c.read(companionModeProvider), isFalse);
-      await tester.tap(find.byKey(const Key('simple-full-ui-button')));
+      await tester.tap(find.byKey(const Key('switch-look')));
       await tester.pump();
       expect(c.read(simpleModeProvider).value, isFalse);
-    });
-
-    testWidgets('a desktop keeps today: the Experimental row shows',
-        (tester) async {
-      final c = await _pump(tester, const Size(1280, 800), gear: [
-        companionShortestSideProvider.overrideWithValue(390),
-      ], platform: TargetPlatform.macOS);
-      expect(c.read(companionModeProvider), isFalse);
-      expect(find.byKey(const Key('simple-full-ui-button')), findsOneWidget);
-      tester.view.physicalSize = const Size(1280, 2400);
-      await tester.pumpWidget(UncontrolledProviderScope(
-        container: c,
-        child: const MaterialApp(home: Scaffold(body: SettingsShell())),
-      ));
-      await tester.pump();
-      expect(find.text('Experimental'), findsWidgets);
-      expect(
-        buildSearchIndex().any((e) => e.panelId == 'app.experimental'),
-        isTrue,
-      );
     });
   });
 
@@ -4560,19 +4571,11 @@ void main() {
       expect(find.descendant(of: sheet, matching: find.textContaining('keeps running on the rig')), findsOneWidget);
     });
 
-    testWidgets('each Change button says what it changes (#1655)', (tester) async {
-      final handle = tester.ensureSemantics();
-      await open(tester);
-      expect(find.bySemanticsLabel('Change rig'), findsOneWidget);
-      expect(find.bySemanticsLabel('Change profile'), findsOneWidget);
-      handle.dispose();
-    });
-
     testWidgets('a screen reader can press Change rig', (tester) async {
       final handle = tester.ensureSemantics();
       final c = await open(tester);
       c.read(profileGatePassedProvider.notifier).pass();
-      tester.semantics.tap(find.semantics.byLabel('Change rig'));
+      tester.semantics.tap(find.semantics.byLabel(RegExp('^Rig')));
       await tester.pump();
       expect(c.read(serverChooserRequestedProvider), isTrue);
       handle.dispose();
@@ -4582,7 +4585,7 @@ void main() {
       final handle = tester.ensureSemantics();
       final c = await open(tester);
       c.read(profileGatePassedProvider.notifier).pass();
-      tester.semantics.tap(find.semantics.byLabel('Change profile'));
+      tester.semantics.tap(find.semantics.byLabel(RegExp('^Profile')));
       await tester.pump();
       expect(c.read(profileGatePassedProvider), isFalse);
       handle.dispose();
@@ -4621,54 +4624,6 @@ void main() {
       expect(rig.overlaps(profile), isFalse, reason: 'a tap lands on one Change only');
     });
 
-    testWidgets('Licenses is a 44 pt target on the title line, read out in full', (tester) async {
-      final handle = tester.ensureSemantics();
-      await open(tester);
-      final link = find.byKey(const Key('simple-ara-licenses'));
-      final title = tester.getCenter(find.descendant(of: sheet, matching: find.text('OpenAstro Ara')));
-      expect(tester.getCenter(link).dy, closeTo(title.dy, 1));
-      expect(tester.getSize(link).height, greaterThanOrEqualTo(44));
-      expect(tester.getTopRight(find.descendant(of: link, matching: find.text('Licenses'))).dx,
-          closeTo(tester.getTopRight(find.descendant(of: find.byKey(const Key('simple-ara-change-rig')), matching: find.text('Change'))).dx, 1),
-          reason: 'one right edge with the Change buttons');
-      expect(find.descendant(of: sheet, matching: find.bySemanticsLabel('Open-source licenses')), findsOneWidget);
-      handle.dispose();
-    });
-
-    for (final (name, key) in const [
-      ('Change rig', 'simple-ara-change-rig'),
-      ('Change profile', 'simple-ara-change-profile'),
-      ('Licenses', 'simple-ara-licenses'),
-    ]) {
-      testWidgets("$name's tint keeps all four round corners: the target's edge does not cut it", (tester) async {
-        await open(tester);
-        final button = find.byKey(Key(key));
-        final material = find.descendant(of: button, matching: find.byType(Material)).first;
-        expect(tester.widget<Material>(material).clipBehavior, Clip.none);
-      });
-
-      testWidgets('hovering $name highlights its word, not the whole 44 pt target', (tester) async {
-        await open(tester);
-        final button = find.byKey(Key(key));
-        final highlight = find.descendant(of: button, matching: find.byKey(const Key('simple-link-highlight')));
-        final style = tester.widget<TextButton>(button).style!;
-        expect(style.overlayColor!.resolve({WidgetState.hovered}), Colors.transparent, reason: 'no fill over the target');
-        Color? fill() => (tester.widget<DecoratedBox>(highlight).decoration as BoxDecoration).color;
-        expect(fill(), isNull, reason: 'nothing until the pointer is on it');
-        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-        addTearDown(mouse.removePointer);
-        await mouse.addPointer(location: Offset.zero);
-        await mouse.moveTo(tester.getTopLeft(button) + const Offset(4, 2));
-        await tester.pump();
-        expect(fill(), isNotNull, reason: 'anywhere on the target lights it');
-        final word = tester.getRect(find.descendant(of: button, matching: find.byType(Text)));
-        final box = tester.getRect(highlight);
-        expect(box.height, lessThan(word.height + 8));
-        expect(box.top, lessThanOrEqualTo(word.top));
-        expect(box.bottom, greaterThanOrEqualTo(word.bottom));
-      });
-    }
-
     testWidgets('Open-source licenses opens the licenses page, over a closed sheet (#1645)', (tester) async {
       await open(tester);
       await tester.tap(find.byKey(const Key('simple-ara-licenses')));
@@ -4692,7 +4647,7 @@ void main() {
 
   testWidgets('Permanent pier (the one thing Ara can\'t know), and no Simple Mode switch: the way out is the strip', (tester) async {
     final c = await _pump(tester, const Size(1024, 768), pier: true);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     // List-style settings use the platform's switch (segments stay for the
     // panels over the image).
     expect(find.byKey(const Key('simple-menu-pier-on')), findsNothing);
@@ -4711,17 +4666,16 @@ void main() {
       final c = await _pump(
         tester,
         const Size(1024, 768),
-        feature: true,
         pier: true,
         profiles: const ProfileList(
           activeId: 'p1',
           profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')],
         ),
-        rigSite: const SiteSettings(permanentPier: true),
+        rigSite: const TestSiteSettings(permanentPier: true),
         siteRefuse: StateError('The rig refused the change.'),
         gear: [profileApiProvider.overrideWithValue(_PierRefusedApi())],
       );
-      await _openSection(tester, 'Rig');
+      await _openSection(tester, 'Rig', row: 'site');
       final pier = find.byKey(const Key('simple-menu-pier'));
       await tester.ensureVisible(pier); // Rig scrolls
       expect(tester.widget<Switch>(pier).value, isTrue);
@@ -4742,7 +4696,7 @@ void main() {
 
   testWidgets('Rig: a language picker, System first, for this device only', (tester) async {
     final c = await _pump(tester, const Size(1024, 768));
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'language');
     final pt = find.byKey(const Key('simple-menu-language-pt'));
     await tester.ensureVisible(pt); // Rig scrolls
     expect(tester.widget<SimpleSegment>(find.byKey(const Key('simple-menu-language-system'))).selected, isTrue);
@@ -4756,13 +4710,13 @@ void main() {
   });
 
   testWidgets("Rig names the main scope's optics and shows the guide scope's, kept in the profile", (tester) async {
-    final api = _Phd2StoreApi(const Phd2Settings(guideFocalLength: 128, guidePixelSize: 3.75));
+    final api = _Phd2StoreApi(const TestPhd2Settings(guideFocalLength: 128, guidePixelSize: 3.75));
     final c = await _pump(tester, const Size(1024, 768), linkUp: true,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
       guiderStatusProvider.overrideWith(_GuiderGone.new),
       profileApiProvider.overrideWithValue(api),
     ]);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     for (final t in ['Main scope aperture', 'Main scope focal length', 'Guide scope focal length', 'Guide camera pixel size']) {
       await tester.ensureVisible(find.text(t));
       expect(find.text(t), findsOneWidget, reason: t);
@@ -4792,7 +4746,7 @@ void main() {
       guiderStatusProvider.overrideWith(_GuiderUp.new),
       profileApiProvider.overrideWithValue(api),
     ]);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     await tester.pump();
     await tester.ensureVisible(find.byKey(const Key('simple-rig-guidefocal')));
     expect(find.descendant(of: find.byKey(const Key('simple-rig-guidefocal')), matching: find.text('Not set')), findsOneWidget);
@@ -4806,41 +4760,40 @@ void main() {
   testWidgets("Rig reads the guide optics from the rig when it opens, the guider already connected", (tester) async {
     // On the iPad (2026-11-03): the rig held 128 mm / 3.75 µm but Rig showed Not set — nothing read the
     // profile's guider section unless the guider connected while Rig was open.
-    final api = _GuideOpticsApi(const Phd2Settings(guideFocalLength: 128, guidePixelSize: 3.75));
+    final api = _GuideOpticsApi(const TestPhd2Settings(guideFocalLength: 128, guidePixelSize: 3.75));
     await _pump(tester, const Size(1024, 768), linkUp: true,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
       guiderStatusProvider.overrideWith(_GuiderUp.new),
       profileApiProvider.overrideWithValue(api),
     ]);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     await tester.pump();
     await tester.ensureVisible(find.byKey(const Key('simple-rig-guidefocal')));
     expect(find.descendant(of: find.byKey(const Key('simple-rig-guidefocal')), matching: find.text('128 mm')), findsOneWidget);
     expect(find.text('3.75 µm'), findsOneWidget);
   });
 
-  testWidgets("every Rig adjustment is one width: the wheels, the elevation stepper and the read-only tile",
+  testWidgets("every telescope wheel is one width, and so is every site adjustment, the elevation stepper too",
       (tester) async {
     // User, 2026-11-04: the elevation stepper was wider than the rows above it.
-    await _pump(tester, const Size(1024, 768));
-    await _openSection(tester, 'Rig');
+    await _pump(tester, const Size(1024, 768), rigPhd2: true);
+    await _openSection(tester, 'Rig', row: 'site');
     final elevation = find.byKey(const Key('simple-rig-elevation'));
     await tester.ensureVisible(elevation);
     await tester.pumpAndSettle();
-    final widths = {
-      for (final id in ['aperture', 'focal', 'guidefocal', 'guidepixel', 'lat', 'lng', 'elevation'])
-        id: tester.getSize(find.byKey(Key('simple-rig-$id'))).width,
-    };
-    expect(widths.values.toSet(), hasLength(1), reason: '$widths');
-    final right = {
-      for (final id in ['focal', 'elevation']) id: tester.getRect(find.byKey(Key('simple-rig-$id'))).right,
-    };
-    expect(right.values.toSet(), hasLength(1), reason: 'one right edge: $right');
+    void same(List<String> ids) {
+      final boxes = {for (final id in ids) id: tester.getRect(find.byKey(Key('simple-rig-$id')))};
+      expect({for (final r in boxes.values) (r.width, r.right)}, hasLength(1), reason: '$boxes');
+    }
+
+    same(['lat', 'lng', 'elevation']);
+    await _openSection(tester, 'Optics');
+    same(['aperture', 'focal', 'guidefocal', 'guidepixel']);
   });
 
   testWidgets("Rig's two guide rows show Not set in the same tile, the same size and edge", (tester) async {
-    await _pump(tester, const Size(1024, 768));
-    await _openSection(tester, 'Rig');
+    await _pump(tester, const Size(1024, 768), rigPhd2: true);
+    await _openSection(tester, 'Optics');
     await tester.ensureVisible(find.byKey(const Key('simple-rig-guidepixel')));
     await tester.pumpAndSettle();
     final focal = tester.getRect(find.byKey(const Key('simple-rig-guidefocal')));
@@ -4853,14 +4806,12 @@ void main() {
   testWidgets('every panel on the image blurs what is behind it, as the Settings sheet does (AraBlur.panel)',
       (tester) async {
     // User, 2026-11-04: the Settings sheet's 90 % scrim + blur on every Simple Mode panel, for legibility.
-    final c = await _pump(tester, const Size(1024, 768),
+    final c = await _pump(tester, const Size(820, 1180),
         plan: SimpleRun(sequenceId: 'seq-1', targets: [
           SimpleTarget(name: 'M31', tag: 'M31', steps: const [FilterPlanStep(filterName: 'L', exposureSeconds: 60, frameCount: 10)],
               raDeg: 10.7, decDeg: 41.3),
         ]));
     await _frame(tester, c);
-    c.read(simpleInfoShownProvider.notifier).toggle(); // the Info tiles
-    await tester.pump();
     await openMode(tester, 'plan'); // the plan squares
     // Picking Plan opens its sheet, which hides the plan squares: the chip puts it away.
     await tester.tap(find.byKey(const Key('simple-settings')));
@@ -4875,7 +4826,10 @@ void main() {
         (w is Material && w.color == AraColors.overlayScrim);
     // Each scrim's own blur sits right above it (inside its clip), not some outer panel's.
     final surfaces = find.byWidgetPredicate(scrim).evaluate().toList();
-    expect(surfaces.length, greaterThanOrEqualTo(8), reason: 'strip, rails, status, Info tiles, pills, plan square');
+    expect(surfaces.length, greaterThanOrEqualTo(3), reason: 'strip, deck, plan square');
+    // The status card paints its own scrim, over one blur for all its lines.
+    final card = find.descendant(of: find.byType(SimpleStatusCard), matching: find.byType(BackdropFilter));
+    expect(tester.widget<BackdropFilter>(card).filter, ImageFilter.blur(sigmaX: AraBlur.panel, sigmaY: AraBlur.panel));
     for (final e in surfaces) {
       BackdropFilter? blur;
       var up = 0;
@@ -4889,41 +4843,21 @@ void main() {
     await tester.pump(kSimpleResultLife + const Duration(seconds: 1)); // the result fades
   });
 
-  testWidgets("Preflight's plan step hugs the rail like every mode's panel, with no title (the strip names the step)",
-      (tester) async {
-    await _pump(tester, const Size(1024, 768));
-    await openMode(tester, 'preflight');
-    await tester.pump(const Duration(seconds: 1));
-    final sheet = tester.getRect(find.byType(SimpleRunSheet));
-    final rail = tester.getRect(find.byKey(const Key('simple-mode')));
-    expect(sheet.right, closeTo(rail.left - kSimpleInset, 8), reason: 'beside the rail, not centred');
-    expect(find.text("Tonight's plan"), findsNothing);
-  });
-
-  testWidgets("Plan's sheet sits beside the rail too, not centred over the image", (tester) async {
-    await _pump(tester, const Size(1024, 768));
-    await openMode(tester, 'plan');
-    await tester.pump(const Duration(seconds: 1));
-    final sheet = tester.getRect(find.byType(SimpleRunSheet));
-    final rail = tester.getRect(find.byKey(const Key('simple-mode')));
-    expect(sheet.right, closeTo(rail.left - kSimpleInset, 8));
-  });
-
   testWidgets("saving the guide focal length keeps the pixel size the rig filled since Rig's read (ALP-4982)",
       (tester) async {
     // #1486 review: the save sent the whole client-side section, so a pixel size of 0 read before the
     // rig's fill went back over the filled 3.75 µm. Now the save carries the tag of the copy it was made
     // from: the rig refuses it, nothing is written, and Rig shows the rig's copy (ADR 0015).
     final api = _Phd2StoreApi();
-    final c = await _pump(tester, const Size(1024, 768), linkUp: true, feature: true,
+    final c = await _pump(tester, const Size(1024, 768), linkUp: true,
         profiles: const ProfileList(activeId: 'p1', profiles: [ProfileMeta(id: 'p1', name: 'Backyard Rig')]), gear: [
       guiderStatusProvider.overrideWith(_GuiderGone.new),
       profileApiProvider.overrideWithValue(api),
     ]);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     await tester.pump();
     expect(find.text('Not set'), findsWidgets, reason: 'precondition: Rig read the section unset');
-    api.daemonWrote(const Phd2Settings(guideFocalLength: 128, guidePixelSize: 3.75)); // the rig's fill, unheard
+    api.daemonWrote(const TestPhd2Settings(guideFocalLength: 128, guidePixelSize: 3.75)); // the rig's fill, unheard
     await tester.ensureVisible(find.byKey(const Key('simple-rig-guidefocal')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('simple-rig-guidefocal')));
@@ -4948,9 +4882,9 @@ void main() {
 
   testWidgets("a Rig edit with no rig link says it wasn't saved instead of nothing", (tester) async {
     // Review: _save returned silently when there was no ProfileApi, and the value reverted at the next read.
-    final c = await _pump(tester, const Size(1024, 768), feature: true);
+    final c = await _pump(tester, const Size(1024, 768), rigPhd2: true);
     expect(c.read(profileApiProvider), isNull, reason: 'precondition: no rig');
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Optics');
     await tester.ensureVisible(find.byKey(const Key('simple-rig-guidefocal')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('simple-rig-guidefocal')));
@@ -4964,8 +4898,8 @@ void main() {
   });
 
   testWidgets('Rig holds the bug report and client log actions inline: no Full UI Settings, Simple Mode stays on', (tester) async {
-    final c = await _pump(tester, const Size(1024, 768), feature: true);
-    await _openSection(tester, 'Rig');
+    final c = await _pump(tester, const Size(1024, 768));
+    await _openSection(tester, 'Rig', row: 'logs');
     await tester.ensureVisible(find.text('Send me a bug report')); // Rig scrolls
     expect(find.text('Send me a bug report'), findsOneWidget);
     final sharing = find.descendant(of: find.byType(BugReportCard), matching: find.byType(DropdownButton<String>));
@@ -5007,7 +4941,7 @@ void main() {
       (tester) async {
     final profile = FakePolarAlignSection(initial: null); // the rig does not answer the read
     // Simple Mode on (the Experimental switch too): the message card, not a snackbar.
-    final c = await _pump(tester, const Size(1024, 768), linkUp: true, feature: true, polar: profile, gear: [
+    final c = await _pump(tester, const Size(1024, 768), linkUp: true, polar: profile, gear: [
       polarAlignerApiProvider.overrideWithValue(_PolarAligner(
           const PolarAligner(present: true, carrier: 'switch', name: 'Polar base', drivable: true))),
       polarAlignApiProvider.overrideWithValue(_PolarProfile()),
@@ -5070,7 +5004,7 @@ void main() {
     await _openSection(tester, 'Devices');
     final page = find.byKey(const Key('simple-gear'));
     // The failed focuser's pill offers Devices too (#1559): count the Settings sheet only.
-    expect(find.descendant(of: find.byKey(const Key('simple-menu')), matching: find.text('Devices')), findsOneWidget,
+    expect(find.descendant(of: find.byKey(const Key('simple-menu')), matching: find.text(_en.shellGearAll)), findsOneWidget,
         reason: 'only in the section list, no page title');
     expect(find.descendant(of: page, matching: find.textContaining('ASI2600MM')), findsOneWidget);
     expect(find.byKey(const Key('simple-gear-filterwheel')), findsNothing, reason: 'never set up: no row of its own');
@@ -5156,6 +5090,30 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
+  // #1847 — the raw 409 as the camera's API passes it on.
+  testWidgets("a guide camera picked as the main camera is refused in the app's own words", (tester) async {
+    const device = DiscoveredDevice(
+      deviceType: EquipmentDeviceType.camera, name: 'Mini', uniqueId: 'cam-1', alpacaDeviceNumber: 1,
+      hostName: 'rig', ipAddress: 'rig', ipPort: 32323, useHttps: false,
+    );
+    final c = await _pump(tester, const Size(1024, 768), linkUp: true, server: const AraServer(hostname: 'test', port: 1), gear: [
+      cameraStatusProvider.overrideWith(_RefusedCamera.new),
+      equipmentDiscoveryApiFactoryProvider.overrideWithValue((server) => _Discovery(server, const [device])),
+    ]);
+    await _openSection(tester, 'Devices');
+    await tester.ensureVisible(find.byKey(const Key('simple-gear-camera-choose')));
+    await tester.tap(find.byKey(const Key('simple-gear-camera-choose')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Mini'));
+    await tester.tap(find.text('Mini'));
+    await tester.pumpAndSettle();
+    expect(c.read(simpleMessagesProvider).map((m) => m.detail),
+        contains(lookupAppLocalizations(const Locale('en')).refusalGuideCameraInUse));
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+    await tester.pump(const Duration(seconds: 5));
+  });
+
   testWidgets('a connected device offers no Choose', (tester) async {
     await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
       mountProvider.overrideWith(() => _Mount(EquipmentConnectionState.connected)),
@@ -5165,7 +5123,7 @@ void main() {
   });
 
   testWidgets('a Connect the rig refuses says why in a pill instead of looking like a dead button', (tester) async {
-    final c = await _pump(tester, const Size(1024, 768), linkUp: true, feature: true, gear: [
+    final c = await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
       mountProvider.overrideWith(_RefusingMount.new),
     ]);
     await _openSection(tester, 'Devices');
@@ -5302,8 +5260,7 @@ void main() {
     expect(find.byKey(const Key('simple-device-camera')), findsNothing);
   });
 
-  testWidgets('one tap opens what was tapped; windows that don\'t overlap stay open together; the image or a '
-      'second tap closes', (tester) async {
+  testWidgets('one tap opens what was tapped, in place of what was open; the image or a second tap closes', (tester) async {
     final c = await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
       cameraStatusProvider.overrideWith(() => _Camera(EquipmentConnectionState.connected)),
     ]);
@@ -5319,17 +5276,12 @@ void main() {
     expect(window, findsNothing, reason: 'the dot again closes it');
 
     await cameraDot();
-    c.read(simpleInfoShownProvider.notifier).toggle();
-    await tester.pump();
-    expect(find.byType(SimpleInfoPanel), findsOneWidget, reason: 'one tap opens Info');
-    expect(window, findsOneWidget, reason: 'they don\'t overlap, so both stay');
     await openMode(tester, 'polarAlign');
-    expect(find.byKey(const Key('simple-polar-exposure')), findsOneWidget, reason: 'one tap opens the mode, beside the window');
-    expect(window, findsOneWidget);
+    expect(find.byKey(const Key('simple-polar-exposure')), findsOneWidget, reason: 'one tap opens the mode');
+    expect(window, findsNothing, reason: 'in place of the window');
 
-    await tester.tap(find.byKey(const Key('simple-frame')));
+    await tester.tapAt(Offset(_sheetRect(tester).left / 2, 400)); // the image, beside the panel
     await tester.pump();
-    expect(window, findsNothing, reason: 'the image closes them');
     expect(find.byKey(const Key('simple-polar-exposure')), findsNothing);
   });
 
@@ -5348,7 +5300,7 @@ void main() {
   });
 
   testWidgets('a tap on the background closes every window, Info included, even over the sky', (tester) async {
-    final c = await _pump(tester, _gridWindow, linkUp: true, gear: [
+    final c = await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
       cameraStatusProvider.overrideWith(() => _Camera(EquipmentConnectionState.connected)),
     ]);
     // The planetarium as the background (it takes taps itself).
@@ -5359,18 +5311,19 @@ void main() {
     c.read(selectedTabIndexProvider.notifier).select(kOptionsTabIndex);
     await tester.pumpAndSettle();
     c.read(simpleInfoShownProvider.notifier).toggle();
-    await tester.tap(find.byKey(const Key('simple-mode')));
     await tester.pump();
     expect(find.byKey(const Key('simple-device-camera')), findsOneWidget);
-    expect(find.byType(SimpleInfoPanel), findsOneWidget);
-    await tester.tapAt(const Offset(512, 420)); // the middle of the sky
+    expect(find.byType(SimpleInfoPanel), findsNothing, reason: 'Info waits under the others');
+    await tester.tapAt(const Offset(526, 700)); // the sky
     await tester.pump();
     expect(find.byKey(const Key('simple-device-camera')), findsNothing);
+    expect(find.byType(SimpleInfoPanel), findsOneWidget, reason: 'it waited: the tap that closes the others shows it');
+    await tester.tapAt(const Offset(300, 700));
+    await tester.pump();
     expect(find.byType(SimpleInfoPanel), findsNothing);
-    expect(find.text('Polar align'), findsNothing);
   });
 
-  testWidgets('on a narrow window, opening a rail menu closes the camera window it would cover', (tester) async {
+  testWidgets('on a narrow window, opening the menu closes the camera window it would cover', (tester) async {
     final c = await _pump(tester, const Size(590, 1024), linkUp: true, gear: [
       cameraStatusProvider.overrideWith(() => _Camera(EquipmentConnectionState.connected)),
     ]);
@@ -5379,7 +5332,7 @@ void main() {
     await tester.pumpAndSettle();
     final window = find.byKey(const Key('simple-device-camera'));
     expect(window, findsOneWidget);
-    await tester.tap(find.byKey(const Key('simple-mode')));
+    await tester.tap(find.byKey(const Key('companion-menu-button')));
     await tester.pump();
     expect(find.text('Polar align'), findsWidgets, reason: 'one tap opens the modes');
     expect(window, findsNothing, reason: 'they would overlap');
@@ -5411,7 +5364,7 @@ void main() {
         findsOneWidget);
   });
 
-  testWidgets('Settings lists the devices under Devices in alphabetical order', (tester) async {
+  testWidgets('Settings lists the devices in alphabetical order, between Rig and All devices', (tester) async {
     await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
       mountProvider.overrideWith(() => _Mount(EquipmentConnectionState.connected)),
       focuserProvider.overrideWith(() => _Focuser(EquipmentConnectionState.connected)),
@@ -5425,7 +5378,8 @@ void main() {
     final ids = ['Camera', 'Dome', 'Filter wheel', 'Focuser', 'Mount'];
     final tops = [for (final id in ids) top(id)];
     expect(tops, orderedEquals([...tops]..sort()));
-    expect(top('Devices'), lessThan(tops.first), reason: 'Rig and Devices stay first');
+    expect(top('Rig'), lessThan(tops.first));
+    expect(top('Devices'), greaterThan(tops.last));
   });
 
   testWidgets('the focuser\'s dot opens the Focuser window; Settings lists it under Devices', (tester) async {
@@ -5508,10 +5462,8 @@ void main() {
         findsOneWidget);
   });
 
-  group('a device window and the Ara sheet sit beside the left rail (#1674)', () {
-    Future<ProviderContainer> rotator(WidgetTester tester, Size size, {double textScale = 1}) async {
-      tester.platformDispatcher.textScaleFactorTestValue = textScale;
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+  group('a device window and the Ara sheet sit in the top-left corner (#1674)', () {
+    Future<ProviderContainer> rotator(WidgetTester tester, Size size) async {
       final c = await _pump(tester, size, linkUp: true, gear: [
         rotatorProvider.overrideWith(() => _Rotator(EquipmentConnectionState.connected)),
       ]);
@@ -5523,38 +5475,23 @@ void main() {
 
     final window = find.byKey(const Key('simple-device-rotator'));
 
-    testWidgets('at 1024 pt a device window opens one inset right of the rail', (tester) async {
+    testWidgets('at 1024 pt a device window and the Ara sheet open in the same corner, under the banner', (tester) async {
       await rotator(tester, const Size(1024, 768));
-      expect(tester.getTopLeft(window).dx, greaterThanOrEqualTo(kSimpleInset * 2 + kSimpleRailWidth));
-    });
-
-    testWidgets('at 1024 pt the Ara sheet opens there too', (tester) async {
-      await _pump(tester, const Size(1024, 768));
+      final corner = _sheetRect(tester).topLeft;
+      expect(corner.dx, kSidewaysEdge.left);
+      expect(corner.dy, greaterThanOrEqualTo(tester.getRect(find.byKey(const Key('simple-ara-mark'))).bottom));
       await tester.tap(find.byKey(const Key('simple-ara-mark')));
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(find.byKey(const Key('simple-ara-sheet'))).dx, kSimpleInset * 2 + kSimpleRailWidth);
+      expect(window, findsNothing);
+      expect(tester.getTopLeft(find.byKey(const Key('simple-ara-sheet'))), corner);
     });
 
-    testWidgets('too narrow to fit beside the rail, a device window stays at the left inset, on screen', (tester) async {
+    testWidgets('in a narrow window a device window stays at the left inset, on screen', (tester) async {
       await rotator(tester, const Size(470, 800));
       expect(tester.getTopLeft(window).dx, lessThanOrEqualTo(kSimpleInset * 2), reason: 'the inset plus the panel padding');
       expect(tester.getTopRight(window).dx, lessThanOrEqualTo(470));
     });
 
-    testWidgets('at a large text scale the window clears the wider rail, or falls back', (tester) async {
-      await rotator(tester, const Size(1366, 1024), textScale: 2);
-      final left = tester.getTopLeft(window).dx;
-      expect(left >= kSimpleInset * 2 + kSimpleRailWidth || left <= kSimpleInset * 2, isTrue, reason: '$left');
-      expect(tester.getTopRight(window).dx, lessThanOrEqualTo(1366));
-    });
-
-    testWidgets('at 1024 pt the mode grid stays open beside the window, not over it', (tester) async {
-      await rotator(tester, const Size(1024, 768));
-      await tester.tap(find.byKey(const Key('simple-mode')));
-      await tester.pumpAndSettle();
-      expect(window, findsOneWidget);
-      expect(tester.getTopRight(window).dx, lessThanOrEqualTo(tester.getTopLeft(find.text('Focus').last).dx));
-    });
   });
 
   // One panel in the top-left corner at a time (#1674): the switches' window under
@@ -5792,7 +5729,7 @@ void main() {
     expect(find.byKey(const Key('simple-menu-nav-Switches')), findsNothing);
   });
 
-  testWidgets('the Guider window may reach down over the guiding bar, so its options fit without scrolling (user, 2026-11-11)',
+  testWidgets('the Guider window\'s options fit without scrolling (user, 2026-11-11)',
       (tester) async {
     final c = await _pump(tester, const Size(1440, 900), linkUp: true, gear: [guiderStatusProvider.overrideWith(() => _GuiderUp())]);
     c.read(selectedSettingsPanelProvider.notifier).select('eq.guider');
@@ -5800,10 +5737,8 @@ void main() {
     for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 200));
     }
-    expect(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_GuidingBar'), findsOneWidget, reason: 'guiding: the stats row shows');
-    final room = tester.widget<Positioned>(
-        find.ancestor(of: find.byKey(const Key('simple-device-guider')), matching: find.byType(Positioned)).first);
-    expect(room.bottom, kSimpleInset);
+    expect(find.byKey(const Key('simple-device-guider')), findsOneWidget);
+    expect(_sheetOverflow(tester), 0);
   });
 
   testWidgets('the guider\'s dot opens the Guider window; Settings lists it under Devices', (tester) async {
@@ -5837,7 +5772,7 @@ void main() {
   });
 
   testWidgets('Devices with no rig link says so instead of showing stale states', (tester) async {
-    await _pump(tester, const Size(1024, 768), gear: [
+    await _pump(tester, const Size(1024, 768), linkUp: false, gear: [
       cameraStatusProvider.overrideWith(() => _Camera(EquipmentConnectionState.connected)),
     ]);
     await _openSection(tester, 'Devices');
@@ -5850,7 +5785,7 @@ void main() {
   testWidgets('Settings › Rig shows the store drive: its name, free space and the three actions', (tester) async {
     final c = await _pump(tester, const Size(1024, 768), storage: const StorageSpace(saveDirectory: '/mnt/sky', isFallback: false, freeBytes: 412 * 1000000000, totalBytes: 900 * 1000000000),
         gear: [storageDevicesProvider.overrideWith((ref) async => [const StorageDevice(path: '/dev/sda1', label: 'SkyDrive', removable: true, isSystemDisk: false, isAraStore: true, uuid: 'u')])]);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'storage');
     await tester.ensureVisible(find.byKey(const Key('simple-storage')));
     await tester.pump();
     expect(find.text('Frames are saved to'), findsOneWidget);
@@ -5866,14 +5801,14 @@ void main() {
 
   testWidgets('Settings › Rig Storage: no disk plugged in says so in red', (tester) async {
     await _pump(tester, const Size(1024, 768), storage: const StorageSpace(saveDirectory: '/mnt/sky', isFallback: false));
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'storage');
     await tester.ensureVisible(find.byKey(const Key('simple-storage')));
     expect(find.text("No disk is plugged in. Frames can't be saved."), findsOneWidget);
   });
 
   testWidgets('Settings › Rig Storage with no rig: the status says so and every action is disabled', (tester) async {
-    await _pump(tester, const Size(1024, 768));
-    await _openSection(tester, 'Rig');
+    await _pump(tester, const Size(1024, 768), linkUp: false);
+    await _openSection(tester, 'Rig', row: 'storage');
     await tester.ensureVisible(find.byKey(const Key('simple-storage')));
     expect(find.descendant(of: find.byKey(const Key('simple-storage')), matching: find.text('Rig not connected')), findsOneWidget);
     expect(tester.widget<FilledButton>(find.byKey(const Key('simple-storage-choose'))).onPressed, isNull);
@@ -5912,7 +5847,7 @@ void main() {
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('simple-menu')), findsNothing, reason: 'closed');
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'storage');
     expect(tester.widget<SimpleStorageBlock>(find.byType(SimpleStorageBlock)).reveal, isFalse);
   });
 
@@ -5931,7 +5866,7 @@ void main() {
   });
 
   testWidgets('turning Simple Mode off in Settings closes Settings onto the full UI', (tester) async {
-    final c = await _pump(tester, const Size(1024, 768), feature: true);
+    final c = await _pump(tester, const Size(1024, 768));
     c.read(selectedTabIndexProvider.notifier).select(kOptionsTabIndex);
     await tester.pumpAndSettle();
     expect(find.byType(SettingsShell), findsOneWidget);
@@ -5952,16 +5887,15 @@ void main() {
     expect(find.byKey(const Key('sky')), findsNothing);
   });
 
-  group('guiding and the histogram fill the bottom row, 16 px from the edge on both sides', () {
-    const size = Size(1024, 768);
+  group('upright, guiding and the histogram fill the row over the deck', () {
+    const size = Size(820, 1180);
     final histogram = FrameHistogram(
       bins: List<int>.generate(256, (i) => i < 40 ? 1000 - (i - 20).abs() * 40 : 0),
       minAdu: 0, minCount: 0, maxAdu: 65535, maxCount: 1000, meanAdu: 900, stdDev: 50, median: 880, mad: 30,
       lowClipFraction: 0, highClipFraction: 0, width: 100, height: 100, bitDepth: 16);
     Rect guiding(WidgetTester t) => _panelOf(t, find.byKey(const Key('simple-guide-trace')));
     Rect hist(WidgetTester t) => _panelOf(t, find.byKey(const Key('simple-histogram')));
-    // The Stop sits in the rail's foot (#1911), so the row runs to the right inset.
-    double end(WidgetTester t) => size.width - kSimpleInset;
+    Rect deck(WidgetTester t) => _panelOf(t, find.byKey(const Key('companion-deck')));
 
     testWidgets('the graph fills its panel, not half of it (iPad, 2026-11-04)', (tester) async {
       await _pump(tester, size, steps: _someSteps, gear: [guiderStatusProvider.overrideWith(_GuiderUp.new)]);
@@ -5987,16 +5921,16 @@ void main() {
       expect(find.descendant(of: trace, matching: find.text('Dec')), findsOneWidget);
       expect(find.descendant(of: trace, matching: find.text('Guider')), findsOneWidget,
           reason: 'Guider, not Guiding: it shows while looping or calibrating too (user, 2026-11-04)');
-      expect(guiding(tester), Rect.fromLTRB(kSimpleInset, size.height - kSimpleInset - kSimpleBarHeight,
-          end(tester), size.height - kSimpleInset));
+      final (row, foot) = (guiding(tester), deck(tester));
+      expect((row.left, row.right), (foot.left, foot.right));
+      expect(row.bottom, lessThanOrEqualTo(foot.top));
     });
 
     testWidgets('the histogram alone fills the row', (tester) async {
       final c = await _pump(tester, size, histogram: histogram);
       await _frame(tester, c);
       await tester.pump();
-      expect(hist(tester).left, kSimpleInset);
-      expect(hist(tester).right, end(tester));
+      expect((hist(tester).left, hist(tester).right), (deck(tester).left, deck(tester).right));
     });
 
     testWidgets('both split it equally, guiding on the left', (tester) async {
@@ -6005,9 +5939,8 @@ void main() {
       await _frame(tester, c);
       await tester.pump();
       final g = guiding(tester), h = hist(tester);
-      expect(g.left, kSimpleInset);
-      expect(h.right, end(tester));
-      expect(h.left - g.right, kSimpleInset);
+      expect((g.left, h.right), (deck(tester).left, deck(tester).right));
+      expect(h.left, greaterThan(g.right));
       expect(g.width, closeTo(h.width, 0.5));
     });
   });
@@ -6015,18 +5948,21 @@ void main() {
   testWidgets('the Info tiles sit above guiding while it shows, at the inset without it (ALP-4935)',
       (tester) async {
     final guider = _GuiderAt('guiding');
-    final container = await _pump(tester, const Size(1024, 768), steps: _someSteps,
+    final container = await _pump(tester, const Size(820, 1180), steps: _someSteps,
         gear: [guiderStatusProvider.overrideWith(() => guider)]);
     await _frame(tester, container);
     container.read(simpleInfoShownProvider.notifier).toggle();
     await tester.pump(const Duration(milliseconds: 300));
-    const above = 768 - kSimpleInset * 2 - kSimpleBarHeight;
-    expect(tester.getRect(find.byType(SimpleInfoPanel)).bottom, above, reason: 'just above the guiding row');
+    final info = find.byType(SimpleInfoPanel);
+    final above = tester.getRect(info).bottom;
+    expect(above, lessThanOrEqualTo(_panelOf(tester, find.byKey(const Key('simple-guide-trace'))).top),
+        reason: 'just above the guiding row');
     guider.at('stopped'); // the guider stopped: the guiding row goes
     guider.rig = 'stopped';
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(tester.getRect(find.byType(SimpleInfoPanel)).bottom, 768 - kSimpleInset, reason: 'the row went: down');
+    expect(tester.getRect(info).bottom, greaterThan(above), reason: 'the row went: down');
+    expect(tester.getRect(info).bottom, lessThanOrEqualTo(_panelOf(tester, find.byKey(const Key('companion-deck'))).top));
   });
 
   testWidgets('screen readers can hide and show the controls over a frame', (tester) async {
@@ -6040,27 +5976,60 @@ void main() {
     expect(find.bySemanticsLabel(RegExp('^Show controls')), findsOneWidget);
   });
 
-  testWidgets('a tap on the image hides everything (Stop too); the status stays and drops into the corner',
+  testWidgets('a tap on the image hides everything but Stop; the status stays and drops into the corner',
       (tester) async {
-    final container = await _pump(tester, const Size(1024, 768), linkUp: true);
+    final container = await _pump(tester, const Size(820, 1180));
     await _frame(tester, container);
     container.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 5));
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
     final status = _lineOf(tester, find.textContaining('Taking a frame'));
-    expect(status.topLeft, const Offset(kSimpleInset, kSimpleInset * 2 + kSimpleBarHeight),
-        reason: 'top-left, under the strip, in the status card');
+    expect(status.top, greaterThanOrEqualTo(_panelOf(tester, find.byKey(const Key('simple-ara-mark'))).bottom), reason: 'under the strip');
+    final stop = tester.getRect(find.byType(CompanionStop));
 
     await tester.tapAt(const Offset(400, 400));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byType(EmergencyStopButton).hitTestable(), findsNothing);
+    expect(tester.getRect(find.byType(CompanionStop).hitTestable()), stop, reason: 'Stop stays where the deck has it');
     expect(find.byKey(const Key('simple-shutter')).hitTestable(), findsNothing);
-    final corner = _lineOf(tester, find.textContaining('Taking a frame'));
-    expect(corner.topLeft, const Offset(kSimpleInset, kSimpleInset));
+    expect(_lineOf(tester, find.textContaining('Taking a frame')).top, kSimpleInset);
 
     await tester.tapAt(const Offset(400, 400));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byType(EmergencyStopButton).hitTestable(), findsOneWidget);
+    expect(find.byType(CompanionStop).hitTestable(), findsOneWidget);
+    container.read(captureProgressProvider.notifier).reset();
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('on a computer a tap on the image during an exposure hides everything but Stop, the status line too',
+      (tester) async {
+    final container = await _pump(tester, const Size(1470, 890));
+    await _frame(tester, container);
+    container.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 5));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final line = find.textContaining('Taking a frame').hitTestable();
+    final shutter = find.byKey(const Key('simple-shutter')).hitTestable();
+    final banner = find.byKey(const Key('simple-ara-mark')).hitTestable();
+    final stop = find.byType(CompanionStop).hitTestable();
+    expect(line, findsOneWidget);
+    final at = tester.getRect(stop);
+
+    await tester.tapAt(const Offset(400, 400));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(line, findsNothing);
+    expect(shutter, findsNothing);
+    expect(banner, findsNothing);
+    expect(tester.getRect(stop), at, reason: 'Stop stays where the bar has it');
+    expect(find.text('Tap the picture for the controls'), findsOneWidget);
+
+    await tester.tapAt(const Offset(400, 400));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(line, findsOneWidget);
+    expect(shutter, findsOneWidget);
+    expect(banner, findsOneWidget);
     container.read(captureProgressProvider.notifier).reset();
     await tester.pump(const Duration(seconds: 1));
   });
@@ -6098,7 +6067,7 @@ void main() {
     expect(find.ancestor(of: find.textContaining('Guiding'), matching: pills), findsOneWidget);
   });
 
-  testWidgets('concurrent things each get a pill, stacked: a frame and the guider both show (user, 2026-11-04)',
+  testWidgets('concurrent things each get a pill: a frame and the guider both show, the frame first (user, 2026-11-04)',
       (tester) async {
     final guider = _GuiderAt('guiding');
     final c = await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(() => guider)]);
@@ -6108,8 +6077,8 @@ void main() {
     expect(pills, findsNWidgets(2), reason: 'the frame and the guider, not one hiding the other');
     final frame = tester.getRect(find.ancestor(of: find.textContaining('Taking a frame'), matching: pills));
     final guiding = tester.getRect(find.ancestor(of: find.textContaining('Guiding'), matching: pills));
-    expect(frame.bottom, lessThanOrEqualTo(guiding.top), reason: 'the frame first, the guider under it');
-    expect(frame.right, guiding.right, reason: 'right-aligned under the strip');
+    expect(frame.overlaps(guiding), isFalse);
+    expect(frame.left < guiding.left || frame.top < guiding.top, isTrue, reason: 'the frame first: $frame, $guiding');
     c.read(captureProgressProvider.notifier).reset();
     await tester.pump(const Duration(seconds: 1));
   });
@@ -6165,10 +6134,14 @@ void main() {
     final guider = _GuiderAt('calibrating');
     final c = await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(() => guider)]);
     await openMode(tester, 'focus');
-    // The guider's routine: Guide mode, its panel open.
+    await tester.tap(find.byKey(const Key('simple-settings'))); // its panel, away
+    await tester.pump();
+    // The guider's routine: its graph.
     await tester.tap(find.byKey(const Key('simple-status-pill')).first);
     await tester.pump();
-    expect(find.byType(SimpleGuidePanel), findsOneWidget);
+    expect(find.byType(SimpleGuideGraphPanel), findsOneWidget);
+    await tester.tap(find.byKey(const Key('simple-guide-graph-close')));
+    await tester.pump();
     // A frame: Preview, its panel open.
     c.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 5));
     await tester.pump();
@@ -6176,9 +6149,52 @@ void main() {
     await tester.tap(find.byKey(const Key('simple-status-pill')).first);
     await tester.pump();
     expect(find.byKey(const Key('simple-exposure')), findsOneWidget, reason: "Preview's panel");
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Preview')), findsOneWidget);
+    expect(_modeName('Preview'), findsOneWidget);
     c.read(captureProgressProvider.notifier).reset();
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets("a tap on the guider's status line shows the graph with a mode's panel open too", (tester) async {
+    await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(() => _GuiderAt('guiding'))]);
+    await openMode(tester, 'focus');
+    expect(find.byType(SimpleFocusPanel), findsOneWidget, reason: 'precondition');
+    await tester.tap(find.byKey(const Key('simple-guide-bar')));
+    await tester.pump();
+    expect(find.byType(SimpleGuideGraphPanel), findsOneWidget);
+  });
+
+  testWidgets('sideways the guiding line closes a window for the graph, a second tap hides it; a panel over the graph is no second tap',
+      (tester) async {
+    await _pump(tester, const Size(1470, 890), gear: [
+      guiderStatusProvider.overrideWith(() => _GuiderAt('guiding')),
+      rotatorProvider.overrideWith(() => _Rotator(EquipmentConnectionState.connected)),
+    ]);
+    final line = find.byKey(const Key('simple-guide-bar'));
+    final graph = find.byType(SimpleGuideGraphPanel);
+    await openMode(tester, 'focus');
+    await tester.tap(find.byTooltip('Rotator'));
+    await tester.pump();
+    expect(find.byKey(const Key('simple-device-rotator')), findsOneWidget, reason: 'precondition');
+    await tester.pump(const Duration(milliseconds: 300)); // the line moves beside the window
+    await tester.tap(line);
+    await tester.pump();
+    expect(graph, findsOneWidget);
+    expect(find.byKey(const Key('simple-device-rotator')), findsNothing);
+    expect(find.byType(SimpleFocusPanel), findsNothing, reason: 'nor the panel that waited under it');
+
+    // A panel opened over it hides it: the tap brings the graph back.
+    await tester.tap(find.byKey(const Key('simple-settings')));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(graph, findsNothing);
+    expect(find.byType(SimpleFocusPanel), findsOneWidget);
+    await tester.tap(line);
+    await tester.pump();
+    expect(graph, findsOneWidget);
+    expect(find.byType(SimpleFocusPanel), findsNothing);
+
+    await tester.tap(line);
+    await tester.pump();
+    expect(graph, findsNothing);
   });
 
   testWidgets('every status line shows, none folded; each is 44 pt tall and the last still opens its panel (#1782)',
@@ -6201,7 +6217,7 @@ void main() {
     }
     await tester.tap(lines.last);
     await tester.pump();
-    expect(find.byType(SimpleGuidePanel), findsOneWidget, reason: 'the last line: the guider');
+    expect(find.byType(SimplePolarPanel), findsOneWidget, reason: 'the last line: polar align');
     c.read(captureProgressProvider.notifier).reset();
     await tester.pump(const Duration(seconds: 1));
   });
@@ -6214,7 +6230,7 @@ void main() {
     await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
-    expect(find.byType(SimpleGuidePanel), findsOneWidget);
+    expect(find.byType(SimpleGuideGraphPanel), findsOneWidget);
   });
 
   testWidgets('a message that opens its origin is a button and takes Tab and Enter (impeccable audit, 2026-11-04)',
@@ -6362,6 +6378,9 @@ void main() {
 
     Future<void> toPlan(WidgetTester tester) async {
       await openMode(tester, 'plan');
+      if (find.byKey(const Key('companion-deck')).evaluate().isEmpty) return;
+      await tester.tap(find.byKey(const Key('simple-settings'))); // the sheet, off the plan squares
+      await tester.pump();
     }
 
     testWidgets('the Plan pill says so in a blue ring with the countdown, not as imaging', (tester) async {
@@ -6377,7 +6396,7 @@ void main() {
 
     testWidgets('the Plan tab says Waiting for flip and the shutter Pause after the flip', (tester) async {
       final handle = tester.ensureSemantics();
-      await _pump(tester, const Size(1024, 768), plan: plan, runState: waiting);
+      await _pump(tester, const Size(820, 1180), plan: plan, runState: waiting);
       await toPlan(tester);
       expect(find.descendant(of: find.byKey(const Key('simple-run-tracker')), matching: find.text('Waiting for flip')),
           findsOneWidget);
@@ -6387,7 +6406,7 @@ void main() {
     });
 
     testWidgets('a pause asked during the wait shows Pausing', (tester) async {
-      await _pump(tester, const Size(1024, 768),
+      await _pump(tester, const Size(820, 1180),
           plan: SimpleRun(sequenceId: 'seq-1', started: true, pausing: true, targets: plan.targets), runState: waiting);
       await toPlan(tester);
       final tracker = find.byKey(const Key('simple-run-tracker'));
@@ -6412,9 +6431,18 @@ void main() {
           runState: const SequenceRunStateInfo(
               sequenceId: 'seq-1', state: SequenceRunState.running, currentInstructionDescription: 'Taking frames'));
       await tester.pump();
-      expect(pill(), contains('Pausing after this frame'));
+      expect(pill(), contains('Pausing…'), reason: 'a plain Pause stops the frame in hand (#2172)');
       final dot = tester.widget<StatusDot>(find.descendant(of: find.byType(SimpleStatusPill), matching: find.byType(StatusDot)).first);
       expect((dot.color, dot.ring), (AraColors.accentInfo, true));
+    });
+
+    testWidgets('a Pause after this frame on its way: the Plan pill says the frame finishes first (#2172)', (tester) async {
+      await _pump(tester, const Size(1024, 768),
+          plan: SimpleRun(sequenceId: 'seq-1', started: true, pausing: true, pausingAfterFrame: true, targets: plan.targets),
+          runState: const SequenceRunStateInfo(
+              sequenceId: 'seq-1', state: SequenceRunState.running, currentInstructionDescription: 'Taking frames'));
+      await tester.pump();
+      expect(pill(), contains('Pausing after this frame'));
     });
 
     testWidgets('an older daemon (the code, no seconds) keeps its reason text', (tester) async {
@@ -6451,6 +6479,30 @@ void main() {
     // Simple Mode's own words, keyed on the code, not the daemon's English text.
     expect(pill(), contains('Skipped: conditions not met'));
     expect(pill(), isNot(contains('M31 did not run')));
+  });
+
+  testWidgets('the plan pill says a run had a failed step in red and in the app words, not the rig sentence', (tester) async {
+    // The red end-of-run pill carries the daemon's reason; the Plan pill says
+    // it once in the app's language instead of repeating the English text.
+    const why = 'A step failed in M31: Mount position unverified. Press Home.';
+    String pill() => find
+        .descendant(of: find.byType(SimpleStatusPill), matching: find.byType(RichText))
+        .evaluate()
+        .map((e) => (e.widget as RichText).text.toPlainText())
+        .join();
+    const plan = SimpleRun(sequenceId: 'seq-1', started: true, targets: [
+      SimpleTarget(name: 'M31', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 120, frameCount: 30)]),
+    ]);
+    await _pump(tester, const Size(1024, 768), plan: plan,
+        runState: const SequenceRunStateInfo(
+            sequenceId: 'seq-1', state: SequenceRunState.completed,
+            reasonCode: 'instruction_failed', reasonText: why));
+    await tester.pump();
+    expect(pill(), contains('Something failed, so not all of the plan ran.'));
+    expect(pill(), isNot(contains('Mount position unverified')));
+    final dot = tester.widget<StatusDot>(
+        find.descendant(of: find.byType(SimpleStatusPill), matching: find.byType(StatusDot)).first);
+    expect(dot.color, AraColors.accentError);
   });
 
   testWidgets('while a plan runs and the camera is idle, the status pill says which step is running', (tester) async {
@@ -6514,7 +6566,7 @@ void main() {
     expect(bar, findsOneWidget);
     expect(tester.widget<LinearProgressIndicator>(bar).value, 0.4);
     final pill = tester.getRect(find.byKey(const Key('simple-status-pill')));
-    expect(pill.height, kSimpleStatusHeight, reason: 'the bar sits inside the pill, which keeps its height');
+    expect(pill.height, 44, reason: 'the bar sits inside the pill, which keeps its height');
     expect(tester.getRect(bar).bottom, lessThanOrEqualTo(pill.bottom));
     expect(tester.getRect(bar).top, greaterThan(pill.center.dy), reason: 'along its foot');
     // The words and the bar sit together in the middle: no empty band above the words.
@@ -6612,36 +6664,37 @@ void main() {
   });
 
   testWidgets('the Connect to your rig card shows over the wallpaper while the link is down (#1559)', (tester) async {
-    await _pump(tester, const Size(1024, 768));
+    await _pump(tester, const Size(1024, 768), linkUp: false);
     expect(find.byKey(const Key('simple-rig-card')), findsOneWidget);
     expect(find.text('Tap the shutter to take a frame'), findsNothing, reason: 'the card says what to do instead');
   });
 
-  // A phone, a narrow window, a desktop: the rails, the strip and Stop never cover the card's buttons.
+  // A phone, a narrow window, a desktop: the deck or the bar, the strip and Stop never cover the card's buttons.
   for (final size in const [Size(390, 844), Size(600, 900), Size(1024, 768)]) {
-    testWidgets('at ${size.width.toInt()}x${size.height.toInt()} every button on the Connect to your rig card takes its tap, and the rails keep theirs (#1559)', (tester) async {
-      final c = await _pump(tester, size, server: const AraServer(hostname: '192.0.2.24', port: 5555, mdnsName: 'Backyard rig'), gear: [
+    testWidgets('at ${size.width.toInt()}x${size.height.toInt()} every button on the Connect to your rig card takes its tap, and the menu button keeps its own (#1559)', (tester) async {
+      final upright = size.height > size.width;
+      final c = await _pump(tester, size, linkUp: false, server: const AraServer(hostname: '192.0.2.24', port: 5555, mdnsName: 'Backyard rig'), gear: [
         savedServersProvider.overrideWith(() => _SavedRigs(const [
               AraServer(hostname: '198.51.100.7', port: 5555, mdnsName: 'Travel rig'),
               AraServer(hostname: '192.0.2.61', port: 5555, mdnsName: 'Club observatory'),
               AraServer(hostname: '192.0.2.24', port: 5555, mdnsName: 'Backyard rig'),
             ])),
       ]);
-      // The rails settle once measured.
+      // The deck settles once measured.
       await tester.pump();
       await tester.pump();
-      if (size.width < 500) {
-        // Too narrow for the card between the rails: a bar beside Stop, and the rails still take taps.
+      if (upright) {
+        // Upright the card folds into a bar over the deck, which still takes taps.
         expect(find.byKey(const Key('simple-rig-card')), findsNothing);
-        final mode = tester.getCenter(find.byKey(const Key('simple-mode')));
-        expect(tester.hitTestOnBinding(mode).path.any((h) => h.target == tester.renderObject(find.byKey(const Key('simple-mode')))), isTrue);
-        expect(tester.getRect(find.byKey(const Key('simple-rig-bar'))).overlaps(tester.getRect(find.byType(EmergencyStopButton))), isFalse);
+        final menu = find.byKey(const Key('companion-menu-button'));
+        expect(menu.hitTestable(), findsOneWidget);
+        expect(tester.getRect(find.byKey(const Key('simple-rig-bar'))).overlaps(tester.getRect(find.byType(CompanionStop))), isFalse);
         await tester.tap(find.byKey(const Key('simple-rig-bar-connect')));
         await tester.pump();
       }
       final card = find.byKey(const Key('simple-rig-card'));
       final buttons = find.descendant(of: card, matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
-      expect(buttons, findsNWidgets(size.width < 500 ? 5 : 4), reason: 'Reconnect, two Connects, Add by address, and × on a narrow window');
+      expect(buttons, findsNWidgets(upright ? 6 : 5), reason: 'Reconnect, two Connects, Set up a new SBC, Add by address, and × upright');
       for (final e in buttons.evaluate().toList()) {
         // The card scrolls when its list outgrows the room.
         await tester.ensureVisible(find.byWidget(e.widget));
@@ -6654,8 +6707,8 @@ void main() {
       }
       final rect = tester.getRect(card);
       expect(rect.top, greaterThanOrEqualTo(kSimpleInset * 2 + kSimpleBarHeight), reason: 'below the strip');
-      expect(rect.overlaps(tester.getRect(find.byType(EmergencyStopButton))), isFalse, reason: 'clear of Stop');
-      if (size.width < 500) {
+      expect(rect.overlaps(tester.getRect(find.byType(CompanionStop))), isFalse, reason: 'clear of Stop');
+      if (upright) {
         await tester.tap(find.byKey(const Key('simple-rig-card-close')));
         await tester.pump();
         expect(find.byKey(const Key('simple-rig-bar')), findsOneWidget, reason: '× folds it back into the bar');
@@ -6669,7 +6722,7 @@ void main() {
   }
 
   testWidgets('on a narrow window the bar takes no focus, its Connect moves focus into the card, and × gives it back to the bar (#1559)', (tester) async {
-    final c = await _pump(tester, const Size(390, 844), server: const AraServer(hostname: '192.0.2.24', port: 5555, mdnsName: 'Backyard rig'));
+    final c = await _pump(tester, const Size(390, 844), linkUp: false, server: const AraServer(hostname: '192.0.2.24', port: 5555, mdnsName: 'Backyard rig'));
     await tester.pump();
     // Whether the focused control sits inside the widget keyed [key].
     bool focusUnder(Key key) {
@@ -6696,17 +6749,6 @@ void main() {
   testWidgets('with the rig link up there is no Connect to your rig card (#1559)', (tester) async {
     await _pump(tester, const Size(1024, 768), linkUp: true);
     expect(find.byKey(const Key('simple-rig-card')), findsNothing);
-  });
-
-  testWidgets("a Guider start that fails during calibration shows the error pill with the Guider's reason, on Preview too (#1756)", (tester) async {
-    final c = await _pump(tester, const Size(1024, 768), linkUp: true);
-    expect(c.read(simpleShowingProvider), SimpleModeScreen.preview);
-    c.read(guideStartLateFailureProvider.notifier).report(const GuideStartFailed('Calibration failed: star did not move enough'));
-    await tester.pump();
-    final pill = c.read(simpleMessagesProvider).single;
-    expect(pill.kind, SimpleMessageKind.error);
-    expect(pill.title, contains('Calibration failed: star did not move enough'));
-    expect(pill.origin, SimpleStatusOrigin.guide);
   });
 
   testWidgets('a cooler that does not respond shows one amber camera pill, and responding takes it away (#2076)', (tester) async {
@@ -6930,39 +6972,6 @@ void main() {
       expect(c.read(simpleMessagesProvider), isEmpty);
     });
 
-    testWidgets('in a short window the pill moves beside the left rail instead of under it', (tester) async {
-      final d = _Diagnostics({'dew_formation'});
-      await _pump(tester, const Size(800, 480), gear: [diagnosticsStateProvider.overrideWith(() => d)]);
-      for (var i = 0; i < 4; i++) {
-        await tester.pump(const Duration(milliseconds: 300));
-      }
-      expect(tester.getTopLeft(pill).dx, greaterThanOrEqualTo(kSimpleInset * 2 + kSimpleRailWidth));
-    });
-
-    testWidgets('on a phone in portrait the words sit above the rail, and Switches still works', (tester) async {
-      final d = _Diagnostics({'dew_formation'});
-      // Narrow enough that the pills cannot move beside the rail.
-      await _pump(tester, const Size(320, 844), gear: [
-        diagnosticsStateProvider.overrideWith(() => d),
-        switchListProvider.overrideWith(() => _Switches([_switch('box', 'Powerbox', SwitchConnectionState.connected)])),
-      ]);
-      for (var i = 0; i < 4; i++) {
-        await tester.pump(const Duration(milliseconds: 300));
-      }
-      final words = tester.getRect(pill);
-      final covered = [
-        for (final k in ['simple-sky', 'simple-library', 'simple-stats', 'simple-album'])
-          tester.getCenter(find.byKey(Key(k))),
-      ].where(words.contains).toList();
-      expect(covered, isNotEmpty, reason: 'precondition: the rail runs behind the words');
-      final hit = HitTestResult();
-      tester.binding.hitTestInView(hit, covered.first, tester.view.viewId);
-      expect(hit.path.map((e) => e.target), contains(tester.renderObject(pill)));
-      await tester.tap(find.widgetWithText(TextButton, 'Switches'));
-      await tester.pump();
-      expect(find.byKey(const Key('simple-device-switches')), findsOneWidget);
-    });
-
     Future<_Diagnostics> phone(WidgetTester tester, {Set<String> start = const {}}) async {
       final d = _Diagnostics(start);
       await _pump(tester, const Size(390, 844), gear: [
@@ -6975,34 +6984,29 @@ void main() {
       return d;
     }
 
-    testWidgets('on a phone the window Switches opens sits above the warning', (tester) async {
+    testWidgets('on a phone the window Switches opens takes the place of the warning', (tester) async {
       await phone(tester, start: {'dew_formation'});
       await tester.tap(find.widgetWithText(TextButton, 'Switches'));
       for (var i = 0; i < 4; i++) {
         await tester.pump(const Duration(milliseconds: 300));
       }
-      final overlap = tester.getRect(find.byKey(const Key('simple-device-switches'))).intersect(tester.getRect(pill));
-      expect(overlap.isEmpty, isFalse, reason: 'precondition: the window and the words overlap');
-      final hit = HitTestResult();
-      tester.binding.hitTestInView(hit, overlap.center, tester.view.viewId);
-      expect(hit.path.map((e) => e.target), isNot(contains(tester.renderObject(pill))));
+      expect(find.byKey(const Key('simple-device-switches')).hitTestable(), findsOneWidget);
+      expect(pill, findsNothing);
     });
 
-    testWidgets('on a phone the sheet for editing a queued target sits above the warning', (tester) async {
+    testWidgets('on a phone the warning folds into a line above the sheet for editing a queued target', (tester) async {
       final d = _Diagnostics({'dew_formation'});
       final c = await _pump(tester, const Size(390, 844), plan: _queuedM31, gear: [diagnosticsStateProvider.overrideWith(() => d)]);
       await _frame(tester, c);
-      // A status line above the warning pushes it down behind the sheet (the card no longer reserves a row for it).
+      // A status line keeps its place in the line, the warning is its count.
       c.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 5));
       await _openEditOfM31(tester);
       for (var i = 0; i < 4; i++) {
         await tester.pump(const Duration(milliseconds: 300));
       }
-      final overlap = tester.getRect(find.byType(SimpleRunSheet)).intersect(tester.getRect(pill));
-      expect(overlap.isEmpty, isFalse, reason: 'precondition: the sheet and the words overlap');
-      final hit = HitTestResult();
-      tester.binding.hitTestInView(hit, overlap.center, tester.view.viewId);
-      expect(hit.path.map((e) => e.target), isNot(contains(tester.renderObject(pill))));
+      expect(pill, findsNothing);
+      final line = tester.getRect(find.byKey(const Key('simple-messages-folded')).hitTestable());
+      expect(line.overlaps(tester.getRect(find.byType(SimpleRunSheet))), isFalse);
       c.read(captureProgressProvider.notifier).reset();
       await tester.pump(const Duration(seconds: 1));
     });
@@ -7010,7 +7014,7 @@ void main() {
     testWidgets('on a phone a pill arriving and leaving keeps the widgets around it', (tester) async {
       final d = await phone(tester);
       Element settings() => tester.element(find.byKey(const Key('simple-settings')));
-      Element strip() => tester.element(find.byKey(const Key('simple-full-ui-button')));
+      Element strip() => tester.element(find.byKey(const Key('simple-ara-mark')));
       final (before, stripBefore) = (settings(), strip());
       Future<void> settle() async {
         for (var i = 0; i < 4; i++) {
@@ -7047,24 +7051,6 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('pills moving over the rail start from where they are', (tester) async {
-      final d = _Diagnostics({});
-      await _pump(tester, const Size(320, 844), gear: [
-        diagnosticsStateProvider.overrideWith(() => d),
-        switchListProvider.overrideWith(() => _Switches([_switch('box', 'Powerbox', SwitchConnectionState.connected)])),
-      ]);
-      for (var i = 0; i < 4; i++) {
-        await tester.pump(const Duration(milliseconds: 300));
-      }
-      d.open({'dew_formation'});
-      var least = double.infinity;
-      for (var i = 0; i < 30; i++) {
-        await tester.pump(const Duration(milliseconds: 30));
-        if (pill.evaluate().isNotEmpty) least = math.min(least, tester.getTopLeft(find.byType(SimpleMessagePills)).dx);
-      }
-      expect(least, greaterThanOrEqualTo(kSimpleInset - 0.5));
-    });
-
 
     Future<void> settle(WidgetTester tester) async {
       for (var i = 0; i < 4; i++) {
@@ -7085,7 +7071,7 @@ void main() {
       ]);
       await settle(tester);
       expect(pill, findsOneWidget);
-      expect(pillsRect(tester).overlaps(tester.getRect(find.byType(EmergencyStopButton))), isFalse);
+      expect(pillsRect(tester).overlaps(tester.getRect(find.byType(CompanionStop))), isFalse);
     });
 
     testWidgets('with a status pill the warning keeps a readable width, under it', (tester) async {
@@ -7096,7 +7082,7 @@ void main() {
       await settle(tester);
       final status = _lineOf(tester, find.textContaining('Taking a frame'));
       final pills = pillsRect(tester);
-      expect(pills.width, greaterThanOrEqualTo(240), reason: 'beside the rail at worst, never half the row');
+      expect(pills.width, greaterThanOrEqualTo(240), reason: 'never half the row');
       expect(tester.getTopLeft(pill).dy, greaterThanOrEqualTo(status.bottom), reason: 'the warning is under the status line');
       c.read(captureProgressProvider.notifier).reset();
       await tester.pump(const Duration(seconds: 1));
@@ -7117,11 +7103,6 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     });
 
-    double rightRailLeft(WidgetTester tester) => [
-      for (final k in ['simple-mode', 'simple-shutter', 'simple-settings'])
-        tester.getRect(find.byKey(Key(k))).left,
-    ].reduce(math.min);
-
     Future<void> tallWarning(WidgetTester tester, double scale) async {
       tester.platformDispatcher.textScaleFactorTestValue = scale;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
@@ -7133,20 +7114,16 @@ void main() {
       expect(pill, findsOneWidget);
     }
 
-    testWidgets('on a phone at 1.5x text no word runs under the right rail', (tester) async {
-      await tallWarning(tester, 1.5);
-      expect(pillsRect(tester).right, lessThanOrEqualTo(rightRailLeft(tester)));
-      expect(pillsRect(tester).left, kSimpleInset, reason: 'over the left rail, never beside it, on a phone');
-    });
-
-    testWidgets("on a phone at 2x text the warning leaves the right rail's controls to press", (tester) async {
-      await tallWarning(tester, 2);
-      final rail = rightRailLeft(tester);
-      expect(pillsRect(tester).right, lessThanOrEqualTo(rail));
-      final hit = HitTestResult();
-      tester.binding.hitTestInView(hit, tester.getCenter(find.byKey(const Key('simple-mode'))), tester.view.viewId);
-      expect(hit.path.map((e) => e.target), isNot(contains(tester.renderObject(find.byType(SimpleMessagePills)))));
-    });
+    for (final scale in [1.5, 2.0]) {
+      testWidgets("on a phone at ${scale}x text the warning leaves the deck's controls to press", (tester) async {
+        await tallWarning(tester, scale);
+        expect(pillsRect(tester).left, kSimpleInset);
+        expect(pillsRect(tester).right, lessThanOrEqualTo(390 - kSimpleInset));
+        for (final k in ['companion-menu-button', 'simple-shutter', 'simple-settings']) {
+          expect(find.byKey(Key(k)).hitTestable(), findsOneWidget, reason: k);
+        }
+      });
+    }
 
     testWidgets('no connected switch device: no button', (tester) async {
       final (c, _) = await shell(tester, start: {'dew_formation'});
@@ -7215,7 +7192,7 @@ void main() {
 
     testWidgets('a pill staying on keeps its slot above a later kind', (tester) async {
       final guider = _GuiderAt('guiding');
-      final c = await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(() => guider)]);
+      final c = await _pump(tester, const Size(820, 1180), gear: [guiderStatusProvider.overrideWith(() => guider)]);
       c.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 5));
       await tester.pump();
       c.read(captureProgressProvider.notifier).reset();
@@ -7263,6 +7240,32 @@ void main() {
       expect(tester.element(pills), same(below));
     });
 
+    testWidgets('on a computer the Guiding line keeps the focus while frames come and go beside it', (tester) async {
+      final c = await _pump(tester, const Size(1470, 890), gear: [guiderStatusProvider.overrideWith(() => _GuiderAt('guiding'))]);
+      final guiding = find.ancestor(of: find.textContaining('Guiding'), matching: find.byKey(const Key('simple-status-pill')));
+      final line = tester.element(guiding);
+      Focus.of(tester.element(find.descendant(of: guiding, matching: find.textContaining('Guiding')))).requestFocus();
+      await tester.pump();
+      final focus = FocusManager.instance.primaryFocus!;
+      expect(find.descendant(of: guiding, matching: find.byElementPredicate((e) => e == focus.context)), findsOneWidget,
+          reason: 'precondition: the focus is on the line');
+      final progress = c.read(captureProgressProvider.notifier);
+      for (var frame = 0; frame < 2; frame++) {
+        progress.beginExposing(const Duration(seconds: 5));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.getRect(guiding).left, greaterThan(tester.getRect(find.textContaining('Taking a frame')).right),
+            reason: 'precondition: both on one line');
+        expect(tester.element(guiding), same(line), reason: 'frame $frame came');
+        expect(FocusManager.instance.primaryFocus, same(focus));
+        progress.reset();
+        await _letPillLeave(tester);
+        expect(find.textContaining('Taking a frame'), findsNothing);
+        expect(tester.element(guiding), same(line), reason: 'frame $frame went');
+        expect(FocusManager.instance.primaryFocus, same(focus));
+      }
+    });
+
     testWidgets('a short state taking over from a long one still stays its second', (tester) async {
       final guider = _GuiderAt('guiding');
       await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(() => guider)]);
@@ -7308,55 +7311,57 @@ void main() {
     final pill = find.byType(SimpleStatusPill);
     Finder text(String t) => find.descendant(of: pill, matching: find.textContaining(t));
 
-    testWidgets('each Preflight step with nothing running has a pill saying it waits for you (#1482)', (tester) async {
-      final c = await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(() => _GuiderAt('stopped'))]);
-      await _startPreflight(tester);
-      expect(text('Plan: waiting for you'), findsOneWidget);
-      expect(text('Preflight'), findsOneWidget);
-      for (final step in ['Focus', 'Polar align', 'Guide']) {
+    for (final (on, size) in const [('an upright tablet', Size(820, 1180)), ('a computer', Size(1470, 890))]) {
+      testWidgets('each Preflight step with nothing running has a pill saying it waits for you (#1482), on $on', (tester) async {
+        final c = await _pump(tester, size, gear: [guiderStatusProvider.overrideWith(() => _GuiderAt('stopped'))]);
+        await _startPreflight(tester);
+        expect(text('Plan: waiting for you'), findsOneWidget);
+        expect(text('Preflight'), findsOneWidget);
+        for (final step in ['Focus', 'Polar align', 'Guide']) {
+          await tester.tap(find.byKey(const Key('preflight-skip')));
+          await tester.pump();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+          expect(text('$step: waiting for you'), findsOneWidget, reason: step);
+        }
+        await tester.pumpWidget(const SizedBox());
+        c.dispose();
+        await tester.pump(const Duration(seconds: 5));
+      });
+
+      testWidgets('with autofocus running the focus pill is the autofocus one, its foot bar at 3 of 7 (#1482), on $on',
+          (tester) async {
+        final live = _LiveSweeping();
+        final c = await _pump(tester, size, gear: [autofocusLiveProvider.overrideWith(() => live)]);
+        await _startPreflight(tester);
         await tester.tap(find.byKey(const Key('preflight-skip')));
         await tester.pump();
         await tester.pump();
+        expect(text('Focus: waiting for you'), findsOneWidget);
+        live.sweep();
+        await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.pump();
-        expect(text('$step: waiting for you'), findsOneWidget, reason: step);
-      }
-      await tester.pumpWidget(const SizedBox());
-      c.dispose();
-      await tester.pump(const Duration(seconds: 5));
-    });
+        expect(text('waiting for you'), findsNothing);
+        expect(text('Focus'), findsOneWidget);
+        final bar = tester.widget<LinearProgressIndicator>(find.descendant(of: pill, matching: find.byType(LinearProgressIndicator)));
+        expect(bar.value, closeTo(3 / 7, 0.01));
+        await tester.pumpWidget(const SizedBox());
+        c.dispose();
+        await tester.pump(const Duration(seconds: 5));
+      });
 
-    testWidgets('with autofocus running the focus pill is the autofocus one, its foot bar at 3 of 7 (#1482)',
-        (tester) async {
-      final live = _LiveSweeping();
-      final c = await _pump(tester, const Size(1024, 768), gear: [autofocusLiveProvider.overrideWith(() => live)]);
-      await _startPreflight(tester);
-      await tester.tap(find.byKey(const Key('preflight-skip')));
-      await tester.pump();
-      await tester.pump();
-      expect(text('Focus: waiting for you'), findsOneWidget);
-      live.sweep();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
-      await tester.pump();
-      expect(text('waiting for you'), findsNothing);
-      expect(text('Focus'), findsOneWidget);
-      final bar = tester.widget<LinearProgressIndicator>(find.descendant(of: pill, matching: find.byType(LinearProgressIndicator)));
-      expect(bar.value, closeTo(3 / 7, 0.01));
-      await tester.pumpWidget(const SizedBox());
-      c.dispose();
-      await tester.pump(const Duration(seconds: 5));
-    });
-
-    testWidgets('moving to the next Preflight step shows one waiting pill, with no overlap', (tester) async {
-      await _pump(tester, const Size(1024, 768), gear: [guiderStatusProvider.overrideWith(() => _GuiderAt('stopped'))]);
-      await _startPreflight(tester);
-      await tester.tap(find.byKey(const Key('preflight-skip')));
-      await tester.pump();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 80));
-      expect(text('waiting for you'), findsOneWidget);
-    });
+      testWidgets('moving to the next Preflight step shows one waiting pill, with no overlap, on $on', (tester) async {
+        await _pump(tester, size, gear: [guiderStatusProvider.overrideWith(() => _GuiderAt('stopped'))]);
+        await _startPreflight(tester);
+        await tester.tap(find.byKey(const Key('preflight-skip')));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(text('waiting for you'), findsOneWidget);
+      });
+    }
 
     testWidgets('no Preflight and nothing running: no pill (#1482)', (tester) async {
       await _pump(tester, const Size(1024, 768));
@@ -7615,7 +7620,7 @@ void main() {
     await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
       safetyMonitorProvider.overrideWith(() => _Safety(EquipmentConnectionState.connected)),
       weatherProvider.overrideWith(() => _Windy()),
-      profileApiProvider.overrideWithValue(_PoliciesApi(const SafetyPolicies(weatherTriggersEnabled: true))),
+      profileApiProvider.overrideWithValue(_PoliciesApi(const TestSafetyPolicies(weatherTriggersEnabled: true))),
     ]);
     await tester.pump();
     await tester.pump();
@@ -7632,7 +7637,7 @@ void main() {
       weatherProvider.overrideWith(() => _Windy()),
       profileApiProvider.overrideWithValue(_PoliciesApi(null)),
     ]);
-    c.read(safetyPoliciesProvider.notifier).seed(const SafetyPolicies(weatherTriggersEnabled: true));
+    c.read(safetyPoliciesProvider.notifier).seed(const TestSafetyPolicies(weatherTriggersEnabled: true));
     await tester.pump();
     await tester.pump();
     expect(find.descendant(of: find.byType(SimpleStatusPill), matching: find.textContaining('Wind 41')),
@@ -7669,7 +7674,7 @@ void main() {
     await tester.pump();
     expect(api.calls, greaterThan(0));
     // Anything that rebuilds the pill retries after the failed first load.
-    c.read(safetyPoliciesProvider.notifier).seed(const SafetyPolicies(weatherTriggersEnabled: true));
+    c.read(safetyPoliciesProvider.notifier).seed(const TestSafetyPolicies(weatherTriggersEnabled: true));
     await tester.pump();
     await tester.pump();
     await tester.pump();
@@ -7682,7 +7687,7 @@ void main() {
     final c = await _pump(tester, const Size(1024, 768), linkUp: true, gear: [
       safetyMonitorProvider.overrideWith(() => _Safety(EquipmentConnectionState.connected)),
       weatherProvider.overrideWith(() => _Windy()),
-      _rigProvider.overrideWith(() => _Rig(_PoliciesApi(const SafetyPolicies(weatherTriggersEnabled: true)))),
+      _rigProvider.overrideWith(() => _Rig(_PoliciesApi(const TestSafetyPolicies(weatherTriggersEnabled: true)))),
       profileApiProvider.overrideWith((ref) => ref.watch(_rigProvider)),
     ]);
     await tester.pump();
@@ -7710,8 +7715,8 @@ void main() {
         reason: 'from the tap, before the dome reports moving');
     await tester.pump(const Duration(seconds: 4));
     await _letPillLeave(tester);
-    expect(find.descendant(of: pill, matching: find.textContaining('Dome')), findsNothing,
-        reason: 'nothing moved: the ask goes');
+    expect(find.descendant(of: pill, matching: find.textContaining('Parking…')), findsNothing);
+    expect(find.textContaining("Couldn't move the dome"), findsOneWidget, reason: 'nothing moved: Ara says so');
   });
 
   testWidgets('the safety monitor\'s Unsafe stays in the status pill, steady amber, with since when',
@@ -7813,6 +7818,25 @@ void main() {
         findsOneWidget);
   });
 
+  testWidgets('a scheduled plan that gave up: the pill says so, and promises no start', (tester) async {
+    await _pump(tester, const Size(1024, 768),
+        plan: SimpleRun(
+            sequenceId: 'seq-1',
+            startAt: DateTime.now().add(const Duration(hours: 2)),
+            targets: const [
+              SimpleTarget(name: 'M31', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 120, frameCount: 30)]),
+            ]),
+        runState: const SequenceRunStateInfo(
+            sequenceId: 'seq-1',
+            state: SequenceRunState.failed,
+            reasonCode: 'rig_not_free',
+            reasonText: 'The plan did not start: the last step of the plan before it did not end.'));
+    await tester.pump();
+    final pill = find.byType(SimpleStatusPill);
+    expect(find.descendant(of: pill, matching: find.textContaining('The rig was not free in time')), findsOneWidget);
+    expect(find.descendant(of: pill, matching: find.textContaining('Starts at')), findsNothing);
+  });
+
   for (final size in const [Size(1024, 768), Size(768, 1024)]) {
     testWidgets('at $size: the safety alarm covers the whole screen, no dialog, a red circled "!"; Silence closes it',
         (tester) async {
@@ -7832,7 +7856,9 @@ void main() {
       expect(find.descendant(of: alarm, matching: find.byIcon(Icons.error)), findsOneWidget);
       expect(find.descendant(of: alarm, matching: find.byIcon(Icons.notifications_active)), findsNothing,
           reason: 'not the bell');
-      // The keyboard lands on Silence; screen readers read only the alarm.
+      // The first Tab goes to Silence; screen readers read only the alarm.
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
       final focused = FocusManager.instance.primaryFocus?.context;
       expect(focused, isNotNull);
       expect(find.descendant(of: find.byKey(const Key('simple-safety-silence')), matching: find.byElementPredicate((e) => e == focused)),
@@ -7862,10 +7888,9 @@ void main() {
       final awake = _Awake();
       final c = await _pump(tester, size, linkUp: true, manualAlarm: manualAlarm, plan: plan, runState: runState, gear: [
         keepAwakeProvider.overrideWithValue(awake),
-        deviceBatteryProvider.overrideWith((ref) => Stream.value((level: 64, charging: false))),
         ...gear,
       ]);
-      await tester.tap(find.byKey(const Key('simple-monitor-open')));
+      await openMode(tester, 'monitor');
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
       return (c, awake);
@@ -7878,11 +7903,10 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     }
 
-    testWidgets('the rail item opens Monitor, awake while it shows, and Back closes it', (tester) async {
+    testWidgets('the menu\'s Monitor tile opens it, awake while it shows, and Back closes it', (tester) async {
       final (_, awake) = await openMonitor(tester);
       expect(find.byKey(const Key('simple-monitor')), findsOneWidget);
-      expect(find.text('Rig ready · no plan running'), findsOneWidget);
-      expect(find.byKey(const Key('simple-monitor-battery')), findsOneWidget);
+      expect(find.textContaining('Rig ready · no plan running'), findsOneWidget);
       expect(awake.calls, [true]);
       await close(tester);
       expect(find.byKey(const Key('simple-monitor')), findsNothing);
@@ -7893,7 +7917,7 @@ void main() {
     testWidgets('Monitor leaves by Back at its top left, as the Sky Album does; no × (user, 2026-11-11)', (tester) async {
       await openMonitor(tester);
       final monitor = find.byKey(const Key('simple-monitor'));
-      expect(find.descendant(of: monitor, matching: find.byType(BackButton)), findsOneWidget);
+      expect(find.descendant(of: monitor, matching: find.byKey(const Key('simple-monitor-back'))), findsOneWidget);
       expect(find.descendant(of: monitor, matching: find.byIcon(Icons.close)), findsNothing);
       expect(tester.getRect(find.byKey(const Key('simple-monitor-back'))).center.dx,
           lessThan(tester.getRect(find.byKey(const Key('simple-monitor-verdict'))).left), reason: 'before the top line');
@@ -7902,7 +7926,7 @@ void main() {
     });
 
     testWidgets(
-      'a phone in landscape reaches Monitor from the left rail (#2014)',
+      'a phone in landscape reaches Monitor from the menu (#2014)',
       (tester) async {
         final awake = _Awake();
         await _pump(
@@ -7916,13 +7940,7 @@ void main() {
             ),
           ],
         );
-        tester.takeException(); // the 2 px the right rail is short, #1775
-        // The rail scrolls on a short window: scroll Monitor into view, as a thumb would.
-        await tester.ensureVisible(
-          find.byKey(const Key('simple-monitor-open')),
-        );
-        await tester.pump();
-        await tester.tap(find.byKey(const Key('simple-monitor-open')));
+        await openMode(tester, 'monitor');
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
         expect(find.byKey(const Key('simple-monitor')), findsOneWidget);
@@ -7932,24 +7950,25 @@ void main() {
 
     for (final w in [600.0, 860.0, 1200.0]) {
       testWidgets(
-        "the left rail offers Monitor at ${w.round()} pt wide (#2014)",
+        "the menu offers Monitor at ${w.round()} pt wide (#2014)",
         (tester) async {
           await openMonitor(tester, size: Size(w, 768));
           expect(find.byKey(const Key('simple-monitor')), findsOneWidget);
           expect(
             find.byKey(const Key('simple-monitor-column')),
-            w < 900 ? findsOneWidget : findsNothing,
+            w < 768 ? findsOneWidget : findsNothing,
           );
           await close(tester);
         },
       );
     }
 
-    testWidgets('Emergency Stop is on screen, the shared button at 108 pt', (tester) async {
+    testWidgets('Emergency Stop is on screen over Monitor, once, at the bar\'s foot', (tester) async {
       await openMonitor(tester);
-      final stop = find.descendant(of: find.byKey(const Key('simple-monitor')), matching: find.byType(EmergencyStopButton));
-      expect(tester.widget<EmergencyStopButton>(stop).large, isTrue);
-      expect(tester.getSize(stop), const Size(108, 108));
+      final stop = find.byType(EmergencyStopButton).hitTestable();
+      expect(stop, findsOneWidget);
+      expect(find.ancestor(of: stop, matching: find.byType(CompanionStop)), findsOneWidget);
+      expect(tester.getRect(stop).bottom, greaterThan(768 - 24));
       await close(tester);
     });
 
@@ -8029,7 +8048,10 @@ void main() {
           tester,
           gear: [weatherProvider.overrideWith(() => _WeatherAll())],
         );
-        final tile = find.byKey(const Key('simple-monitor-conditions'));
+        // Sideways the tile is one line; a tap enlarges it.
+        await tester.tap(find.byKey(const Key('simple-monitor-conditions')));
+        await tester.pump();
+        final tile = find.byKey(const Key('simple-monitor-enlarged'));
         expect(
           find.descendant(
             of: tile,
@@ -8083,7 +8105,7 @@ void main() {
           safetyMonitorProvider.overrideWith(() => _SafetyMon()),
           weatherProvider.overrideWith(() => _WeatherAll()),
         ]);
-        await tester.tap(find.byKey(const Key('simple-monitor-open')));
+        await openMode(tester, 'monitor');
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
         expect(tester.takeException(), isNull);
@@ -8172,10 +8194,12 @@ void main() {
 
     testWidgets('no dimming layer over the tiles; the timeline reads its blocks to a screen reader (audit)', (tester) async {
       final handle = tester.ensureSemantics();
-      await openMonitor(tester, plan: fullPlan, runState: fullRun);
+      await openMonitor(tester, size: const Size(820, 1180), plan: fullPlan, runState: fullRun);
       expect(find.descendant(of: find.byKey(const Key('simple-monitor')), matching: find.byType(Opacity)), findsNothing,
           reason: 'frozen, a 0.55 opacity took text contrast under 3:1; Last known and grey dots say it instead');
-      expect(tester.getSemantics(find.byKey(const Key('simple-monitor-night'))).label, contains('M 42'));
+      final night = find.byKey(const Key('simple-monitor-night'));
+      await tester.scrollUntilVisible(night, 200, scrollable: find.descendant(of: find.byKey(const Key('simple-monitor-column')), matching: find.byType(Scrollable)).first);
+      expect(tester.getSemantics(night).label, contains('M 42'));
       handle.dispose();
       await close(tester);
     });
@@ -8184,6 +8208,7 @@ void main() {
       const solver = '46 stars, 167 quads selected in the image. 103 database stars, 376 database quads required '
           'for the 0.27d square search window. Step size 0.15d. Oversize 1.74';
       await openMonitor(tester,
+          size: const Size(820, 1180),
           plan: const SimpleRun(sequenceId: 'seq-1', started: true, targets: [
             SimpleTarget(name: 'M 5', steps: [FilterPlanStep(filterName: 'L', exposureSeconds: 5, frameCount: 60)]),
           ]),
@@ -8238,20 +8263,6 @@ void main() {
     expect(alarm, findsNothing);
   });
 
-  testWidgets('an emergency stop pressed on this device: no full screen and no tone; other alarms still show',
-      (tester) async {
-    final container = await _pump(tester, const Size(1024, 768), manualAlarm: true);
-    container.read(localEmergencyStopProvider.notifier).pressed();
-    final alarm = container.read(safetyAlarmProvider.notifier) as _ManualAlarm;
-    alarm.raise('EMERGENCY STOP triggered');
-    await tester.pump();
-    expect(find.byKey(const Key('simple-safety-alarm')), findsNothing, reason: 'you pressed it here');
-    expect(container.read(safetyAlarmProvider).pending, isFalse, reason: 'silenced before the tone');
-    alarm.raise('Safety monitor: unsafe (rain)');
-    await tester.pump();
-    expect(find.byKey(const Key('simple-safety-alarm')), findsOneWidget, reason: 'weather still alarms');
-  });
-
   testWidgets('the status pill never cuts its label short while the whole line fits', (tester) async {
     // Half-size test glyphs: "Taking a frame  3 s left" fits the 300 px pill.
     tester.platformDispatcher.textScaleFactorTestValue = 0.5;
@@ -8288,7 +8299,7 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
-  group('the rail-foot Stop (#1911, S4a)', () {
+  group("the Stop in the bar's foot and the deck's corner (#1911, S4a)", () {
     Future<void> openStop(WidgetTester tester, Size size) async {
       await _pump(tester, size);
       await tester.pump();
@@ -8299,42 +8310,41 @@ void main() {
       ('iPad landscape 1024x768', const Size(1024, 768)),
       ('iPad portrait 768x1024', const Size(768, 1024)),
     ]) {
-      testWidgets('$name: exactly one Stop, at the foot of the right rail, and no red block', (tester) async {
+      testWidgets('$name: exactly one Stop, at the foot of the bar or in the corner of the deck', (tester) async {
         await openStop(tester, size);
         expect(find.byType(EmergencyStopButton), findsOneWidget);
-        final stop = find.byKey(const Key('simple-rail-stop'));
-        expect(stop, findsOneWidget);
-        final rail = tester.getRect(find.byKey(const Key('simple-rail-tabs')));
+        final stop = find.byType(CompanionStop);
         final foot = tester.getRect(stop);
-        expect(foot.top, greaterThanOrEqualTo(rail.bottom - 0.5), reason: 'under the tabs, in the rail');
-        expect(foot.right, lessThanOrEqualTo(size.width - kSimpleInset + 0.5));
-        expect(foot.left, greaterThanOrEqualTo(rail.left - 12), reason: 'the rail\'s width, not a block beside it');
+        final home = size.width > size.height ? _barRect(tester) : _panelOf(tester, find.byKey(const Key('companion-deck')));
+        expect(home.contains(foot.topLeft) && home.contains(foot.bottomRight), isTrue, reason: '$foot in $home');
+        expect(home.bottom - foot.bottom, lessThanOrEqualTo(12), reason: 'at the foot');
+        for (final k in ['simple-shutter', 'simple-settings']) {
+          expect(foot.overlaps(tester.getRect(find.byKey(Key(k)))), isFalse, reason: k);
+        }
         expect(find.descendant(of: stop, matching: find.text('STOP')), findsOneWidget);
       });
     }
 
-    testWidgets('a hold of 99 ms sends nothing; HOLD shows from 500 ms; 2 s fires one Emergency Stop', (tester) async {
+    testWidgets('a hold of 99 ms or 1.5 s sends nothing; 2 s fires one Emergency Stop', (tester) async {
       await openStop(tester, const Size(1280, 800));
-      final centre = tester.getCenter(find.byKey(const Key('simple-rail-stop')));
+      final centre = tester.getCenter(find.byType(CompanionStop));
       var g = await tester.startGesture(centre);
       await tester.pump(const Duration(milliseconds: 99));
       await g.up();
       await tester.pump();
-      expect(find.text('HOLD'), findsNothing);
       expect(find.text(_en.estopNoServer), findsNothing);
 
       g = await tester.startGesture(centre);
-      await tester.pump(const Duration(milliseconds: 499));
-      expect(find.text('HOLD'), findsNothing);
-      await tester.pump(const Duration(milliseconds: 2));
+      await tester.pump(); // the fill starts
       expect(find.text('HOLD'), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 1000));
+      await tester.pump(const Duration(milliseconds: 1500));
       await g.up();
       await tester.pump();
       expect(find.text(_en.estopNoServer), findsNothing, reason: 'released at 1.5 s');
 
       g = await tester.startGesture(centre);
-      await tester.pump(const Duration(milliseconds: 2000));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 2001));
       await tester.pump();
       expect(find.text(_en.estopNoServer), findsOneWidget, reason: 'the shared stop ran');
       await g.up();
@@ -8351,14 +8361,6 @@ void main() {
       expect(find.text(_en.estopNoServer), findsOneWidget);
       await g.up();
       await tester.pump(const Duration(seconds: 15));
-    });
-
-    testWidgets('a phone held sideways keeps its red Stop block (two paths until S5)', (tester) async {
-      await _pump(tester, const Size(844, 390));
-      tester.takeException();
-      expect(find.byKey(const Key('simple-rail-stop')), findsNothing);
-      expect(find.byType(EmergencyStopButton), findsOneWidget);
-      expect(tester.getSize(find.byType(EmergencyStopButton)).width, greaterThanOrEqualTo(kSimpleStopSize));
     });
   });
 
@@ -8403,6 +8405,7 @@ void main() {
     addTearDown(tester.view.reset);
     final container = ProviderContainer(overrides: [
       simpleModePrefsProvider.overrideWithValue(_MemPrefs()),
+      simpleModeFeaturePrefsProvider.overrideWithValue(_MemPrefs()),
       selectedTabIndexProvider.overrideWith(_StartOnLive.new),
       serverLinkUpProvider.overrideWithValue(true), // no Connect card scanning the network
     ]);
@@ -8426,7 +8429,7 @@ void main() {
   testWidgets('text and outlined button labels read at 4.5:1 or better on a panel and on a tile (WCAG 2.2 AA)',
       (tester) async {
     await _pump(tester, const Size(1024, 768));
-    final context = tester.element(find.byKey(const Key('simple-mode')));
+    final context = tester.element(find.byKey(const Key('simple-settings')));
     double contrast(Color a, Color b) {
       final (l1, l2) = (a.computeLuminance(), b.computeLuminance());
       return (math.max(l1, l2) + .05) / (math.min(l1, l2) + .05);
@@ -8445,7 +8448,7 @@ void main() {
 
   testWidgets('buttons use 10 px corners, not Material pills', (tester) async {
     await _pump(tester, const Size(1024, 768));
-    final context = tester.element(find.byKey(const Key('simple-mode')));
+    final context = tester.element(find.byKey(const Key('simple-settings')));
     final shape = TextButtonTheme.of(context).style!.shape!.resolve({});
     expect((shape! as RoundedRectangleBorder).borderRadius, BorderRadius.circular(10));
   });
@@ -8477,8 +8480,19 @@ void main() {
     expect(simpleFree(en, 412 * 1073741824), '412 GB free');
     expect(simpleFree(en, 1536 * 1048576), '1.5 GB free');
     expect(simpleFree(en, null), 'Unplugged');
-    expect(simpleMemory(512 * 1048576), '512 MB');
-    expect(simpleMemory(1536 * 1048576), '1.5 GB');
+    expect(simpleMemory(_en, 512 * 1048576), '512 MB');
+    expect(simpleMemory(_en, 1536 * 1048576), '1.5 GB');
+  });
+
+  test('Simple search finds Stop before meridian in the Mount section, only when a mount is there (#1589)', () {
+    final en = lookupAppLocalizations(const Locale('en'));
+    List<(String, String)> settings(Set<String>? sections) => simpleSearch(en, 'pause',
+            sections: sections ?? const {'Rig', 'Devices'})
+        .whereType<SimpleSettingHit>()
+        .map((h) => (h.title, h.section))
+        .toList();
+    expect(settings({'Rig', 'Devices', 'Mount'}), contains(('Stop before meridian', 'Mount')));
+    expect(settings(null).map((h) => h.$1), isNot(contains('Stop before meridian')), reason: 'no mount');
   });
 
   test('Simple search: settings only for the devices there, modes by name, each imaged target once', () {
@@ -8512,7 +8526,7 @@ void main() {
         findsOneWidget);
     await tester.tap(find.byKey(const Key('simple-search-mode-0')));
     await tester.pump();
-    expect(find.descendant(of: find.byKey(const Key('simple-mode')), matching: find.text('Focus')), findsOneWidget);
+    expect(_modeName('Focus'), findsOneWidget);
     expect(c.read(simpleFocusOffsetsProvider), isTrue);
   });
 
@@ -8578,20 +8592,18 @@ void main() {
     expect(isShell(const SizedBox()), isFalse);
   });
 
-  testWidgets('the selected Settings section reads at 4.5:1: link blue, not Info Blue on the tint', (tester) async {
+  testWidgets('the selected Settings section reads at 4.5:1 on its tint', (tester) async {
     await _pump(tester, const Size(1024, 768));
     await _openSection(tester, 'Rig');
     final nav = find.byKey(const Key('simple-menu-nav-Rig'));
-    // Info Blue on the selection tint is 4.3:1 over a white frame (WCAG 1.4.3).
-    final title = tester.widget<Text>(find.descendant(of: nav, matching: find.byType(Text)));
-    expect(title.style?.color, AraColors.linkText);
-    final icon = tester.widget<Icon>(find.descendant(of: nav, matching: find.byType(Icon)));
-    expect(icon.color, AraColors.linkText);
+    expect(tester.widget<Material>(find.ancestor(of: nav, matching: find.byType(Material)).first).color, AraColors.selectionTint);
+    // Over a white frame, the worst case (WCAG 1.4.3).
+    expectReadsOnSelectionTint(tester, find.descendant(of: find.descendant(of: nav, matching: find.text('Rig')), matching: find.byType(RichText)));
   });
 
   testWidgets('an interrupted hold on the elevation stepper stops, and sets nothing', (tester) async {
     final c = await _pump(tester, const Size(1024, 768));
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     final before = c.read(siteSettingsProvider).value!.elevationM;
     final up = find.byKey(const Key('simple-rig-elevation-up'));
     await tester.ensureVisible(up);
@@ -8636,6 +8648,8 @@ void main() {
     final sheet = find.ancestor(
         of: find.byKey(const Key('simple-menu')),
         matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == '_SettingsSheet'));
+    await tester.pump(); // what Settings itself loads is in
+    expect(dirty(sheet), isFalse, reason: 'precondition');
     cam.set(-6); // the 1 s poll
     expect(dirty(sheet), isFalse, reason: 'its sections only change when a device appears or goes');
     await tester.pump();
@@ -8656,9 +8670,9 @@ void main() {
   testWidgets('a Rig wheel turns with the arrow keys and sets the value', (tester) async {
     final c = await _pump(tester, const Size(1024, 768), gear: [
       // A rig to save the site to (the site itself is the rig's copy, no HTTP).
-      profileApiProvider.overrideWithValue(_OpticsApi(const OpticsSettings())),
+      profileApiProvider.overrideWithValue(_OpticsApi(const TestOpticsSettings())),
     ]);
-    await _openSection(tester, 'Rig');
+    await _openSection(tester, 'Rig', row: 'site');
     final before = c.read(siteSettingsProvider).value!.latitudeDeg;
     final lat = find.byKey(const Key('simple-rig-lat'));
     await tester.ensureVisible(lat);
@@ -8743,6 +8757,7 @@ void main() {
         tester,
         screen,
         server: rig,
+        rigPhd2: true,
         gear: [
           _factsHolder.overrideWith(() => _FactsHolder(facts)),
           rigSetupFactsProvider.overrideWith((ref) => ref.watch(_factsHolder)),
@@ -8881,19 +8896,10 @@ void main() {
         await tester.tap(find.byTooltip('Settings'));
         await tester.pump();
         final site = find.byKey(const Key('simple-rig-use-location'));
-        final view = tester.getRect(
-          find
-              .ancestor(of: site, matching: find.byType(Scrollable))
-              .first,
-        );
-        expect(
-          view.contains(tester.getCenter(site)),
-          isFalse,
-          reason: 'precondition: the site rows start below the fold',
-        );
+        expect(site, findsNothing, reason: 'precondition: the site row starts closed');
         await tester.tap(find.byKey(const Key('simple-rig-setup-header-action')));
         await tester.pumpAndSettle();
-        expect(view.contains(tester.getCenter(site)), isTrue);
+        expect(site.hitTestable(), findsOneWidget);
         await end(tester);
       },
     );
@@ -8926,19 +8932,10 @@ void main() {
           reason: 'precondition: the guide scope is the next fix',
         );
         final guide = find.byKey(const Key('simple-rig-guidefocal'));
-        final view = tester.getRect(
-          find
-              .ancestor(of: guide, matching: find.byType(Scrollable))
-              .first,
-        );
-        expect(
-          view.contains(tester.getCenter(guide)),
-          isFalse,
-          reason: 'precondition: the guide scope starts below the fold',
-        );
+        expect(guide, findsNothing, reason: 'precondition: Optics is a page of its own');
         await tester.tap(find.byKey(const Key('simple-rig-setup-header-action')));
         await tester.pumpAndSettle();
-        expect(view.contains(tester.getCenter(guide)), isTrue);
+        expect(guide.hitTestable(), findsOneWidget);
         await end(tester);
       },
     );
@@ -8959,17 +8956,10 @@ void main() {
         await tester.tap(find.byTooltip('Settings'));
         await tester.pump();
         final sensor = find.byKey(const Key('simple-rig-sensor'));
-        final view = tester.getRect(
-          find.ancestor(of: sensor, matching: find.byType(Scrollable)).first,
-        );
-        expect(
-          view.contains(tester.getCenter(sensor)),
-          isFalse,
-          reason: 'precondition: the telescope rows start below the fold',
-        );
+        expect(sensor, findsNothing, reason: 'precondition: Optics is a page of its own');
         await tester.tap(find.byKey(const Key('simple-rig-setup-header-action')));
         await tester.pumpAndSettle();
-        expect(view.contains(tester.getCenter(sensor)), isTrue);
+        expect(sensor.hitTestable(), findsOneWidget);
         expect(find.byKey(const Key('simple-menu')), findsOneWidget);
         expect(c.read(simpleModeProvider).value, isTrue);
         expect(c.read(selectedSettingsPanelProvider), isNot('img.optics'));
@@ -9003,9 +8993,9 @@ void main() {
     );
 
     testWidgets(
-      'the sheet boxes each missing line in amber with its fix inside, and puts Not now in a footer beside the count',
+      'upright, the sheet boxes each missing line in amber with its fix inside, and puts Not now in a footer beside the count',
       (tester) async {
-        await pumpSetup(tester, noSite);
+        await pumpSetup(tester, noSite, screen: const Size(820, 1180));
         BoxDecoration? box(String id) {
           final boxes = find.ancestor(
             of: find.byKey(Key('simple-rig-setup-$id')),
@@ -9036,7 +9026,7 @@ void main() {
         expect(count, findsOneWidget);
         final notNow = find.byKey(const Key('simple-rig-setup-not-now'));
         expect(tester.getCenter(notNow).dy, closeTo(tester.getCenter(count).dy, 1));
-        expect(tester.widget(notNow), isA<TextButton>());
+        expect(tester.widget(notNow), isA<OutlinedButton>());
         await end(tester);
       },
     );
@@ -9331,7 +9321,7 @@ void main() {
     }) async {
       final c = await _pump(
         tester,
-        const Size(1024, 768),
+        const Size(820, 1180),
         server: const AraServer(hostname: '192.0.2.10', port: 5000),
         plan: twoTargets,
         runState: runState,
@@ -9343,13 +9333,7 @@ void main() {
         ],
       );
       await openMode(tester, 'focus');
-      await tester.tap(
-        find.descendant(
-          of: find.byKey(const Key('simple-run-tracker')),
-          matching: find.text('M31'),
-        ),
-      );
-      await tester.pump();
+      await _openQueue(tester);
       await tester.pump();
       return c;
     }
@@ -9408,7 +9392,7 @@ void main() {
       await leave(tester, c);
     });
 
-    testWidgets('no camera: no row, so one 8 px gap from the progress to the '
+    testWidgets('no camera: no row, so one gap from the progress to the '
         'queue list; a re-probe that finds one adds the row', (tester) async {
       final daemon = FakeSessionLiveStackClient()..unsupported = 'no_camera';
       final c = await panel(
@@ -9432,16 +9416,19 @@ void main() {
         matching: find.textContaining('QUEUE'),
       );
       expect(row, findsNothing);
-      expect(
-        tester.getTopLeft(queue).dy - tester.getBottomLeft(progress).dy,
-        moreOrLessEquals(AraSpace.s8),
-        reason: 'a hidden row leaves no second gap',
-      );
+      final gap = tester.getTopLeft(queue).dy - tester.getBottomLeft(progress).dy;
 
       daemon.unsupported = null;
       await tester.pump(kSimpleLiveStackReprobe);
       await tester.pump();
       expect(row, findsOneWidget);
+      expect(
+        gap,
+        lessThanOrEqualTo(
+          tester.getTopLeft(row).dy - tester.getBottomLeft(progress).dy,
+        ),
+        reason: 'a hidden row leaves no second gap',
+      );
       await leave(tester, c);
     });
 

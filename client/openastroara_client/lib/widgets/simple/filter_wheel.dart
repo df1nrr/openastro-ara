@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../models/filter_wheel_status.dart';
 import '../../theme/ara_colors.dart';
@@ -62,6 +62,10 @@ String _filterKey(String name) {
 /// Luminance passes all visible light, so its cell is a spectrum rather than
 /// a white disc that would be the brightest thing on screen at night.
 bool filterSpectrum(String name) => _filterKey(name) == 'l';
+
+/// The large [SimpleFilterWheel]'s height for its size: the mark stands over
+/// the rim.
+const kLargeFilterWheelHeight = 1 + 10 / 260;
 
 /// What a cell's ring says.
 enum FilterCellRing { none, here, moving, asked, swap }

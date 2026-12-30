@@ -18,6 +18,7 @@ using NUnit.Framework;
 using OpenAstroAra.Equipment.Equipment.MyGuider.PHD2;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Profile;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
 using OpenAstroAra.TestHarness.Guider;
@@ -133,7 +134,7 @@ namespace OpenAstroAra.Test {
                 NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>(), ws: ws);
             await svc.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None)
                 .ConfigureAwait(false);
-            Assert.That(await WaitUntilAsync(() => svc.GetInfo().PixelScale > 0).ConfigureAwait(false), Is.True,
+            Assert.That(await WaitUntilAsync(() => svc.ConnectedGuiderOrNull()?.PixelScale > 0).ConfigureAwait(false), Is.True,
                 "precondition: the guider's pixel scale was read on connect");
 
             await fake.BroadcastAsync(PhdEvents.GuideStep(0.4, -0.2)).ConfigureAwait(false);
@@ -165,7 +166,7 @@ namespace OpenAstroAra.Test {
                 NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>());
             await svc.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None)
                 .ConfigureAwait(false);
-            Assert.That(await WaitUntilAsync(() => svc.GetInfo().PixelScale > 0).ConfigureAwait(false), Is.True,
+            Assert.That(await WaitUntilAsync(() => svc.ConnectedGuiderOrNull()?.PixelScale > 0).ConfigureAwait(false), Is.True,
                 "precondition: the guider connected");
             return (fake, svc);
         }
@@ -175,13 +176,13 @@ namespace OpenAstroAra.Test {
             var (fake, svc) = await ConnectedServiceAsync().ConfigureAwait(false);
             await using var _ = fake;
             using var __ = svc;
-            Assert.That(svc.GetInfo().Guiding, Is.False, "stopped is not guiding");
+            Assert.That(svc.GetStatus().Guiding, Is.False, "stopped is not guiding");
 
             await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
-            Assert.That(await WaitUntilAsync(() => svc.GetInfo().Guiding).ConfigureAwait(false), Is.True, "a flip must stop and resume this session");
+            Assert.That(await WaitUntilAsync(() => svc.GetStatus().Guiding == true).ConfigureAwait(false), Is.True, "a flip must stop and resume this session");
 
             await fake.BroadcastAsync(PhdEvents.AppState("Looping")).ConfigureAwait(false);
-            Assert.That(await WaitUntilAsync(() => !svc.GetInfo().Guiding).ConfigureAwait(false), Is.True, "looping is not a guiding session");
+            Assert.That(await WaitUntilAsync(() => svc.GetStatus().Guiding == false).ConfigureAwait(false), Is.True, "looping is not a guiding session");
         }
 
         [Test]
@@ -496,7 +497,7 @@ namespace OpenAstroAra.Test {
             svc.UsePaResidualTracker(new PaResidualTracker(targetSeconds: 30, minSeconds: 10, progressEverySeconds: 10));
             await svc.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None)
                 .ConfigureAwait(false);
-            Assert.That(await WaitUntilAsync(() => svc.GetInfo().PixelScale > 0).ConfigureAwait(false), Is.True,
+            Assert.That(await WaitUntilAsync(() => svc.ConnectedGuiderOrNull()?.PixelScale > 0).ConfigureAwait(false), Is.True,
                 "precondition: the guider's pixel scale was read on connect");
             return rig;
         }
@@ -558,6 +559,56 @@ namespace OpenAstroAra.Test {
             var status = await rig.Svc.GetAsync(CancellationToken.None).ConfigureAwait(false);
             Assert.That(status!.Runtime.PaResidual?.Status, Is.EqualTo("done"), "a reconnecting client reads it from GET");
             Assert.That(rig.Fake.ReceivedMethods, Does.Contain("get_calibration_data"));
+        }
+
+        // #2072 — a settle's recovery: the star pulled onto the lock position, every Dec pulse South.
+        private static async Task SettleRecoveryAsync(PaRig rig, int firstFrame, int frames) {
+            for (var frame = firstFrame; frame < firstFrame + frames; frame++) {
+                await rig.Fake.BroadcastAsync(PhdEvents.GuideStep(0, 4.0, frame: frame, decDurationMs: 2000, decDirection: "South"))
+                    .ConfigureAwait(false);
+            }
+        }
+
+        private static async Task AssertMeasuredTheCleanDriftOnlyAsync(PaRig rig) {
+            Assert.That(await WaitUntilAsync(() => rig.Statuses.Contains("done")).ConfigureAwait(false), Is.True,
+                "the run's residual was published");
+            var done = rig.Events.Single(e => e.GetProperty("status").GetString() == "done");
+            Assert.That(done.GetProperty("drift_arcsec_per_min").GetDouble(), Is.EqualTo(4.5).Within(1e-6),
+                "the settle's one-sided Dec pulses are not drift");
+        }
+
+        [Test]
+        public async Task A_start_settle_recovery_through_the_guider_is_left_out_of_the_pa_residual() {
+            // #2072 — PHD2 order for a guide with settle: StartGuiding, SettleBegin, then the settle's frames, SettleDone.
+            await using var rig = await StartPaRigAsync().ConfigureAwait(false);
+
+            await rig.Fake.BroadcastAsync(PhdEvents.StartGuiding()).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.SettleBegin()).ConfigureAwait(false);
+            await SettleRecoveryAsync(rig, firstFrame: 1, frames: 10).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.SettleDone()).ConfigureAwait(false);
+            await rig.GuideAsync(firstFrame: 11, frames: 20).ConfigureAwait(false);
+
+            await AssertMeasuredTheCleanDriftOnlyAsync(rig).ConfigureAwait(false);
+        }
+
+        [Test]
+        public async Task The_rig_order_guiding_restart_then_dither_measures_only_the_settled_frames() {
+            // Rig night 2026-11-22: a re-center slew stopped guiding; the Dither restarted it (its settle), then dithered.
+            await using var rig = await StartPaRigAsync().ConfigureAwait(false);
+
+            await rig.Fake.BroadcastAsync(PhdEvents.GuidingStopped()).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.StartGuiding()).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.SettleBegin()).ConfigureAwait(false);
+            await SettleRecoveryAsync(rig, firstFrame: 1, frames: 10).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.SettleDone()).ConfigureAwait(false);
+            await rig.GuideAsync(firstFrame: 11, frames: 8).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.GuidingDithered(2.5, -1.0)).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.SettleBegin()).ConfigureAwait(false);
+            await SettleRecoveryAsync(rig, firstFrame: 19, frames: 5).ConfigureAwait(false);
+            await rig.Fake.BroadcastAsync(PhdEvents.SettleDone()).ConfigureAwait(false);
+            await rig.GuideAsync(firstFrame: 24, frames: 20).ConfigureAwait(false);
+
+            await AssertMeasuredTheCleanDriftOnlyAsync(rig).ConfigureAwait(false);
         }
 
         [Test]
@@ -981,7 +1032,8 @@ namespace OpenAstroAra.Test {
 
             // RMS accumulates from GuideStep events.
             for (var i = 0; i < 5; i++) {
-                await fake.BroadcastAsync(PhdEvents.GuideStep(raDistanceRaw: 0.4, decDistanceRaw: -0.4)).ConfigureAwait(false);
+                var sign = i % 2 == 0 ? 1 : -1; // RMS around the mean: a swing, not a steady offset
+                await fake.BroadcastAsync(PhdEvents.GuideStep(raDistanceRaw: sign * 0.4, decDistanceRaw: -sign * 0.4)).ConfigureAwait(false);
             }
             Assert.That(await PollAsync(svc, d => d.Runtime?.RmsTotal is > 0).ConfigureAwait(false), Is.Not.Null,
                 "GuideStep events did not accumulate into a non-zero RMS");
@@ -1140,6 +1192,8 @@ namespace OpenAstroAra.Test {
                 NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>(), ws.Object);
             await svc.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None)
                 .ConfigureAwait(false);
+            Assert.That(await PollAsync(svc, d => d.State == EquipmentConnectionState.Connected).ConfigureAwait(false), Is.Not.Null,
+                "the service never reached Connected against the fake guider"); // the gain goes out a moment before that
             Assert.That(await WaitUntilAsync(() => !gains.IsEmpty).ConfigureAwait(false), Is.True,
                 "precondition: the connect pushed the gain");
             gains.Clear();
@@ -1315,6 +1369,40 @@ namespace OpenAstroAra.Test {
             Assert.That(events, Does.Contain("guider.profile_pushed"));
             Assert.That(events, Does.Contain("guider.dark_library.invalidated"),
                 "a camera-changing push with an existing dark library must emit the invalidation");
+        }
+
+        [Test]
+        public async Task Ara_tunes_guiding_keeps_the_guide_exposure_when_no_guide_darks_match_the_new_one() {
+            await using var fake = FakeGuider.Start();
+            fake.SetOnConnectEvents(PhdEvents.Version(subver: "openastroara-fake"), PhdEvents.AppState("Guiding"));
+            fake.OnRpc("get_connected", JsonValue.Create(true));
+            var profiles = new HeadlessProfileService();
+            profiles.ActiveProfile.GuiderSettings.GuideExposureMs = 1000;
+            using var svc = new GuiderService(profiles, NewRecovery(),
+                NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>(), Mock.Of<IWsBroadcaster>());
+            var asked = new List<(int Binning, int ExposureMs)>();
+            var allow = false;
+            svc.GuideSwitchAllowed = (binning, exposureMs, _) => {
+                asked.Add((binning, exposureMs));
+                return Task.FromResult(allow);
+            };
+            await svc.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None)
+                .ConfigureAwait(false);
+            Assert.That(await PollAsync(svc, d => d.State == EquipmentConnectionState.Connected).ConfigureAwait(false), Is.Not.Null);
+            IGuidingTuningRig rig = svc;
+            var before = fake.ReceivedMethods.Count;
+
+            var refused = await rig.ApplyAsync(new GuidingTuningValues(0.7, 0.7, 2000), CancellationToken.None).ConfigureAwait(false);
+            var sentRefused = fake.ReceivedMethods.Skip(before).ToList();
+            await rig.ApplyAsync(new GuidingTuningValues(0.6, 0.7, 1000), CancellationToken.None).ConfigureAwait(false);
+            var beforeAllowed = fake.ReceivedMethods.Count;
+            allow = true;
+            await rig.ApplyAsync(new GuidingTuningValues(0.7, 0.7, 2000), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.That(refused, Is.False, "no matching darks: the exposure stays");
+            Assert.That(sentRefused, Has.None.Matches<string>(m => m is "set_exposure" or "set_algo_param"), "nothing is changed in the guider");
+            Assert.That(asked, Is.EqualTo(new[] { (1, 2000), (1, 2000) }), "only an exposure change asks the darks");
+            Assert.That(fake.ReceivedMethods.Skip(beforeAllowed), Does.Contain("set_exposure"), "matching darks: the exposure moves");
         }
 
         [Test]
@@ -1543,11 +1631,11 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
-        public async Task A_camera_drop_publishes_one_fault_stays_connected_and_the_reconnect_recovers_that_fault() {
+        public async Task A_camera_drop_publishes_one_fault_stays_connected_and_its_guide_frames_recover_that_fault() {
             // §42.2 (openastro-guider #57) + #1191 + #1241: EquipmentDisconnected publishes one
             // equipment_disconnected fault and the session stays Connected; a repeat drop while it is open adds
-            // nothing; EquipmentReconnected reports Recovered for THAT fault (the hub resolves its row);
-            // a drop after the recovery is a new fault with its own row.
+            // nothing; #2169 — EquipmentReconnected is only a hint, and the first guide step after it reports
+            // Recovered for THAT fault (the hub resolves its row); a drop after the recovery is a new fault with its own row.
             var (fake, svc, sink) = await ConnectWithSinkAsync().ConfigureAwait(false);
             await using var _ = fake;
             using var __ = svc;
@@ -1566,8 +1654,9 @@ namespace OpenAstroAra.Test {
 
             await fake.BroadcastAsync(PhdEvents.EquipmentDisconnected()).ConfigureAwait(false);
             await fake.BroadcastAsync(PhdEvents.EquipmentReconnected()).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.GuideStep(0.1, 0.1)).ConfigureAwait(false);
             Assert.That(await PollUntilAsync(() => sink.RecoveredCount() == 1).ConfigureAwait(false), Is.True,
-                "the camera reconnect never reported Recovered");
+                "the guide frames after the camera reconnect never reported Recovered");
             lock (sink.Published) {
                 Assert.That(sink.Published, Has.Count.EqualTo(1), "a repeat drop while the first fault is open adds no second fault");
                 Assert.That(sink.Recovered[0], Is.SameAs(first), "Recovered names the fault the drop published (natural key)");
@@ -1575,6 +1664,7 @@ namespace OpenAstroAra.Test {
 
             await fake.BroadcastAsync(PhdEvents.EquipmentDisconnected()).ConfigureAwait(false);
             await fake.BroadcastAsync(PhdEvents.EquipmentReconnected()).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.GuideStep(0.1, 0.1)).ConfigureAwait(false);
             Assert.That(await PollUntilAsync(() => sink.RecoveredCount() == 2).ConfigureAwait(false), Is.True);
             lock (sink.Published) {
                 Assert.That(sink.Published, Has.Count.EqualTo(2), "#1241: a drop after the recovery is a new fault with its own row");
@@ -1743,6 +1833,25 @@ namespace OpenAstroAra.Test {
             Assert.That(await PollAsync(svc, d => d.State == EquipmentConnectionState.Connected).ConfigureAwait(false),
                 Is.Not.Null, "the guider never reached Connected against the fake");
             return svc;
+        }
+
+        [Test]
+        public async Task A_guider_profile_that_turns_out_to_exist_is_selected() {
+            // The guider's list came back without it, so Ara asks to create it and the guider refuses.
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake); // selected: Rig A
+            var selected = new System.Collections.Concurrent.ConcurrentQueue<string?>();
+            fake.OnRawRpc("create_profile", id => RpcError(id, -32602, "profile name already exists"));
+            fake.OnRpc("set_profile_by_name", req => {
+                selected.Enqueue(req["params"]?["name"]?.GetValue<string>());
+                return JsonValue.Create(0);
+            });
+
+            using var svc = await ConnectedAgainstAsync(fake, "Rig B").ConfigureAwait(false);
+
+            Assert.That(await WaitUntilAsync(() => !selected.IsEmpty).ConfigureAwait(false), Is.True,
+                "the guider stayed on another profile, and the settings would be pushed into it");
+            Assert.That(selected.First(), Is.EqualTo("Rig B"));
         }
 
         [Test]
@@ -2338,6 +2447,59 @@ namespace OpenAstroAra.Test {
             Assert.That(refused.GetProperty("error").GetString(), Is.EqualTo("refused"), "not the stale 'lost the star'");
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task A_dither_asked_while_a_guide_start_still_settles_goes_out_once_that_is_over(bool stoppedMeanwhile) {
+            using var turn = await NotifierTurn.TakeAsync().ConfigureAwait(false); // Notifier.Use is process-global
+            // #1871 — a dither by the API right after a guide start: the guider refuses it while the start's request is
+            // open. That was a critical "Equipment error"; nothing is wrong, and the dither only has to wait.
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            var appState = "Guiding";
+            fake.OnRpc("get_app_state", _ => JsonValue.Create(Volatile.Read(ref appState)));
+            var open = 1;
+            var dithers = 0;
+            fake.OnRpc("dither", _ => {
+                Interlocked.Increment(ref dithers);
+                return Volatile.Read(ref open) == 0 ? JsonValue.Create(0)
+                    : throw new InvalidOperationException("Cannot initiate dither while guide is in progress");
+            });
+            var ws = new RecordingBroadcaster();
+            using var svc = await ConnectedAgainstAsync(fake, "Rig A", ws).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
+            var sink = new NoticeSink();
+            var previous = OpenAstroAra.Core.Utility.Notification.Notifier.Current;
+            OpenAstroAra.Core.Utility.Notification.Notifier.Use(sink);
+            try {
+                await svc.DitherAsync(2.0, idempotencyKey: null, CancellationToken.None).ConfigureAwait(false);
+                Assert.That(await WaitUntilAsync(() => dithers == 1).ConfigureAwait(false), Is.True);
+                Assert.That(ws.Of("guider.dither_complete"), Is.Empty, "it waits");
+
+                Volatile.Write(ref open, 0);
+                if (stoppedMeanwhile) {
+                    Volatile.Write(ref appState, "Stopped");
+                }
+                // The start's own end, with an error: it is not the dither's verdict.
+                await fake.BroadcastAsync(PhdEvents.SettleDone(status: 1, error: "timed-out waiting for guider to settle")).ConfigureAwait(false);
+                if (!stoppedMeanwhile) {
+                    Assert.That(await WaitUntilAsync(() => dithers == 2).ConfigureAwait(false), Is.True, "the dither never went out");
+                    await fake.BroadcastAsync(PhdEvents.SettleDone()).ConfigureAwait(false);
+                }
+
+                Assert.That(await WaitUntilAsync(() => ws.Of("guider.dither_complete").Count == 1).ConfigureAwait(false), Is.True);
+                Assert.That(ws.Of("guider.dither_complete")[0].GetProperty("ok").GetBoolean(), Is.EqualTo(!stoppedMeanwhile));
+                Assert.That(dithers, Is.EqualTo(stoppedMeanwhile ? 1 : 2), "no dither after a stop");
+                Assert.That(sink.Messages, Has.None.Contains("Cannot initiate"), "a wait is not the user's problem");
+            } finally {
+                OpenAstroAra.Core.Utility.Notification.Notifier.Use(previous);
+            }
+        }
+
+        private sealed class NoticeSink : OpenAstroAra.Core.Utility.Notification.INotifierSink {
+            public readonly System.Collections.Concurrent.ConcurrentQueue<string> Messages = new();
+            public void Notify(bool isError, string? header, string message) => Messages.Enqueue(message);
+        }
+
         [Test]
         public async Task A_dither_waits_for_a_briefly_lost_star_and_goes_ahead_when_it_is_back() {
             // 2026-10-18 21:54: "No star found" on two frames, the dither was refused at once and the run
@@ -2472,7 +2634,7 @@ namespace OpenAstroAra.Test {
             Assert.That(ops.Select(o => o.GetProperty("ok").GetBoolean()), Is.EqualTo(OkThenFailed));
         }
 
-        // ── the sequencer's dither (IGuiderMediator.Dither) and its verdict, LastDitherError ──
+        // ── the sequencer's dither (IGuiderRole.DitherAsync) and how it ended ──
 
         private static Task SettleWhenSentAsync(FakeGuider fake, Func<int> dithers, int n, JsonObject settleDone) =>
             Task.Run(async () => {
@@ -2490,23 +2652,22 @@ namespace OpenAstroAra.Test {
             var ws = new RecordingBroadcaster();
             using var svc = await ConnectedAgainstAsync(fake, "Rig A", ws).ConfigureAwait(false);
             await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
-            var mediator = svc; // GuiderService IS the sequencer's IGuiderMediator; Dither below is that interface's method
 
             var settle = SettleWhenSentAsync(fake, () => dithers, 1, PhdEvents.SettleDone(status: 0));
-            Assert.That(await mediator.Dither(CancellationToken.None).ConfigureAwait(false), Is.True);
+            var settled = await svc.DitherAsync(CancellationToken.None).ConfigureAwait(false);
             await settle.ConfigureAwait(false);
-            Assert.That(svc.LastDitherError, Is.Null, "settled: no verdict for the Dither instruction to act on");
+            Assert.That(settled.SettleError, Is.Null, "settled: no verdict for the Dither instruction to act on");
 
             settle = SettleWhenSentAsync(fake, () => dithers, 2, PhdEvents.SettleDone(status: 1, error: "timed-out waiting for guider to settle"));
-            Assert.That(await mediator.Dither(CancellationToken.None).ConfigureAwait(false), Is.True, "the RPC was sent; the settle is what failed");
+            var timedOut = await svc.DitherAsync(CancellationToken.None).ConfigureAwait(false);
             await settle.ConfigureAwait(false);
-            Assert.That(svc.LastDitherError, Is.EqualTo("timed-out waiting for guider to settle"));
+            Assert.That(timedOut.SettleError, Is.EqualTo("timed-out waiting for guider to settle"));
             Assert.That(await WaitUntilAsync(() => ws.Of("guider.dither_complete").Count == 2).ConfigureAwait(false), Is.True);
             Assert.That(ws.Of("guider.dither_complete")[1].GetProperty("error").GetString(), Is.EqualTo("timed-out waiting for guider to settle"));
         }
 
         [Test]
-        public async Task A_dither_the_guider_rejects_carries_its_reason_and_a_disconnected_guider_is_a_plain_refusal() {
+        public async Task A_dither_the_guider_rejects_carries_its_reason_and_a_disconnected_guider_says_that() {
             await using var fake = FakeGuider.Start();
             _ = new ProfileDaemon(fake);
             fake.OnRpc("get_app_state", JsonValue.Create("Guiding"));
@@ -2515,18 +2676,19 @@ namespace OpenAstroAra.Test {
             var ws = new RecordingBroadcaster();
             using var svc = await ConnectedAgainstAsync(fake, "Rig A", ws).ConfigureAwait(false);
             await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
-            var mediator = svc; // GuiderService IS the sequencer's IGuiderMediator; Dither below is that interface's method
 
-            Assert.That(await mediator.Dither(CancellationToken.None).ConfigureAwait(false), Is.False);
-            Assert.That(svc.LastDitherError, Does.Contain("dither amount out of range"), "the guider's own reason, not a bare 'refused'");
+            var rejected = await svc.DitherAsync(CancellationToken.None).Refusal().ConfigureAwait(false);
+            Assert.That(rejected, Is.Not.Null.And.Not.InstanceOf<EquipmentRefusedException>());
+            Assert.That(rejected!.Message, Does.Contain("dither amount out of range"), "the guider's own reason, not a bare 'refused'");
             Assert.That(await WaitUntilAsync(() => ws.Of("guider.dither_complete").Count == 1).ConfigureAwait(false), Is.True);
             Assert.That(ws.Of("guider.dither_complete")[0].GetProperty("error").GetString(), Does.Contain("dither amount out of range"));
 
             // The guider drops before the retry: the verdict must not be the previous one (round 5 finding).
             await svc.DisconnectAsync(idempotencyKey: null, CancellationToken.None).ConfigureAwait(false);
             Assert.That(await WaitUntilAsync(() => svc.GetAsync(CancellationToken.None).Result?.State != EquipmentConnectionState.Connected).ConfigureAwait(false), Is.True);
-            Assert.That(await mediator.Dither(CancellationToken.None).ConfigureAwait(false), Is.False);
-            Assert.That(svc.LastDitherError, Is.EqualTo("refused"), "a disconnected guider is a plain refusal, never the stale reason");
+            await Assert.ThatAsync(() => svc.DitherAsync(CancellationToken.None), Throws.InstanceOf<EquipmentRefusedException>()
+                .With.Property(nameof(EquipmentRefusedException.Cause)).EqualTo(EquipmentRefusalCause.NotConnected)
+                .And.Message.EqualTo("the guider is not connected"), "never the stale reason");
         }
 
         [Test]
@@ -2590,7 +2752,7 @@ namespace OpenAstroAra.Test {
             daemon.EquipmentConnected = false; // the connect handshake may have connected it; the guider drops it again
             daemon.SetConnected.Clear();
 
-            var ok = await SettlingAsync(fake, svc.StartGuiding(false, new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None)).ConfigureAwait(false);
+            var ok = await SettlingAsync(fake, svc.StartGuidingAsync(false, new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).Guides()).ConfigureAwait(false);
 
             Assert.That(ok, Is.True, "guiding started on the first attempt");
             Assert.That(daemon.SetConnected, Is.EqualTo(new List<bool> { true }), "the start asked the guider to connect its equipment");
@@ -2619,6 +2781,48 @@ namespace OpenAstroAra.Test {
             Assert.That(status, Does.Contain("the guider's camera or mount is not connected"));
             await cts.CancelAsync().ConfigureAwait(false);
             await Assert.CatchAsync<OperationCanceledException>(() => execute.WaitAsync(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+        }
+
+        [Test]
+        public async Task Two_overlapping_starts_send_the_guider_one_guide_request() {
+            // #1589 field report — two starts at once shared one armed flag and one error, so the second start's
+            // failure was reported against the first. The second start now waits for the first and finds the
+            // guider guiding.
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            var armed = 0;
+            var guiding = 0;
+            var stoppedAnswers = 0;
+            fake.OnRpc("get_app_state", _ => {
+                if (Volatile.Read(ref guiding) != 0) { return JsonValue.Create("Guiding"); }
+                if (Volatile.Read(ref armed) != 0) {
+                    // Hold the first start here until a second one arrives (or 1.5 s pass), so two starts overlap.
+                    Interlocked.Increment(ref stoppedAnswers);
+                    var until = DateTime.UtcNow.AddSeconds(1.5);
+                    while (Volatile.Read(ref stoppedAnswers) < 2 && DateTime.UtcNow < until) { Thread.Sleep(20); }
+                }
+                return JsonValue.Create("Stopped");
+            });
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("guide", _ => { Volatile.Write(ref guiding, 1); return JsonValue.Create(0); });
+            using var svc = CalibratedTonightService(Mock.Of<IDiagnosticsService>());
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            Volatile.Write(ref armed, 1);
+
+            var first = svc.StartGuidingAsync(false, new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).Guides();
+            var second = svc.StartGuidingAsync(false, new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).Guides();
+            var both = Task.WhenAll(first, second);
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (!both.IsCompleted && DateTime.UtcNow < deadline) {
+                await fake.BroadcastAsync(PhdEvents.SettleDone()).ConfigureAwait(false);
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+
+            Assert.That(both.IsCompleted, Is.True, "both starts ended");
+            Assert.That(await first.ConfigureAwait(false), Is.True);
+            Assert.That(await second.ConfigureAwait(false), Is.True, "the second start found the guider guiding");
+            Assert.That(fake.ReceivedMethods.Count(m => m == "guide"), Is.EqualTo(1), "one guide request, not one per start");
         }
 
         /// <summary>Reports on the caller's thread, so the status is set before the pause is requested.</summary>
@@ -2706,15 +2910,650 @@ namespace OpenAstroAra.Test {
             svc.CalibrationNightClock = () => now;
             var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
 
-            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonight(noProgress, CancellationToken.None)).ConfigureAwait(false), Is.True);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
             Volatile.Write(ref guiding, 0);
-            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonight(noProgress, CancellationToken.None)).ConfigureAwait(false), Is.True);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
             Volatile.Write(ref guiding, 0);
             now = now.AddDays(1);
-            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonight(noProgress, CancellationToken.None)).ConfigureAwait(false), Is.True);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
 
             Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,False,True"));
             diagnostics.Verify(d => d.ClearOpenEventsByTypeAsync(CalibrationFailed, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        }
+
+        [Test]
+        public async Task A_calibration_from_the_other_pier_side_is_never_reused() {
+            // #1589 field report (2026-12-12): a park and return put the mount on the East side with a West
+            // calibration; the guider flipped it with "Meridian flip reverses Dec" off and Dec ran away.
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            var guiding = 0;
+            var recalibrate = new List<bool>();
+            fake.OnRpc("get_app_state", _ => JsonValue.Create(Volatile.Read(ref guiding) == 0 ? "Stopped" : "Guiding"));
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_calibration_data", new JsonObject { ["calibrated"] = true, ["pierSide"] = "West" });
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("guide", p => {
+                lock (recalibrate) { recalibrate.Add(p["params"]?["recalibrate"]?.GetValue<bool>() ?? false); }
+                Volatile.Write(ref guiding, 1);
+                return JsonValue.Create(0);
+            });
+            using var svc = CalibratedTonightService(Mock.Of<IDiagnosticsService>());
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var mountSide = "West";
+            svc.MountPierSide = () => mountSide;
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            Volatile.Write(ref guiding, 0);
+            mountSide = "East";
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("False,True"),
+                "the same side reuses the calibration; the other side calibrates again");
+        }
+
+        [Test]
+        public async Task The_nights_later_start_on_the_other_pier_side_calibrates_again() {
+            // #1589 field report: "calibrate each night" reused the night's West calibration on the East side.
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            var guiding = 0;
+            var recalibrate = new List<bool>();
+            fake.OnRpc("get_app_state", _ => JsonValue.Create(Volatile.Read(ref guiding) == 0 ? "Stopped" : "Guiding"));
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_calibration_data", new JsonObject { ["calibrated"] = true, ["pierSide"] = "West" });
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("guide", p => {
+                lock (recalibrate) { recalibrate.Add(p["params"]?["recalibrate"]?.GetValue<bool>() ?? false); }
+                Volatile.Write(ref guiding, 1);
+                return JsonValue.Create(0);
+            });
+            using var svc = CalibratedTonightService(Mock.Of<IDiagnosticsService>());
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var now = new DateTimeOffset(2026, 12, 12, 22, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            var mountSide = "West";
+            svc.MountPierSide = () => mountSide;
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            Volatile.Write(ref guiding, 0);
+            mountSide = "East";
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,True"), "the night's first start, then the other side");
+        }
+
+        private static GuiderService StoreBackedService(IProfileStore store) =>
+            new(new HeadlessProfileService(), NewRecovery(), NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>(),
+                profileStore: store, diagnostics: Mock.Of<IDiagnosticsService>(), araProfileResolver: () => (Guid.NewGuid(), "Rig A"));
+
+        /// <summary>A fake guider that records each guide request's recalibrate flag and reports the given pier side.</summary>
+        private static (FakeGuider Fake, List<bool> Recalibrate, Action Stop) RecordingGuider(string calibrationSide = "West") {
+            var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            var guiding = 0;
+            var recalibrate = new List<bool>();
+            fake.OnRpc("get_app_state", _ => JsonValue.Create(Volatile.Read(ref guiding) == 0 ? "Stopped" : "Guiding"));
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_calibration_data", new JsonObject { ["calibrated"] = true, ["pierSide"] = calibrationSide });
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("guide", p => {
+                lock (recalibrate) { recalibrate.Add(p["params"]?["recalibrate"]?.GetValue<bool>() ?? false); }
+                Volatile.Write(ref guiding, 1);
+                return JsonValue.Create(0);
+            });
+            return (fake, recalibrate, () => Volatile.Write(ref guiding, 0));
+        }
+
+        [Test]
+        public async Task A_calibration_from_the_other_pier_side_is_reused_once_the_flip_Dec_direction_is_known() {
+            // The Checklist's Guiding step (2026-12-18): a flip taught Ara whether it reverses Dec, so the guider
+            // flips the calibration itself and the other side's calibration is reused.
+            var (fake, recalibrate, _) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutGuiderAdvancedSettings(store.GetGuiderAdvancedSettings() with { CalFlipRequiresDecFlip = true });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "East";
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("False"), "the West calibration is reused on the East side");
+        }
+
+        [Test]
+        public async Task Tonights_calibration_is_reused_by_every_target_and_survives_a_daemon_restart() {
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini" });
+            var now = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+            using (var first = StoreBackedService(store)) {
+                await ConnectToAsync(first, fake).ConfigureAwait(false);
+                first.CalibrationNightClock = () => now;
+                first.MountPierSide = () => "West";
+                Assert.That(await SettlingAsync(fake, first.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+                stop();
+                Assert.That(await SettlingAsync(fake, first.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+                stop();
+            }
+            using var restarted = StoreBackedService(store);
+            await ConnectToAsync(restarted, fake).ConfigureAwait(false);
+            restarted.CalibrationNightClock = () => now.AddHours(2);
+            restarted.MountPierSide = () => "West";
+            Assert.That(await SettlingAsync(fake, restarted.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,False,False"), "one calibration for the night, kept across the restart");
+        }
+
+        [Test]
+        public async Task Tonights_calibration_is_not_reused_after_the_guide_camera_changed() {
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini" });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var now = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            svc.MountPierSide = () => "West";
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            stop();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "QHY5III585M" });
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,True"), "a new guide camera calibrates again");
+        }
+
+        [Test]
+        public async Task A_restart_by_a_dither_or_a_recovery_keeps_the_same_rule_as_a_runs_start() {
+            // Dither, guiding restore, star-lost recovery and a slew's resume call StartGuiding(false): tonight's
+            // calibration is reused there too, and a changed guide camera calibrates again there too.
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini" });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var now = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            svc.MountPierSide = () => "West";
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            stop();
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            stop();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "QHY5III585M" });
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,False,True"));
+        }
+
+        [Test]
+        public async Task An_off_axis_guiders_rotator_that_turned_calibrates_again() {
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini", GuiderSetupType = "oag" });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var now = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            svc.MountPierSide = () => "West";
+            double rotator = 10;
+            svc.RotatorMechanicalDeg = () => rotator;
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            stop();
+            rotator = 10.5;
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            stop();
+            rotator = 40;
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,False,True"), "half a degree is the same framing; 30° calibrates again");
+        }
+
+        [TestCase("oag", 35.0, "True,True,False", "turned by hand: the guide camera turned with it")]
+        [TestCase("oag", 2.6, "True,False,False", "nobody turned it")]
+        [TestCase("oag", 182.3, "True,False,False", "the mount flipped, the camera did not turn")]
+        [TestCase("oag", null, "True,True,False", "asked for, and nobody looked: it may have been turned")]
+        [TestCase("guide_scope", 35.0, "True,False,False", "a guide scope stays where it is")]
+        public async Task A_camera_turned_by_hand_calibrates_an_off_axis_guider_again(string setup, double? seen, string expected, string why) {
+            Assert.That(await CalibrationsAroundATurnAsync(setup, seen, calibratesEachNight: true).ConfigureAwait(false),
+                Is.EqualTo(expected), $"the plan's Start Guiding: {why}");
+            Assert.That(await CalibrationsAroundATurnAsync(setup, seen, calibratesEachNight: false).ConfigureAwait(false),
+                Is.EqualTo(expected), $"the restart after the turn: {why}");
+        }
+
+        /// <summary>Whether the guider calibrated, for one start before a run asks for the camera to be turned from 2° and two after.</summary>
+        private static async Task<string> CalibrationsAroundATurnAsync(string setup, double? seen, bool calibratesEachNight) {
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini", GuiderSetupType = setup });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var now = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            svc.MountPierSide = () => "West";
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            svc.CameraAngleSeen(2, 41, false);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            stop();
+            svc.CameraTurnAsked(2);
+            if (seen is { } angle) {
+                svc.CameraAngleSeen(angle, 41, false);
+            }
+            for (var start = 0; start < 2; start++) {
+                Assert.That(await SettlingAsync(fake, calibratesEachNight
+                    ? svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides()
+                    : svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+                stop();
+            }
+            return string.Join(",", recalibrate);
+        }
+
+        [TestCase(92.0, "True,True", "turned after that calibration")]
+        [TestCase(2.6, "True,False", "nobody turned it")]
+        public async Task A_calibration_while_a_run_waits_for_the_camera_does_not_answer_its_question(double seen, string expected, string why) {
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini", GuiderSetupType = "oag" });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "West";
+            var waits = true;
+            svc.RunWaitsForTheCamera = () => waits;
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            svc.CameraAngleSeen(2, 41, false);
+            svc.CameraTurnAsked(2);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True, "Guide on the panel");
+            stop();
+            waits = false; // Resume
+            svc.CameraAngleSeen(seen, 41, false);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo(expected), why);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task After_a_turn_between_two_plans_the_next_start_calibrates_also_when_the_guider_still_guides(bool guides) {
+            // #2361 — nobody asked for the turn: the camera only stands at another angle in the next plate solve.
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            fake.OnRpc("stop_capture", _ => {
+                stop();
+                return JsonValue.Create(0);
+            });
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini", GuiderSetupType = "oag" });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "West";
+
+            svc.CameraAngleSeen(2, 41, false);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            if (!guides) {
+                stop();
+            }
+            svc.CameraAngleSeen(40, 41, false);
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,True"), "not only noted as calibrated at the new angle");
+            Assert.That(svc.CalibrationTonightStale(), Is.Null);
+        }
+
+        [TestCase("the plan's step", true, "True")]
+        [TestCase("the flip", true, "True")]
+        [TestCase("the plan's step", false, "True,True")]
+        [TestCase("the flip", false, "True,True")]
+        public async Task A_guider_that_guides_is_left_alone_only_on_a_calibration_of_tonight(string who, bool sameNight, string commands) {
+            // #2361 — a run that was paused while the guider calibrated asks for a new calibration again after Resume.
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            fake.OnRpc("stop_capture", _ => {
+                stop();
+                return JsonValue.Create(0);
+            });
+            using var svc = StoreBackedService(new InMemoryProfileStore());
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "West";
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            var before = svc.CalibrationTonight();
+            svc.CalibrationNightClock = () => DateTimeOffset.UtcNow.AddDays(sameNight ? 0 : 1);
+
+            Assert.That(await SettlingAsync(fake, who == "the flip"
+                ? svc.RecalibrateAndGuideAsync(NoStatus, CancellationToken.None).Guides()
+                : svc.StartGuidingAsync(true, NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo(commands));
+            if (sameNight) {
+                Assert.That(svc.CalibrationTonight(), Is.EqualTo(before), "not noted as a new one");
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task A_calibration_that_Ara_only_saw_complete_is_kept_in_the_profile_once_the_guider_guides(bool forced) {
+            // #2361 — a guider without a calibration makes one at a plain start. After a restart Ara has to know its angle.
+            var (fake, _, _) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini", GuiderSetupType = "oag" });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "West";
+            svc.CameraAngleSeen(2, 41, false);
+
+            await fake.BroadcastAsync(PhdEvents.CalibrationComplete()).ConfigureAwait(false);
+            Assert.That(await WaitUntilAsync(() => svc.CalibrationTonight() is not null).ConfigureAwait(false), Is.True);
+            Assert.That(store.GetCalibrationState().GuiderCalibration, Is.Null, "no profile write in the middle of a start");
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(forced, NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(store.GetCalibrationState().GuiderCalibration?.CameraAngle?.PositionAngleDeg, Is.EqualTo(2));
+        }
+
+        [Test]
+        public async Task After_a_turn_by_hand_no_earlier_calibration_of_an_off_axis_guider_is_used() {
+            // Not one of another night, and not after the new calibration failed.
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            fake.OnRpc("get_app_state", JsonValue.Create("Stopped"));
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_calibration_data", new JsonObject { ["calibrated"] = true, ["pierSide"] = "West" });
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("restore_calibration", JsonValue.Create(true));
+            fake.OnRawRpc("guide", id => RpcError(id, 1, "calibration failed"));
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini", GuiderSetupType = "oag" });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "West";
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+            svc.CameraTurnAsked(2);
+            svc.CameraAngleSeen(35, 41, false);
+
+            Assert.That(svc.CalibrationTonight(), Is.Null);
+            Assert.That(svc.CalibrationTonightStale(), Is.EqualTo("camera"));
+            Assert.That(await svc.StartGuidingCalibratedTonightAsync(noProgress, CancellationToken.None).Guides().ConfigureAwait(false), Is.False);
+            Assert.That(await svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Guides().ConfigureAwait(false), Is.False);
+
+            Assert.That(fake.ReceivedMethods, Does.Not.Contain("restore_calibration"), "it is wrong by the angle of the turn");
+            Assert.That(svc.CalibrationTonightStale(), Is.EqualTo("camera"), "still, for the next start");
+        }
+
+        /// <summary>#2360 — a guider that calibrated tonight, on a rig where that calibration then stopped fitting.
+        /// <paramref name="guide"/> answers every guide request after that: null = it guides.</summary>
+        private static async Task<(FakeGuider Fake, GuiderService Svc, List<bool> Recalibrate, Mock<IDiagnosticsService> Diagnostics)> OutdatedCalibrationAsync(
+                string? reason, Func<FakeGuider, GuiderService, string?> guide) {
+            var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            var recalibrate = new List<bool>();
+            var guiding = 0;
+            GuiderService? svc = null;
+            var answers = false;
+            fake.OnRpc("get_app_state", _ => JsonValue.Create(Volatile.Read(ref guiding) == 0 ? "Stopped" : "Guiding"));
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_calibration_data", new JsonObject { ["calibrated"] = true, ["pierSide"] = "West" });
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("restore_calibration", JsonValue.Create(true));
+            fake.OnRpc("guide", p => {
+                recalibrate.Add(p["params"]?["recalibrate"]?.GetValue<bool>() ?? false);
+                if (Volatile.Read(ref answers) && guide(fake, svc!) is { } refusal) {
+                    throw new InvalidOperationException(refusal);
+                }
+                Volatile.Write(ref guiding, 1);
+                return JsonValue.Create(0);
+            });
+            var store = new InMemoryProfileStore();
+            store.PutPhd2Settings(store.GetPhd2Settings() with { GuiderCamera = "ZWO ASI220MM Mini", GuiderSetupType = "oag" });
+            var diagnostics = new Mock<IDiagnosticsService>();
+            svc = new GuiderService(new HeadlessProfileService(), NewRecovery(), NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>(),
+                profileStore: store, diagnostics: diagnostics.Object, araProfileResolver: () => (Guid.NewGuid(), "Rig A"));
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "West";
+            double rotator = 10;
+            svc.RotatorMechanicalDeg = () => rotator;
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingCalibratedTonightAsync(NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True, "tonight's calibration");
+            Volatile.Write(ref guiding, 0);
+            recalibrate.Clear();
+            diagnostics.Invocations.Clear();
+            switch (reason) {
+                case "rotator":
+                    rotator = 40;
+                    break;
+                case "rig":
+                    store.PutPhd2Settings(store.GetPhd2Settings() with { GuideFocalLength = store.GetPhd2Settings().GuideFocalLength + 100 });
+                    break;
+                case "camera":
+                    svc.CameraTurnAsked(2);
+                    svc.CameraAngleSeen(35, 41, false);
+                    break;
+            }
+            Assert.That(svc.CalibrationTonightStale(), Is.EqualTo(reason));
+            Volatile.Write(ref answers, true);
+            return (fake, svc, recalibrate, diagnostics);
+        }
+
+        private static readonly IProgress<OpenAstroAra.Core.Model.ApplicationStatus> NoStatus = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+        // (why tonight's calibration no longer fits, after a meridian flip, the reason in words)
+        [TestCase("rotator", false, "the rotator turned")]
+        [TestCase("rotator", true, "the rotator turned")]
+        [TestCase("rig", false, "the guide camera, the guide scope or the mount was changed")]
+        [TestCase("rig", true, "the guide camera, the guide scope or the mount was changed")]
+        [TestCase("camera", false, "the camera was turned, or may have been")]
+        [TestCase("camera", true, "the camera was turned, or may have been")]
+        public async Task When_the_new_calibration_fails_one_that_no_longer_fits_is_not_put_back(string reason, bool afterAFlip, string words) {
+            // #2360 — no star was found, so the guider never got to erase the calibration it holds.
+            var (fake, svc, recalibrate, diagnostics) = await OutdatedCalibrationAsync(reason, (_, _) => "failed to find a suitable guide star").ConfigureAwait(false);
+            await using var _fake = fake;
+            using var _svc = svc;
+
+            var why = await (afterAFlip ? svc.RecalibrateAndGuideAsync(NoStatus, CancellationToken.None)
+                : svc.StartGuidingCalibratedTonightAsync(NoStatus, CancellationToken.None)).Refusal().ConfigureAwait(false);
+
+            Assert.That(fake.ReceivedMethods, Does.Not.Contain("restore_calibration"));
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo(afterAFlip ? "True,True" : "True"),
+                "a flip has nobody who asks a second time; the plan's Start Guiding does that itself");
+            Assert.That(fake.ReceivedMethods, Has.Member("clear_calibration"), "the guider does not keep it for a later start");
+            Assert.That(svc.CalibrationTonightStale(), Is.EqualTo(reason), "the next start calibrates too");
+            Assert.That(svc.WhyCalibrationNoLongerFits, Is.EqualTo(words));
+            Assert.That((why as GuidingNotStartedException)?.Reason, Is.EqualTo("failed to find a suitable guide star"));
+            diagnostics.Verify(d => d.ClearOpenEventsByTypeAsync(CalibrationFailed, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce,
+                "\"it is guiding on its earlier calibration\" is not true any more");
+            diagnostics.Verify(d => d.CreateEventAsync(It.IsAny<DiagnosticEventDto>(), It.IsAny<string?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [Test]
+        public async Task After_a_flip_a_calibration_that_still_fits_is_put_back_when_the_new_one_fails() {
+            var refused = 0;
+            var (fake, svc, recalibrate, _) = await OutdatedCalibrationAsync(null,
+                (_, _) => Interlocked.Increment(ref refused) == 1 ? "failed to find a suitable guide star" : null).ConfigureAwait(false);
+            await using var _fake = fake;
+            using var _svc = svc;
+
+            Assert.That(await SettlingAsync(fake, svc.RecalibrateAndGuideAsync(NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,False"));
+            Assert.That(fake.ReceivedMethods, Has.Member("restore_calibration").And.No.Member("clear_calibration"));
+            Assert.That(svc.WhyCalibrationNoLongerFits, Is.Null);
+        }
+
+        [Test]
+        public async Task After_a_flip_a_new_calibration_is_asked_for_a_second_time_when_the_earlier_one_no_longer_fits() {
+            var refused = 0;
+            var (fake, svc, recalibrate, _) = await OutdatedCalibrationAsync("rotator",
+                (_, _) => Interlocked.Increment(ref refused) == 1 ? "all equipment must be connected first" : null).ConfigureAwait(false);
+            await using var _fake = fake;
+            using var _svc = svc;
+
+            Assert.That(await SettlingAsync(fake, svc.RecalibrateAndGuideAsync(NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,True"));
+            Assert.That(svc.CalibrationTonightStale(), Is.Null, "tonight's calibration is the new one");
+        }
+
+        [Test]
+        public async Task A_new_calibration_that_worked_is_kept_when_only_the_start_after_it_failed() {
+            var asked = 0;
+            var (fake, svc, recalibrate, _) = await OutdatedCalibrationAsync("rotator", (guider, service) => {
+                if (Interlocked.Increment(ref asked) > 1) {
+                    return null;
+                }
+                _ = guider.BroadcastAsync(PhdEvents.CalibrationComplete());
+                SpinWait.SpinUntil(() => service.CalibrationTonightStale() is null, TimeSpan.FromSeconds(10));
+                return "the guide star was lost";
+            }).ConfigureAwait(false);
+            await using var _fake = fake;
+            using var _svc = svc;
+
+            Assert.That(await SettlingAsync(fake, svc.RecalibrateAndGuideAsync(NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,False"), "minutes of calibrating are not thrown away");
+            Assert.That(fake.ReceivedMethods, Has.No.Member("clear_calibration").And.No.Member("restore_calibration"));
+        }
+
+        [Test]
+        public async Task Guiding_that_somebody_else_started_keeps_its_calibration_when_the_start_fails() {
+            var (fake, svc, _, _) = await OutdatedCalibrationAsync("rotator", (guider, service) => {
+                _ = guider.BroadcastAsync(PhdEvents.AppState("Guiding"));
+                SpinWait.SpinUntil(() => service.GetStatus().Guiding == true, TimeSpan.FromSeconds(10));
+                return "refused";
+            }).ConfigureAwait(false);
+            await using var _fake = fake;
+            using var _svc = svc;
+
+            Assert.That(await svc.StartGuidingCalibratedTonightAsync(NoStatus, CancellationToken.None).Guides().ConfigureAwait(false), Is.False);
+
+            Assert.That(fake.ReceivedMethods, Has.No.Member("clear_calibration"), "a guider that guides without one drives the mount by nothing");
+        }
+
+        [Test]
+        public async Task A_failed_calibration_on_the_other_pier_side_does_not_fall_back_to_the_old_one() {
+            // #1589 field report — the earlier calibration is the one that ran away; guiding on it is worse than
+            // pausing the run, so the start fails and the run's Start Guiding pauses with the guider's reason.
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            fake.OnRpc("get_app_state", JsonValue.Create("Stopped"));
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_calibration_data", new JsonObject { ["calibrated"] = true, ["pierSide"] = "West" });
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("restore_calibration", JsonValue.Create(true));
+            fake.OnRawRpc("guide", id => RpcError(id, 1, "calibration failed"));
+            using var svc = CalibratedTonightService(Mock.Of<IDiagnosticsService>());
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "East";
+            var now = new DateTimeOffset(2026, 12, 12, 22, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            var noProgress = new Progress<OpenAstroAra.Core.Model.ApplicationStatus>();
+
+            var why = await svc.StartGuidingAsync(false, noProgress, CancellationToken.None).Refusal().ConfigureAwait(false);
+
+            Assert.That(fake.ReceivedMethods, Does.Not.Contain("restore_calibration"), "the other side's calibration is not put back");
+            Assert.That((why as GuidingNotStartedException)?.Reason, Is.EqualTo("calibration failed"));
+        }
+
+        // #1134 — a driver that works its pier side out from the hour angle, on a mount held past the meridian: the guider asks
+        // the driver, so it would turn a West calibration over, and keeps the one made there as East.
+        [TestCase(null)]
+        [TestCase(true)]
+        public async Task No_calibration_is_reused_while_the_driver_names_the_wrong_pier_side_nor_the_one_made_then(bool? flipReversesDec) {
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            var store = new InMemoryProfileStore();
+            store.PutGuiderAdvancedSettings(store.GetGuiderAdvancedSettings() with { CalFlipRequiresDecFlip = flipReversesDec });
+            using var svc = StoreBackedService(store);
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var (mountSide, driverSide) = ("West", "East");
+            svc.MountPierSide = () => mountSide;
+            svc.DriverPierSide = () => driverSide;
+            var now = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            async Task StartAsync() {
+                stop();
+                Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            }
+            async Task CalibratedAsync() {
+                now = now.AddMinutes(1);
+                fake.OnRpc("get_calibration_data", new JsonObject { ["calibrated"] = true, ["pierSide"] = driverSide });
+                await fake.BroadcastAsync(PhdEvents.CalibrationComplete()).ConfigureAwait(false);
+                Assert.That(await WaitUntilAsync(() => svc.CalibrationTonight()?.AtUtc == now).ConfigureAwait(false), Is.True, "Ara saw the calibration complete");
+            }
+
+            await StartAsync().ConfigureAwait(false);
+            await CalibratedAsync().ConfigureAwait(false);
+            mountSide = "East"; // the late flip
+            await StartAsync().ConfigureAwait(false);
+            await CalibratedAsync().ConfigureAwait(false);
+            await StartAsync().ConfigureAwait(false);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo("True,True,False"), "held, after the flip, and from then on the new one");
+        }
+
+        [TestCase(false, "True")]
+        [TestCase(true, "True,True")]
+        public async Task A_guider_that_guides_on_a_calibration_made_beside_the_wrong_side_is_left_alone_until_the_flip(bool flipped, string commands) {
+            // #2361 — a run that was paused while the guider calibrated asks again after Resume.
+            var (fake, recalibrate, stop) = RecordingGuider();
+            await using var _fake = fake;
+            fake.OnRpc("stop_capture", _ => {
+                stop();
+                return JsonValue.Create(0);
+            });
+            using var svc = StoreBackedService(new InMemoryProfileStore());
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            var mountSide = "West";
+            svc.MountPierSide = () => mountSide;
+            svc.DriverPierSide = () => "East";
+            var now = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+            svc.CalibrationNightClock = () => now;
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+            now = now.AddMinutes(1);
+            await fake.BroadcastAsync(PhdEvents.CalibrationComplete()).ConfigureAwait(false);
+            Assert.That(await WaitUntilAsync(() => svc.CalibrationTonight()?.AtUtc == now).ConfigureAwait(false), Is.True, "Ara saw the calibration complete");
+            now = now.AddMinutes(1);
+            if (flipped) {
+                mountSide = "East";
+            }
+
+            Assert.That(await SettlingAsync(fake, svc.StartGuidingAsync(false, NoStatus, CancellationToken.None).Guides()).ConfigureAwait(false), Is.True);
+
+            Assert.That(string.Join(",", recalibrate), Is.EqualTo(commands));
+            Assert.That(svc.CalibrationTonight()?.AtUtc, Is.EqualTo(flipped ? now : now.AddMinutes(-1)), "noted as a new one only when it is one");
+        }
+
+        [Test]
+        public async Task A_failed_calibration_does_not_fall_back_while_the_driver_names_the_wrong_pier_side() {
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            fake.OnRpc("get_app_state", JsonValue.Create("Stopped"));
+            fake.OnRpc("get_calibrated", JsonValue.Create(true));
+            fake.OnRpc("get_lock_position", new JsonArray(100.0, 100.0));
+            fake.OnRpc("restore_calibration", JsonValue.Create(true));
+            fake.OnRawRpc("guide", id => RpcError(id, 1, "calibration failed"));
+            using var svc = CalibratedTonightService(Mock.Of<IDiagnosticsService>());
+            await ConnectToAsync(svc, fake).ConfigureAwait(false);
+            svc.MountPierSide = () => "West";
+            svc.DriverPierSide = () => "East";
+
+            Assert.That(await svc.RecalibrateAndGuideAsync(new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).Guides().ConfigureAwait(false), Is.False);
+
+            Assert.That(fake.ReceivedMethods, Does.Not.Contain("restore_calibration"), "the guider would guide the wrong way on it");
         }
 
         [Test]
@@ -2752,7 +3591,7 @@ namespace OpenAstroAra.Test {
             using var svc = CalibratedTonightService(diagnostics.Object);
             await ConnectToAsync(svc, fake).ConfigureAwait(false);
 
-            var ok = await SettlingAsync(fake, svc.RecalibrateAndGuide(new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None)).ConfigureAwait(false);
+            var ok = await SettlingAsync(fake, svc.RecalibrateAndGuideAsync(new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).Guides()).ConfigureAwait(false);
 
             Assert.That(ok, Is.True);
             Assert.That(guides, Is.EqualTo(2));
@@ -2779,7 +3618,7 @@ namespace OpenAstroAra.Test {
             using var svc = CalibratedTonightService(diagnostics.Object);
             await ConnectToAsync(svc, fake).ConfigureAwait(false);
 
-            var ok = await svc.RecalibrateAndGuide(new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).ConfigureAwait(false);
+            var ok = await svc.RecalibrateAndGuideAsync(new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None).Guides().ConfigureAwait(false);
 
             Assert.That(ok, Is.False);
             Assert.That(guides, Is.EqualTo(1));
@@ -2848,8 +3687,7 @@ namespace OpenAstroAra.Test {
 
         [Test]
         public async Task A_sequencer_dither_aborted_mid_settle_is_reported_cancelled_not_ok() {
-            // #1351 r1 note: WaitForSettling swallows the cancellation and Dither() returns true
-            // with no settle verdict — the terminal event must not call that a settled dither.
+            // #1351 r1 note: WaitForSettling swallows the cancellation with no settle verdict — the terminal event must not call that a settled dither.
             await using var fake = FakeGuider.Start();
             _ = new ProfileDaemon(fake);
             fake.OnRpc("get_app_state", JsonValue.Create("Guiding"));
@@ -2860,10 +3698,10 @@ namespace OpenAstroAra.Test {
             await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
 
             using var abort = new CancellationTokenSource();
-            var ditherTask = svc.Dither(abort.Token);
+            var ditherTask = svc.DitherAsync(abort.Token);
             Assert.That(await WaitUntilAsync(() => dithers == 1).ConfigureAwait(false), Is.True);
             await abort.CancelAsync().ConfigureAwait(false); // the sequence is aborted while the guider is still settling
-            Assert.That(await ditherTask.ConfigureAwait(false), Is.True, "precondition: Dither() reports the RPC as sent");
+            await Assert.ThatAsync(() => ditherTask, Throws.InstanceOf<OperationCanceledException>());
             Assert.That(await WaitUntilAsync(() => ws.Of("guider.dither_complete").Count == 1).ConfigureAwait(false), Is.True);
             var e = ws.Of("guider.dither_complete")[0];
             Assert.That(e.GetProperty("ok").GetBoolean(), Is.False);
@@ -2881,15 +3719,101 @@ namespace OpenAstroAra.Test {
             using var svc = await ConnectedAgainstAsync(fake, "Rig A", ws).ConfigureAwait(false);
             await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
 
-            var ditherTask = svc.Dither(CancellationToken.None);
+            var ditherTask = svc.DitherAsync(CancellationToken.None);
             Assert.That(await WaitUntilAsync(() => dithers == 1).ConfigureAwait(false), Is.True);
             await fake.BroadcastAsync(PhdEvents.SettleDone(status: 0)).ConfigureAwait(false);
-            Assert.That(await ditherTask.ConfigureAwait(false), Is.True);
+            Assert.That((await ditherTask.ConfigureAwait(false)).SettleError, Is.Null);
             Assert.That(await WaitUntilAsync(() => ws.Of("guider.dither_complete").Count == 1).ConfigureAwait(false), Is.True);
             var e = ws.Of("guider.dither_complete")[0];
             Assert.That(e.GetProperty("ok").GetBoolean(), Is.True);
             Assert.That(e.TryGetProperty("operation_id", out _), Is.False, "nothing was accepted over REST");
             Assert.That(ws.Of("guider.operation_complete"), Is.Empty, "operation_complete is the REST 202's terminal event only");
+        }
+
+        private static async Task<GuiderService> ConnectedWithProfileAsync(FakeGuider fake, HeadlessProfileService profile, RecordingBroadcaster ws) {
+            var svc = new GuiderService(profile, NewRecovery(),
+                NullLogger<GuiderService>.Instance, Mock.Of<IGuiderProcessSupervisor>(), ws: ws,
+                araProfileResolver: () => (Guid.NewGuid(), "Rig A"));
+            await svc.ConnectAsync(new GuiderConnectRequestDto("127.0.0.1", fake.Port), idempotencyKey: null, CancellationToken.None)
+                .ConfigureAwait(false);
+            Assert.That(await PollAsync(svc, d => d.State == EquipmentConnectionState.Connected).ConfigureAwait(false),
+                Is.Not.Null, "the guider never reached Connected against the fake");
+            return svc;
+        }
+
+        [Test]
+        public async Task A_dither_sends_the_main_pixel_amount_and_arcsec_settle_as_guide_pixels() {
+            await using var fake = FakeGuider.Start();
+            _ = new ProfileDaemon(fake);
+            fake.OnRpc("get_pixel_scale", JsonValue.Create(4.0)); // guide camera 4″/px
+            fake.OnRpc("get_app_state", JsonValue.Create("Guiding"));
+            JsonObject? dither = null;
+            fake.OnRpc("dither", req => { dither = req; return JsonValue.Create(0); });
+            var profile = new HeadlessProfileService();
+            profile.ActiveProfile.CameraSettings.PixelSize = 3.76;
+            profile.ActiveProfile.TelescopeSettings.FocalLength = 775.5; // main camera 1.0″/px
+            profile.ActiveProfile.GuiderSettings.DitherMainPx = 8;
+            profile.ActiveProfile.GuiderSettings.SettleArcsec = 2.0;
+            var ws = new RecordingBroadcaster();
+            using var svc = await ConnectedWithProfileAsync(fake, profile, ws).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
+
+            var task = svc.DitherAsync(CancellationToken.None);
+            Assert.That(await WaitUntilAsync(() => dither is not null).ConfigureAwait(false), Is.True);
+            await fake.BroadcastAsync(PhdEvents.SettleDone(status: 0)).ConfigureAwait(false);
+            Assert.That((await task.ConfigureAwait(false)).SettleError, Is.Null);
+
+            var p = dither!["params"]!;
+            Assert.That(p["amount"]!.GetValue<double>(), Is.EqualTo(2.0).Within(0.01), "8 main px × 1.0″ ÷ 4.0″ = 2 guide px");
+            Assert.That(p["settle"]!["pixels"]!.GetValue<double>(), Is.EqualTo(0.5).Within(1e-6), "2″ ÷ 4″/px");
+        }
+
+        private static async Task<(GuiderService Svc, RecordingBroadcaster Ws)> TimedOutDitherAsync(FakeGuider fake, HeadlessProfileService profile) {
+            _ = new ProfileDaemon(fake);
+            fake.OnRpc("get_app_state", JsonValue.Create("Guiding"));
+            var dithers = 0;
+            fake.OnRpc("dither", _ => { Interlocked.Increment(ref dithers); return JsonValue.Create(0); });
+            profile.ActiveProfile.GuiderSettings.SettleTimeout = 2;
+            profile.ActiveProfile.GuiderSettings.SettleTime = 0;
+            profile.ActiveProfile.GuiderSettings.SettleArcsec = 1.5; // the fake reports no scale: 1.5 guide px
+            var ws = new RecordingBroadcaster();
+            var svc = await ConnectedWithProfileAsync(fake, profile, ws).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.AppState("Guiding")).ConfigureAwait(false);
+            Assert.That(await WaitUntilAsync(() => svc.RequireConnectedGuider().AppState?.State == "Guiding").ConfigureAwait(false), Is.True);
+            return (svc, ws);
+        }
+
+        [Test]
+        public async Task A_settle_timeout_waits_once_more_and_a_late_settle_is_a_settled_dither() {
+            await using var fake = FakeGuider.Start();
+            var (svc, ws) = await TimedOutDitherAsync(fake, new HeadlessProfileService()).ConfigureAwait(false);
+            using var _svc = svc;
+            var task = svc.DitherAsync(CancellationToken.None);
+            await Task.Delay(300).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.SettleDone(status: 1, error: "timed-out waiting for guider to settle")).ConfigureAwait(false);
+            await Task.Delay(300).ConfigureAwait(false);
+            Assert.That(task.IsCompleted, Is.False, "the second wait is running");
+            await fake.BroadcastAsync(PhdEvents.GuideStep(0.3, 0.2)).ConfigureAwait(false); // inside 1.5 px
+
+            Assert.That(await task.ConfigureAwait(false), Is.EqualTo(new DitherResult()), "settled in the second wait");
+        }
+
+        [Test]
+        public async Task A_dither_still_unsettled_after_the_second_wait_marks_the_frame_started_unsettled() {
+            await using var fake = FakeGuider.Start();
+            var (svc, ws) = await TimedOutDitherAsync(fake, new HeadlessProfileService()).ConfigureAwait(false);
+            using var _svc = svc;
+            var task = svc.DitherAsync(CancellationToken.None);
+            await Task.Delay(300).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.SettleDone(status: 1, error: "timed-out waiting for guider to settle")).ConfigureAwait(false);
+            await fake.BroadcastAsync(PhdEvents.GuideStep(4.0, 3.0)).ConfigureAwait(false); // 5 px off: not settled
+            var started = DateTime.UtcNow;
+
+            var dither = await task.ConfigureAwait(false);
+            Assert.That(DateTime.UtcNow - started, Is.GreaterThan(TimeSpan.FromSeconds(1)), "it waited one more settle timeout");
+            Assert.That(dither, Is.EqualTo(new DitherResult("timed-out waiting for guider to settle", StartsUnsettled: true)));
+            Assert.That(svc.TakeStartedUnsettled(), Is.True, "the next light is marked");
+            Assert.That(svc.TakeStartedUnsettled(), Is.False, "only that one");
         }
 
         private const string RefusedSlot = "guide camera 'Alpaca Camera'";
@@ -2979,8 +3903,8 @@ namespace OpenAstroAra.Test {
             var (svc, _) = await OutOfStepAgainstAsync(fake).ConfigureAwait(false);
             using (svc) {
                 using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await Assert.ThatAsync(() => svc.StartGuiding(false, null!, bound.Token),
-                    Throws.InstanceOf<InvalidOperationException>().With.Message.Contain(RefusedSlot)).ConfigureAwait(false);
+                await Assert.ThatAsync(() => svc.StartGuidingAsync(false, null!, bound.Token),
+                    Throws.InstanceOf<EquipmentRefusedException>().With.Message.Contain(RefusedSlot)).ConfigureAwait(false);
                 Assert.That(fake.ReceivedMethods, Has.No.Member("guide"));
             }
         }
@@ -2992,7 +3916,8 @@ namespace OpenAstroAra.Test {
 
             var (svc, _) = await OutOfStepAgainstAsync(fake).ConfigureAwait(false);
             using (svc) {
-                var result = await OpenAstroAra.Server.Endpoints.EquipmentEndpoints.BuildDarkLibraryAsync(new BuildDarkLibraryRequestDto(), null, svc, CancellationToken.None).ConfigureAwait(false);
+                using var darks = DarksOnGuider.Service(svc);
+                var result = await OpenAstroAra.Server.Endpoints.EquipmentEndpoints.BuildDarkLibraryAsync(new BuildDarkLibraryRequestDto(), null, darks, CancellationToken.None).ConfigureAwait(false);
 
                 var problem = result as Microsoft.AspNetCore.Http.HttpResults.ProblemHttpResult;
                 Assert.That(problem?.StatusCode, Is.EqualTo(409));
@@ -3185,9 +4110,11 @@ namespace OpenAstroAra.Test {
         }
 
 
+        // The live RMS is measured around the mean (as PHD2 does): the errors swing ±raPx so the RMS reads raPx.
         private static async Task GuideStepsAsync(FakeGuider fake, int count, double raPx, double decPx = 0) {
             for (var i = 0; i < count; i++) {
-                await fake.BroadcastAsync(PhdEvents.GuideStep(raDistanceRaw: raPx, decDistanceRaw: decPx)).ConfigureAwait(false);
+                var sign = i % 2 == 0 ? 1 : -1;
+                await fake.BroadcastAsync(PhdEvents.GuideStep(raDistanceRaw: sign * raPx, decDistanceRaw: sign * decPx)).ConfigureAwait(false);
             }
         }
 
@@ -3256,6 +4183,46 @@ namespace OpenAstroAra.Test {
             Assert.That(done.GetProperty("above_align").GetBoolean(), Is.True, "#2072 the daemon says the two disagree");
             Assert.That(await WaitUntilAsync(() => rig.Log.Rows.Count == 1).ConfigureAwait(false), Is.True);
             Assert.That(rig.Log.Rows[0].Reliable, Is.False, "history matches the strip");
+        }
+
+        [Test]
+        public async Task Dec_pulses_the_star_does_not_answer_publish_an_unreliable_residual_with_no_verdict_against_polar_align() {
+            // #2072 — every Dec pulse South while the star creeps North of the lock position: the figure is the pulses
+            // (backlash), so it is not reliable and says nothing about the alignment.
+            await using var rig = await StartPaRigAsync().ConfigureAwait(false);
+            rig.Svc.PolarAlignmentLog = new FixedAlignLog(0.9);
+            await rig.Fake.BroadcastAsync(PhdEvents.StartGuiding()).ConfigureAwait(false);
+            for (var frame = 1; frame <= 20; frame++) {
+                await rig.Fake.BroadcastAsync(PhdEvents.GuideStep(0, 0.02 * frame, frame: frame, decDurationMs: 30, decDirection: "South"))
+                    .ConfigureAwait(false);
+            }
+
+            var done = await DoneAsync(rig).ConfigureAwait(false);
+            Assert.That(done.GetProperty("reliable").GetBoolean(), Is.False);
+            Assert.That(done.TryGetProperty("above_align", out var above) ? above.ValueKind : System.Text.Json.JsonValueKind.Null,
+                Is.EqualTo(System.Text.Json.JsonValueKind.Null), "no disagrees verdict");
+        }
+
+        [Test]
+        public async Task The_published_residual_carries_dec_pulses_unanswered_exactly_when_the_fit_says_so() {
+            // #2072 — the client words the backlash case from this field, so it must follow the fit both ways.
+            await using (var honest = await StartPaRigAsync().ConfigureAwait(false)) {
+                await honest.Fake.BroadcastAsync(PhdEvents.StartGuiding()).ConfigureAwait(false);
+                await honest.GuideAsync(firstFrame: 1, frames: 20).ConfigureAwait(false);
+                var done = await DoneAsync(honest).ConfigureAwait(false);
+                Assert.That(done.GetProperty("dec_pulses_unanswered").GetBoolean(), Is.False, "real drift held by the guider");
+                Assert.That(honest.Events[0].GetProperty("dec_pulses_unanswered").GetBoolean(), Is.False, "always sent, measuring too");
+            }
+            await using var backlash = await StartPaRigAsync().ConfigureAwait(false);
+            await backlash.Fake.BroadcastAsync(PhdEvents.StartGuiding()).ConfigureAwait(false);
+            for (var frame = 1; frame <= 20; frame++) {
+                await backlash.Fake.BroadcastAsync(PhdEvents.GuideStep(0, 0.02 * frame, frame: frame, decDurationMs: 30, decDirection: "South"))
+                    .ConfigureAwait(false);
+            }
+            var unanswered = await DoneAsync(backlash).ConfigureAwait(false);
+            Assert.That(unanswered.GetProperty("dec_pulses_unanswered").GetBoolean(), Is.True);
+            Assert.That(await WaitUntilAsync(() => backlash.Log.Rows.Count == 1).ConfigureAwait(false), Is.True);
+            Assert.That(backlash.Log.Rows[0].DecPulsesUnanswered, Is.True, "the logged row says so too");
         }
 
         [Test]

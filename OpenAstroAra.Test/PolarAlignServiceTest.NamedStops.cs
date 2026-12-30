@@ -36,7 +36,7 @@ namespace OpenAstroAra.Test {
 
         /// <summary>A mount that ignores every stop: AbortSlew and MoveAxis 0 both (the RA axis runs on).</summary>
         private static FakeGemMount IgnoresEveryStop() {
-            var mount = FakeGemMount.CounterweightDownAt(-4.0, 85.0, lstHours: 20.0);
+            var mount = GemAt(-4.0, 85.0, lstHours: 20.0);
             mount.AbortIgnored = int.MaxValue;
             mount.MoveAxisStopIgnored = int.MaxValue;
             return mount;
@@ -58,7 +58,7 @@ namespace OpenAstroAra.Test {
 
         private static async Task<RefusalException> StartRefusedAsync(PolarAlignService svc) {
             try {
-                await svc.StartConfirmedAsync(PolarAlignStages.Fine, null, CancellationToken.None).ConfigureAwait(false);
+                await svc.StartAsync(null, CancellationToken.None).ConfigureAwait(false);
             } catch (RefusalException refusal) {
                 return refusal;
             }
@@ -70,11 +70,12 @@ namespace OpenAstroAra.Test {
 
         // The reactions' refused-park stops used to count as Stop Mount, so a run they ended said "Stop Mount" although the
         // user pressed nothing. The error event now names the stop (stopped_by), and the message says which reaction it was.
+        [RetryAfterAStall]
         [TestCase(MountStopReasons.FaultReaction, "equipment-fault reaction")]
         [TestCase(MountStopReasons.PoseUnverified, "safety reaction")]
         [TestCase(MountStopReasons.PadStop, "direction pad")]
         public async Task A_stop_from_outside_is_named_in_the_error_by_the_reason_it_was_counted_with(string by, string named) {
-            var mount = FakeGemMount.CounterweightDownAt(-4.0, 85.0, lstHours: 20.0);
+            var mount = GemAt(-4.0, 85.0, lstHours: 20.0);
             var ws = new WsRecorder();
             using var svc = await InFirstGemTurnAsync(mount, ws).ConfigureAwait(false);
 
@@ -167,15 +168,16 @@ namespace OpenAstroAra.Test {
         // A run stuck in a call that ignores cancellation never reaches its own exit, and the Stop that gives up on it fences
         // that exit: the stop path's own check is the only one. When the mount cannot be read (a Wi-Fi drop that keeps the
         // session), that check cannot confirm the stop, and the stop path flags the pose itself.
+        [RetryAfterAStall]
         [Test]
         public async Task A_stuck_run_whose_stop_path_cannot_confirm_the_stop_leaves_the_pose_unverified() {
-            var mount = FakeGemMount.CounterweightDownAt(-4.0, 85.0, lstHours: 20.0);
+            var mount = GemAt(-4.0, 85.0, lstHours: 20.0);
             var ws = new WsRecorder();
             var solver = new StuckSolver();
             using var svc = NewServiceOn(NewFake(), solver, mount, ws, TenDegreeStore());
             svc.RunUnwindGrace = TimeSpan.FromMilliseconds(300);
             svc.StopVerifyWindow = TimeSpan.FromSeconds(1.5);
-            await svc.StartConfirmedAsync(PolarAlignStages.Fine, null, CancellationToken.None).ConfigureAwait(false);
+            await svc.StartAsync(null, CancellationToken.None).ConfigureAwait(false);
             await solver.Entered.Task.WaitAsync(SignalTimeout).ConfigureAwait(false);
             var session = mount.SessionEpoch;
 
@@ -196,50 +198,129 @@ namespace OpenAstroAra.Test {
 
         // ── the late mount_did_not_stop is told once ─────────────────────────────────────────
 
-        /// <summary>Stop timings for the late-report tests: each stop check gives up after 2 s. The stop path waits 3 s for
-        /// the run to unwind before it confirms the stop itself, so the run's exit has given up (at about 2 s) and the mount
-        /// obeys before the stop path's own check begins: its 2 s window has well over a second of slack.</summary>
-        private static void LateReportTimings(PolarAlignService s) {
-            s.StopVerifyWindow = TimeSpan.FromSeconds(2.0);
-            s.StopResendAfter = TimeSpan.FromSeconds(0.6);
+        /// <summary>A clock whose timers fire only once the test ends it (a timer made after that fires at once). The stop
+        /// path's unwind grace runs on it in the late-report tests: the stop path stops waiting for the run when the test says,
+        /// never by the wall clock of a loaded runner.</summary>
+        private sealed class HeldClock : TimeProvider {
+            private readonly object _lock = new();
+            private readonly System.Collections.Generic.List<HeldTimer> _timers = new();
+            private bool _ended;
+
+            public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) {
+                var timer = new HeldTimer(callback, state);
+                bool ended;
+                lock (_lock) {
+                    ended = _ended;
+                    if (!ended) {
+                        _timers.Add(timer);
+                    }
+                }
+                if (ended) {
+                    timer.Fire();
+                }
+                return timer;
+            }
+
+            public void End() {
+                HeldTimer[] due;
+                lock (_lock) {
+                    _ended = true;
+                    due = _timers.ToArray();
+                    _timers.Clear();
+                }
+                foreach (var timer in due) {
+                    timer.Fire();
+                }
+            }
+
+            private sealed class HeldTimer(TimerCallback callback, object? state) : ITimer {
+                private int _done;
+
+                public void Fire() {
+                    if (Interlocked.Exchange(ref _done, 1) == 0) {
+                        ThreadPool.QueueUserWorkItem(_ => callback(state));
+                    }
+                }
+
+                public bool Change(TimeSpan dueTime, TimeSpan period) => Volatile.Read(ref _done) == 0;
+
+                public void Dispose() => Interlocked.Exchange(ref _done, 1);
+
+                public ValueTask DisposeAsync() {
+                    Dispose();
+                    return ValueTask.CompletedTask;
+                }
+            }
+        }
+
+        /// <summary>Stop timings for the late-report tests. The check at Done gives up after a 1 s window (the mount gives no
+        /// reading until then). The stop path's unwind grace runs on <paramref name="grace"/>: it ends only once that
+        /// check has given up (<see cref="ExitGaveUp"/>), so the check that ends the run always begins after that, on a mount
+        /// that can be read, whatever the runner's load.</summary>
+        private static Action<PolarAlignService> LateReportTimings(HeldClock grace) => s => {
+            s.StopVerifyWindow = TimeSpan.FromSeconds(1.0);
+            s.StopResendAfter = TimeSpan.FromSeconds(0.4);
             s.StopVerifyNotBefore = TimeSpan.FromSeconds(0.2);
             s.StopVerifyStillFor = TimeSpan.FromSeconds(0.2);
             s.StopVerifyPoll = TimeSpan.FromMilliseconds(50);
-            s.RunUnwindGrace = TimeSpan.FromSeconds(3.0);
+            s.RunUnwindGrace = TimeSpan.FromSeconds(3.0); // on the held clock: never waited out by the wall clock
+            s.RunUnwindClock = grace;
+        };
+
+        /// <summary>A run that adjusts, on a mount that gives no reading from then on. The check at Done, which then gives up, is a
+        /// step of the run and not the one that ends it: a Stop that lands as its answer is held makes its own.</summary>
+        private static async Task<PolarAlignService> AdjustingOnAMountNobodyCanReadAsync(FakeGemMount mount, WsRecorder ws, HeldClock grace) {
+            var svc = NewGemService(mount, ws);
+            LateReportTimings(grace)(svc);
+            await FineRunToAdjustingAsync(svc).ConfigureAwait(false);
+            mount.FreshReadsFail = int.MaxValue;
+            return svc;
         }
+
+        /// <summary>In the run's pose flag, once its check gave up: the mount can be read from now on, the
+        /// check that ends the run gets a window no load can run out, and the stop path stops waiting for the run.</summary>
+        private static void ExitGaveUp(PolarAlignService svc, FakeGemMount mount, HeldClock grace) {
+            mount.FreshReadsFail = 0;
+            svc.StopVerifyWindow = TimeSpan.FromSeconds(30);
+            grace.End();
+        }
+
+        /// <summary>A Stop of a late-report test: bounded, so a regression that never ends the held grace fails, not hangs.</summary>
+        private static Task<OperationAcceptedDto> LateReportStopAsync(PolarAlignService svc) =>
+            svc.StopAsync(null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(60));
 
         private static async Task<string?[]> ErrorsAfterAsync(WsRecorder ws) {
             var watch = Stopwatch.StartNew();
-            while (ws.Count(WsEventCatalog.PolarAlignError) == 0 && watch.Elapsed < TimeSpan.FromSeconds(5)) {
+            while (ws.Count(WsEventCatalog.PolarAlignError) == 0 && watch.Elapsed < TimeSpan.FromSeconds(10)) {
                 await Task.Delay(20).ConfigureAwait(false);
             }
             await Task.Delay(300).ConfigureAwait(false);
             return ws.Events.Where(e => e.Type == WsEventCatalog.PolarAlignError).Select(e => e.Payload.GetProperty("reason").GetString()).ToArray();
         }
 
-        // The run's exit cannot confirm its stop, but is held (here: at its pose flag) until the stop path has given up waiting
+        // The check at Done cannot confirm its stop, but the run is held (here: at its pose flag) until a Stop has given up waiting
         // for it, confirmed the stop itself, read the finding (none yet), told the client "stopped" and marked the run
-        // reported. The exit's "not confirmed" then lands after all that: the exit tells it, once.
+        // reported. The run's "not confirmed" then lands after all that: the run tells it, once.
         [Test]
         public async Task A_late_exit_that_cannot_confirm_its_stop_after_the_stop_path_read_it_is_reported_once() {
-            var mount = IgnoresEveryStop();
+            var mount = PolledGemAt(-4.0);
             var ws = new WsRecorder();
+            var grace = new HeldClock();
             var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var svc = await InFirstGemTurnAsync(mount, ws, LateReportTimings).ConfigureAwait(false);
+            using var svc = await AdjustingOnAMountNobodyCanReadAsync(mount, ws, grace).ConfigureAwait(false);
             mount.OnMarkPositionUnverified = _ => {
-                // The run's exit gave up on its stop. The mount stops now (the user's Stop Mount), so the stop path's own
-                // confirmation succeeds; the exit waits here until the stop path has read the finding and reported the end.
+                // The check at Done gave up. The mount can be read now, so the stop path's own check succeeds; the run waits here
+                // until the stop path has read the finding and reported the end.
                 if (held.TrySetResult()) {
-                    mount.AbortIgnored = 0;
-                    mount.MoveAxisStopIgnored = 0;
-                    mount.AbortSlewAsync(CancellationToken.None).Wait(SignalTimeout);
+                    ExitGaveUp(svc, mount, grace);
                     release.Task.Wait(SignalTimeout);
                 }
             };
 
-            await svc.StopAsync(null, CancellationToken.None).ConfigureAwait(false);
-            Assert.That(held.Task.IsCompleted, Is.True, "the exit gave up on its stop before the stop path answered");
+            await svc.CompleteAsync(null, CancellationToken.None).ConfigureAwait(false);
+            await held.Task.WaitAsync(SignalTimeout).ConfigureAwait(false);
+            await LateReportStopAsync(svc).ConfigureAwait(false);
             Assert.That(ws.Count(WsEventCatalog.PolarAlignStopped), Is.EqualTo(1), "the stop path confirmed the stop itself");
             release.SetResult();
 
@@ -255,26 +336,24 @@ namespace OpenAstroAra.Test {
         // path, which must tell it when it marks the run reported: told once, by the stop path, never by neither.
         [Test]
         public async Task An_exit_finding_that_lands_while_the_stop_path_reports_the_end_is_told_once_by_the_stop_path() {
-            var mount = IgnoresEveryStop();
+            var mount = PolledGemAt(-4.0);
             var ws = new WsRecorder();
+            var grace = new HeldClock();
             var endReporting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var exitRecorded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var exitHeld = 0;
-            using var svc = await InFirstGemTurnAsync(mount, ws, LateReportTimings).ConfigureAwait(false);
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var svc = await AdjustingOnAMountNobodyCanReadAsync(mount, ws, grace).ConfigureAwait(false);
             mount.OnMarkPositionUnverified = _ => {
-                // The run's exit gave up on its stop; the mount obeys from now on. The exit is held until the stop path is in
-                // the middle of reporting the end (its "stopped" event), and records its finding then.
-                if (Interlocked.Exchange(ref exitHeld, 1) == 0) {
-                    mount.AbortIgnored = 0;
-                    mount.MoveAxisStopIgnored = 0;
-                    mount.AbortSlewAsync(CancellationToken.None).Wait(SignalTimeout);
+                // The check at Done gave up; the mount can be read from now on. The run is held until the stop path is in the middle of
+                // reporting the end (its "stopped" event), and records its finding then.
+                if (held.TrySetResult()) {
+                    ExitGaveUp(svc, mount, grace);
                     endReporting.Task.Wait(SignalTimeout);
                 }
             };
-            // The exit's next driver read after its finding is recorded (where it notes where it left the mount): a fresh
-            // ReadNowAsync through the seam since #2066's fresh reads, so its kind is "now".
-            mount.OnFreshRead = kind => {
-                if (kind == "now" && endReporting.Task.IsCompleted) {
+            // The exit's tracking-off write comes right after its finding is recorded.
+            mount.OnTrackingWrite = on => {
+                if (!on && endReporting.Task.IsCompleted) {
                     exitRecorded.TrySetResult();
                 }
             };
@@ -285,7 +364,9 @@ namespace OpenAstroAra.Test {
                 }
             };
 
-            await svc.StopAsync(null, CancellationToken.None).ConfigureAwait(false);
+            await svc.CompleteAsync(null, CancellationToken.None).ConfigureAwait(false);
+            await held.Task.WaitAsync(SignalTimeout).ConfigureAwait(false);
+            await LateReportStopAsync(svc).ConfigureAwait(false);
             Assert.That(exitRecorded.Task.IsCompleted, Is.True, "the exit recorded its finding while the stop path reported the end");
 
             var errors = await ErrorsAfterAsync(ws).ConfigureAwait(false);

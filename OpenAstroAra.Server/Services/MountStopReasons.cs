@@ -19,7 +19,9 @@ namespace OpenAstroAra.Server.Services;
 /// (<see cref="ITelescopeService.AbortEpoch"/>, read back by <see cref="ITelescopeService.AbortReasonSince"/>). Each sender
 /// counts its stop under its own name, so a routine the stop ends (Polar Align) can say what stopped it, and the
 /// <c>slew_aborted</c> event names it too. The tokens are on the wire (<c>polar_align.error</c>'s <c>stopped_by</c>, the
-/// <c>slew_aborted</c> event's <c>reason</c>): never rename one.
+/// <c>slew_aborted</c> event's <c>reason</c>): never rename one. A new reason that parks the mount or takes it from a
+/// routine must also join <c>SequencerService.StopsThatParkTheMount</c> (#1589), or Resume after a failed meridian flip
+/// may undo that park.
 /// </summary>
 public static class MountStopReasons {
 
@@ -56,6 +58,14 @@ public static class MountStopReasons {
 
     /// <summary>The equipment-fault park taking the mount from Polar Align (<see cref="IPolarAlignService.StopForTakeoverAsync"/>).</summary>
     public const string FaultPark = "fault_park";
+
+    /// <summary>End Night's and the unattended shutdown's ladder taking the mount from the routines on the rig (#2142;
+    /// the same text as before for Polar Align's log).</summary>
+    public const string Shutdown = "shutdown";
+
+    /// <summary>A plan starts, and Ara stops the last move of the twilight flats it had started by itself (#1185). Only on
+    /// the <c>slew_aborted</c> event: it is not in the stop count.</summary>
+    public const string SkyFlats = "sky_flats";
 
     /// <summary>Who stopped the mount, for an English sentence: "the mount was stopped (…)". Null or unknown reads as
     /// Stop Mount, the stop with no other name.</summary>

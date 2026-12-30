@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -17,11 +17,16 @@ import 'package:openastroara/state/simple_messages_state.dart';
 import 'package:openastroara/state/simple_mode_state.dart';
 import 'package:openastroara/theme/ara_colors.dart';
 
+import '../../support/refused_answer.dart';
+
 /// A rotator that records what it was asked to do.
 class _Rotator extends RotatorNotifier {
   _Rotator(this.json);
   final Map<String, dynamic> json;
   final calls = <String>[];
+
+  /// What a refused command throws.
+  Object error = StateError('Rotator is moving');
 
   /// The rotator refuses the next move.
   bool refuse = false;
@@ -34,7 +39,7 @@ class _Rotator extends RotatorNotifier {
   @override
   Future<bool> move(double targetAngleDeg, {bool useSkyAngle = false}) async {
     calls.add('move ${targetAngleDeg.toStringAsFixed(1)}${useSkyAngle ? ' sky' : ''}');
-    if (refuse) throw StateError('Rotator is moving');
+    if (refuse) throw error;
     return true;
   }
 
@@ -44,7 +49,7 @@ class _Rotator extends RotatorNotifier {
   @override
   Future<bool> sync(double skyAngleDeg) async {
     calls.add('sync ${skyAngleDeg.toStringAsFixed(1)}');
-    if (refuseSync) throw StateError('Rotator is moving');
+    if (refuseSync) throw error;
     return true;
   }
 
@@ -54,7 +59,7 @@ class _Rotator extends RotatorNotifier {
   @override
   Future<bool> halt() async {
     calls.add('halt');
-    if (refuseHalt) throw StateError('Rotator did not answer');
+    if (refuseHalt) throw error;
     return true;
   }
 }
@@ -147,7 +152,6 @@ void main() {
   testWidgets('the sky angle big on the left, the mechanical angle under it, the dial on the right; no step picker',
       (tester) async {
     await _pump(tester, _wire());
-    expect(find.text('Rotator · Falcon'), findsOneWidget);
     expect(find.text('92°'), findsOneWidget);
     expect(find.text('88°'), findsOneWidget);
     expect(tester.getRect(_dial).left, greaterThan(tester.getRect(find.text('92°')).right));
@@ -336,16 +340,18 @@ void main() {
     expect(find.byKey(const Key('simple-rotator-go')), findsNothing, reason: 'no separate Rotate button');
   });
 
-  testWidgets('the middle shows Start: green play with a target, grey and taking no tap with none', (tester) async {
+  testWidgets('the middle shows Start: a play triangle on blue with a target, grey and taking no tap with none', (tester) async {
     final (_, r) = await _pump(tester, _wire());
     Icon play() => tester.widget<Icon>(find.descendant(of: _hub, matching: find.byType(Icon)));
+    Color? fill() => tester.widget<Material>(find.ancestor(of: _hub, matching: find.byType(Material)).first).color;
     expect(play().icon, Icons.play_arrow);
-    expect(play().color, isNot(AraColors.accentConnected));
+    expect(fill(), isNot(AraColors.selectionBg));
     await tester.tap(_hub);
     await tester.pump();
     expect(r.calls, isEmpty);
     await _turn(tester, 17.5);
-    expect(play().color, AraColors.accentConnected);
+    expect(fill(), AraColors.selectionBg);
+    expect(play().color, AraColors.selectionFg);
     expect(find.descendant(of: _hub, matching: find.byType(SimpleStopSquare)), findsNothing);
   });
 
@@ -435,7 +441,12 @@ void main() {
     await tester.pump();
     expect(find.text('Moving to 75°…'), findsOneWidget);
     final square = tester.widget<SimpleStopSquare>(find.descendant(of: _hub, matching: find.byType(SimpleStopSquare)));
-    expect(square.color, AraColors.accentError, reason: 'Start became Stop');
+    expect(square.color, AraColors.onEmergencyStop, reason: 'Start became Stop');
+    expect(
+      tester.widget<Material>(find.ancestor(of: _hub, matching: find.byType(Material)).first).color,
+      AraColors.emergencyStop,
+      reason: 'on red, as the Stop button that it is sideways',
+    );
     expect(_goLabel(tester), 'Stop the rotator');
     await tester.tap(_hub);
     await tester.pump();
@@ -484,6 +495,22 @@ void main() {
     await tester.pump();
     final pill = c.read(simpleMessagesProvider).single;
     expect((pill.kind, pill.title), (SimpleMessageKind.error, "Couldn't move the rotator"));
+  });
+
+  testWidgets('a move, a sync or a stop the rig refuses because no rotator is connected says so in a pill (#2366)', (tester) async {
+    for (final (runtime, act) in [('idle', _go), ('idle', _sync), ('moving', _hub)]) {
+      final (c, r) = await _pump(tester, _wire(runtime: runtime));
+      r
+        ..refuse = true
+        ..refuseSync = true
+        ..refuseHalt = true
+        ..error = refusedAnswer('rotator-not-connected');
+      if (runtime == 'idle') await _turn(tester, 17.5);
+      await tester.tap(act);
+      await tester.pump();
+      expect(r.calls, hasLength(1));
+      expect(c.read(simpleMessagesProvider).single.detail, 'No rotator is connected. Connect it, then try again.');
+    }
   });
 
   testWidgets('a rotator that never starts moving says so in a pill after 3 s', (tester) async {

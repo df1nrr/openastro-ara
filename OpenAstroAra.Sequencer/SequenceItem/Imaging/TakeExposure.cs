@@ -17,8 +17,8 @@ using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Core.Model.Equipment;
 using OpenAstroAra.Core.Utility;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Equipment.Model;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.Interfaces;
 using OpenAstroAra.Sequencer.Utility;
 using OpenAstroAra.Sequencer.Validations;
@@ -34,24 +34,23 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Imaging {
     /// (<c>ExposureTime</c>/<c>Gain</c>/<c>Offset</c>/<c>Binning</c>/<c>ImageType</c>/
     /// <c>ExposureCount</c>) is NINA-verbatim so imported sequences and the §38.7 starter templates
     /// resolve via the §38k-6 type remap. Execution is ARA-native: the instruction builds a
-    /// <see cref="CaptureSequence"/> and hands it to <see cref="IImagingMediator.CaptureImage"/>,
+    /// <see cref="CaptureSequence"/> and hands it to <see cref="IImagingRole.CaptureImage"/>,
     /// whose server implementation runs the full §14e pipeline (expose → download → §72 FITS →
-    /// §28 catalog) — the returned <c>IExposureData</c> is deliberately ignored (the frame is
-    /// already persisted server-side; the WPF-era in-memory image pipeline is not ported).
+    /// §28 catalog).
     /// </summary>
     [JsonObject(MemberSerialization.OptIn)]
-    public class TakeExposure : SequenceItem, IValidatable, IExposureItem, IEstimatesOwnDuration {
+    public class TakeExposure : SequenceItem, IValidatable, IExposureItem, IEstimatesOwnDuration, IStartsWhenReady {
 
-        private readonly ICameraMediator cameraMediator;
-        private readonly IImagingMediator imagingMediator;
+        private readonly ICameraRole camera;
+        private readonly IImagingRole imaging;
 
-        public TakeExposure(ICameraMediator cameraMediator, IImagingMediator imagingMediator) {
-            this.cameraMediator = cameraMediator;
-            this.imagingMediator = imagingMediator;
+        public TakeExposure(ICameraRole camera, IImagingRole imaging) {
+            this.camera = camera;
+            this.imaging = imaging;
             Binning = new BinningMode(1, 1);
         }
 
-        private TakeExposure(TakeExposure cloneMe) : this(cloneMe.cameraMediator, cloneMe.imagingMediator) {
+        private TakeExposure(TakeExposure cloneMe) : this(cloneMe.camera, cloneMe.imaging) {
             CopyMetaData(cloneMe);
         }
 
@@ -148,7 +147,29 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Imaging {
             set { issues = value; RaisePropertyChanged(); }
         }
 
+        // The plan asks this item before it starts (SequentialStrategy), so whatever has to wait goes back to the plan.
+        private bool askedBeforeStart;
+
+        /// <summary>A light or dark waits for a cold sensor after the cooler stopped. A cooler that does not come back
+        /// pauses the run, and after Resume the plan's triggers are asked before the light.</summary>
+        public async Task<bool> WaitUntilReady(IProgress<ApplicationStatus> progress, CancellationToken token) {
+            if ((ItemUtility.GetRootContainer(Parent) as IPauseGateHost)?.PauseGate is not { } gate) {
+                return true; // nothing can pause here: the capture itself waits, or refuses
+            }
+            askedBeforeStart = true;
+            try {
+                if (await OwedGuiding.StartAsync(this, progress, token)) {
+                    return false; // it can calibrate for minutes: the triggers (a flip) come before the light
+                }
+                return !await imaging.WaitForColdSensor(ImageType, token, progress);
+            } catch (CoolerStoppedException ex) {
+                await UserFixablePause.WaitAsync(gate, "Take exposure", ex, progress, token);
+                return false;
+            }
+        }
+
         public override async Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
+            await OwedGuiding.StartAsync(this, progress, token); // a parallel block does not ask before the start
             var sequence = new CaptureSequence(
                 ExposureTime,
                 string.IsNullOrWhiteSpace(ImageType) ? ImageTypes.LIGHT : ImageType,
@@ -158,19 +179,26 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Imaging {
                 Gain = Gain,
                 Offset = Offset,
                 Night = CalibrationFiling.ParseNight(CalibrationNight),
+                WaitsInPlan = askedBeforeStart,
             };
+            var tried = false;
             // A missing storage disk or a lost camera parks the run awaiting the user and Resume takes
             // the frame again — never a failed frame per exposure (2026-10-16: the drive fell off, every
             // frame failed at once and the run dithered between them for half an hour; 2026-10-21: the
             // camera dropped off USB in the flats and every bias and dark failed). No pause gate
             // (validation, standalone execution) fails the instruction as before.
-            // The capture pipeline persists the frame server-side; the in-memory exposure data is
-            // deliberately discarded (see class doc).
             // The TARGET's name, not the imaging loop's ("Imaging"): frames file under the target folder
             // and the catalog's target_name (the night of 2026-10-02 they all landed under "Imaging").
-            _ = await UserFixablePause.RetryAfterUserFixAsync(this, "Take exposure",
-                () => imagingMediator.CaptureImage(sequence, token, progress,
-                    CalibrationFiling.Target(CalibrationTarget) ?? ItemUtility.ResolveTargetName(this) ?? Parent?.Name ?? string.Empty),
+            await UserFixablePause.RetryAfterUserFixAsync(this, "Take exposure",
+                () => {
+                    if (tried && askedBeforeStart) {
+                        // The mount tracked on during the pause: the triggers (a flip) come before the frame.
+                        throw new SequenceItemNotReadyException("the run was paused");
+                    }
+                    tried = true;
+                    return imaging.CaptureImage(sequence, token, progress,
+                        CalibrationFiling.Target(CalibrationTarget) ?? ItemUtility.ResolveTargetName(this) ?? Parent?.Name ?? string.Empty);
+                },
                 progress, token);
             // Atomic: a ParallelContainer can drive concurrent executions, and a lost update would
             // persist a wrong count through the [JsonProperty] backing field.
@@ -180,7 +208,7 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Imaging {
 
         public bool Validate() {
             var i = new List<string>();
-            if (!cameraMediator.GetInfo().Connected) {
+            if (!camera.GetReading().Connected) {
                 i.Add(Loc.Instance["LblCameraNotConnected"]);
             }
             // A NINA import or hand-edited sequence can carry a non-positive exposure; catch it here
@@ -207,6 +235,7 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Imaging {
             Array.Exists(RecognizedImageTypes, t => string.Equals(t, imageType, StringComparison.OrdinalIgnoreCase));
 
         public override void AfterParentChanged() {
+            askedBeforeStart = false;
             Validate();
         }
 

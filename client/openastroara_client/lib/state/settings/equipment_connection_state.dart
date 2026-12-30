@@ -25,31 +25,19 @@ enum EquipmentDeviceType {
   safetyMonitor,
   // Multi-instance: unlike the others, several Switch devices can be connected at
   // once (addressed by Alpaca device number). The selection/connect UI handles that.
-  switchDevice,
+  switchDevice;
+
+  /// After a bad reading the rig waits for it until somebody disconnects it, so
+  /// a lost one offers Disconnect too (#1901).
+  bool get watchesWeather => this == weather || this == safetyMonitor;
 }
 
 class EquipmentConnectionSettings {
-  // Single map keyed by device type. EVERY type defaults to auto-connect on:
-  // boot-time auto-connect only attempts devices the user actually connected
-  // before (the daemon's remembered store), so an all-on default is safe for
-  // unconfigured types and a working rig comes back by itself after a reboot.
+  // Single map keyed by device type, as the rig holds it (ADR 0015: no client
+  // default; the daemon's normalizer fills every type).
   final Map<EquipmentDeviceType, bool> autoConnectOnBoot;
 
-  const EquipmentConnectionSettings({
-    this.autoConnectOnBoot = const {
-      EquipmentDeviceType.camera: true,
-      EquipmentDeviceType.mount: true,
-      EquipmentDeviceType.focuser: true,
-      EquipmentDeviceType.filterWheel: true,
-      EquipmentDeviceType.rotator: true,
-      EquipmentDeviceType.guider: true,
-      EquipmentDeviceType.flatPanel: true,
-      EquipmentDeviceType.dome: true,
-      EquipmentDeviceType.weather: true,
-      EquipmentDeviceType.safetyMonitor: true,
-      EquipmentDeviceType.switchDevice: true,
-    },
-  });
+  const EquipmentConnectionSettings({required this.autoConnectOnBoot});
 
   bool autoConnect(EquipmentDeviceType t) => autoConnectOnBoot[t] ?? true;
 
@@ -77,6 +65,9 @@ class EquipmentConnectionNotifier
   @override
   Future<Tagged<EquipmentConnectionSettings>> fetch(ProfileApi api) =>
       api.getEquipmentConnectionSection();
+
+  @override
+  Object? wire(EquipmentConnectionSettings value) => ProfileApi.equipmentConnectionToJson(value);
 
   @override
   Future<Tagged<EquipmentConnectionSettings>> send(

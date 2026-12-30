@@ -52,8 +52,16 @@ public static class DeviceTypeExtensions {
         t == DeviceType.FlatDevice ? DeviceType.CoverCalibrator : t;
 }
 
-/// <summary>Connection state machine state. Drives <c>equipment.{type}.state</c> WS events.</summary>
+/// <summary>Connection state machine state. Drives <c>equipment.{type}.state</c> WS events.
+/// #1901 — beside it every device DTO has <c>WaitingForDevice</c>: true while the device did not answer the connect on
+/// boot and Ara keeps trying by itself. The state stays <c>error</c> meanwhile, also during a try.
+/// False from the moment the device connected, or somebody connects, disconnects or picks another device.</summary>
 public enum EquipmentConnectionState { Disconnected, Connecting, Connected, Error }
+
+/// <summary>GET /equipment/remembered: the devices a profile remembers (one per type, any number of switches), as
+/// <c>GET /equipment/discover/{type}</c> gives them and <c>POST /equipment/{type}/connect</c> takes them, also the ones that
+/// are switched off. <paramref name="ProfileId"/> is the active profile they belong to; null while no profile exists.</summary>
+public sealed record RememberedEquipmentDto(Guid? ProfileId, IReadOnlyList<DiscoveredDeviceDto> Devices);
 
 /// <summary>Per §6.2 — descriptor returned by <c>GET /api/v1/equipment/{type}</c>.</summary>
 public sealed record DiscoveredDeviceDto(
@@ -90,7 +98,8 @@ public sealed record CameraDto(
     CameraStateDto Runtime,
     // #1663 — the switch port that is THIS camera's own anti-dew heater (paired by serial, see
     // DewHeaterPairing), or null: none, not connected, or not known. Additive; older clients ignore it.
-    DewHeaterDto? DewHeater = null);
+    DewHeaterDto? DewHeater = null,
+    bool WaitingForDevice = false);
 
 /// <summary>#1663 — a camera's heater: the switch's Alpaca UniqueId and the port's id. The level, range and
 /// write permission come from the switch list; writes use the switch set-value path.</summary>
@@ -169,7 +178,8 @@ public sealed record CameraStateDto(
     double? HeatSinkTemperatureC = null,
     // #2076 — true while a cooler Ara switched on does not respond: CoolerOn has read back off
     // for a minute, or on at 0 % power with the sensor well above its set-point and not moving
-    // (a camera with no 12 V). Cleared when the cooler responds, is switched off, or on reconnect.
+    // (a camera with no 12 V). Cleared when the cooler responds, is switched off, or on reconnect; not by
+    // Ara trying the cooler again after a Resume.
     bool CoolerNotResponding = false);
 
 // §64 Live View: a server-driven short-exposure loop that renders the latest
@@ -237,7 +247,8 @@ public sealed record TelescopeDto(
     string Name,
     EquipmentConnectionState State,
     TelescopeCapabilitiesDto? Capabilities,
-    TelescopeStateDto Runtime);
+    TelescopeStateDto Runtime,
+    bool WaitingForDevice = false);
 
 public sealed record TelescopeCapabilitiesDto(
     bool CanSlew, bool CanSync, bool CanPark, bool CanUnpark,
@@ -265,7 +276,11 @@ public sealed record TelescopeCapabilitiesDto(
     // #1264 stage 1 — the mount's spec sheet from AlpacaBridge #815 (`openastro:specs`
     // action), read once per connect. Null when the driver ships no sheet: the client
     // shows "No spec sheet for this mount" and the tracking probe starts from its ladder.
-    MountSpecSheetDto? MountSpecs = null);
+    MountSpecSheetDto? MountSpecs = null,
+    // #2173 — the driver says its FindHome is a real home-sensor search (AlpacaBridge's
+    // `findhomeissensorsearch` action, `sensor_search: true`), read once per connect. False when the
+    // action is not listed or its read fails. A completed Home then trusts the position for every reason.
+    bool HomeIsSensorSearch = false);
 
 /// <summary>#1264 — the bridge's per-driver mount spec sheet (schema <c>openastro.mount-specs/1</c>).
 /// <c>WormPeriodS</c> and <c>PeriodicErrorPpArcsec</c> are the two the unguided prior needs; null means
@@ -302,11 +317,21 @@ public sealed record TelescopeStateDto(
     // names as in SupportedSiderealRates); null when the mount can't report it.
     string? TrackingRate = null,
     // #2070 — the mount's reported position is not trusted (it reported Home right after it
-    // connected, or its position jumped with nothing commanded): GoTo, Park, Home and polar
-    // alignment are refused until the user confirms Home. The reason is one of
+    // connected, or its position jumped with nothing commanded): GoTo, Park and polar alignment
+    // are refused until the user confirms Home (#2173: for stop_unconfirmed only, a Home search that ends at Home is enough). The reason is one of
     // at_home_on_connect | pose_jump_on_reconnect | at_home_without_command | pose_jump_in_session.
     bool PositionUnverified = false,
-    string? PositionUnverifiedReason = null);
+    string? PositionUnverifiedReason = null,
+    // Item L — where the mount says it points, for the "Is the mount at Home?" question and the Mount page: the
+    // altitude and azimuth (degrees, azimuth from north through east) worked out from the mount's RA/Dec, the
+    // profile's site and the daemon's clock (null without a site or a position), and its pier side
+    // ("east" | "west", null when the mount cannot say).
+    double? AltitudeDegrees = null,
+    double? AzimuthDegrees = null,
+    string? SideOfPier = null,
+    // #2367 — the frame of the RA/Dec and target RA/Dec above, as the mount reports it: "J2000" or "JNOW" (as the
+    // mount_epoch of verify-position). Null until it was read.
+    string? MountEpoch = null);
 
 /// <summary>#2070 — one mount whose position is unverified, as the daemon keeps it across restarts.</summary>
 public sealed record MountPoseEntry(string DeviceId, string Reason);
@@ -314,21 +339,31 @@ public sealed record MountPoseEntry(string DeviceId, string Reason);
 /// <summary>#2070 — on-disk shape of the unverified-mount file (<c>mount-pose.json</c>).</summary>
 public sealed record MountPoseFile(IReadOnlyList<MountPoseEntry> Unverified);
 
+/// <summary>#2355 — one read of a mount as <c>PierSideWatch</c> remembers it: what the driver said before the meridian, what it says
+/// now, and where the mount points at <c>AtUtc</c>. <c>Arrived</c>: Ara saw the mount move to a place past the meridian, so the
+/// driver's side counts and <c>SideBeforeMeridian</c> says nothing. On-disk shape of <c>mount-pier-side.json</c>.</summary>
+public sealed record PierSideSeen(string DeviceId, OpenAstroAra.Core.Enums.PierSide SideBeforeMeridian, OpenAstroAra.Core.Enums.PierSide DriverSide,
+    double RaHours, double HourAngleHours, double DecDeg, DateTimeOffset AtUtc, bool Arrived = false);
+
 /// <param name="Force">A slew while a sequence run is in progress stops guiding and pauses the run,
 /// so it is refused (409) unless the caller says it knows: the client asks, then repeats with
 /// <c>force: true</c>. A sync never moves the mount and is never refused.</param>
+/// <param name="Epoch">#2367 — the frame of the two coordinates: <c>J2000</c> or <c>JNOW</c>. The daemon puts them in the
+/// frame the mount reports. With none, a GoTo is in JNOW, and the coordinates of a sync are in the mount's own frame
+/// already and go to it unchanged.</param>
 public sealed record SlewRequestDto(
     double RightAscensionHours,
     double DeclinationDegrees,
     bool? Sync = false,
-    bool? Force = false);
+    bool? Force = false,
+    string? Epoch = null);
 
 public sealed record ParkRequestDto(string? Reason = null);
 
 // Manual axis move: Axis 0 = primary (RA/Az), 1 = secondary (Dec/Alt). Rate is deg/sec
 // (signed: positive/negative for the two directions); Rate 0 stops that axis. #1649 — LeaseMs
 // (optional, clamped to 250–5000): the daemon stops the axis itself unless the move is renewed
-// within it; absent, the move runs until a stop (the Full UI pad).
+// within it (both looks' pads renew while held); absent, the move runs until a stop.
 public sealed record MoveAxisRequestDto(int Axis, double Rate, int? LeaseMs = null);
 
 // Tracking control: start/stop sidereal tracking (the set-point rate is the
@@ -346,7 +381,8 @@ public sealed record FocuserDto(
     string Name,
     EquipmentConnectionState State,
     FocuserCapabilitiesDto? Capabilities,
-    FocuserStateDto Runtime);
+    FocuserStateDto Runtime,
+    bool WaitingForDevice = false);
 
 /// <summary><c>CanSetZero</c> / <c>CanCalibrate</c>: the driver lists the SetZero action (an absolute focuser
 /// only), or Calibrate with CalibrationStatus (it runs to both stops to find its travel).</summary>
@@ -376,7 +412,8 @@ public sealed record FilterWheelDto(
     EquipmentConnectionState State,
     FilterWheelStateDto Runtime,
     IReadOnlyList<FilterSlotDto> Slots,
-    bool Manual = false);
+    bool Manual = false,
+    bool WaitingForDevice = false);
 
 public sealed record FilterSlotDto(int Position, string Name, int FocusOffset);
 
@@ -398,7 +435,8 @@ public sealed record RotatorDto(
     string Name,
     EquipmentConnectionState State,
     RotatorCapabilitiesDto? Capabilities,
-    RotatorStateDto Runtime);
+    RotatorStateDto Runtime,
+    bool WaitingForDevice = false);
 
 public sealed record RotatorCapabilitiesDto(bool CanReverse, double StepSize);
 
@@ -418,7 +456,8 @@ public sealed record DomeDto(
     string Name,
     EquipmentConnectionState State,
     DomeCapabilitiesDto? Capabilities,
-    DomeStateDto Runtime);
+    DomeStateDto Runtime,
+    bool WaitingForDevice = false);
 
 public sealed record DomeCapabilitiesDto(
     bool CanSetShutter, bool CanSetAzimuth, bool CanSyncAzimuth, bool CanPark, bool CanFindHome,
@@ -439,10 +478,13 @@ public sealed record SwitchDto(
     int AlpacaDeviceNumber,
     string Name,
     EquipmentConnectionState State,
-    IReadOnlyList<SwitchPortDto> Ports);
+    IReadOnlyList<SwitchPortDto> Ports,
+    bool WaitingForDevice = false);
 
 /// <param name="Step">The device's <c>SwitchStep</c>; 0 = unknown (#1680).</param>
-public sealed record SwitchPortDto(int Id, string Name, double Value, double Min, double Max, bool CanWrite, double Step = 0);
+/// <param name="WritableIndex">The place of the port among the writable ports, as a Set Switch Value step counts them
+/// (its <c>SwitchIndex</c>); null = a read-only port, or a place that is not sure (#1545).</param>
+public sealed record SwitchPortDto(int Id, string Name, double Value, double Min, double Max, bool CanWrite, double Step = 0, int? WritableIndex = null);
 
 public sealed record SwitchValueRequestDto(int PortId, double Value);
 
@@ -502,7 +544,8 @@ public sealed record ObservingConditionsDto(
     // serialized shapes still deserialize (§25.5.5 pattern).
     double? SkyQualityMagArcsec2 = null,
     // SQM sensor temperature (°C) — Alpaca SkyTemperature.
-    double? SkyTemperatureC = null);
+    double? SkyTemperatureC = null,
+    bool WaitingForDevice = false);
 
 // ─── SafetyMonitor (§10.6 row 9) ──────────────────────────────────────────────
 
@@ -511,7 +554,8 @@ public sealed record SafetyMonitorDto(
     string Name,
     EquipmentConnectionState State,
     bool Safe,
-    string LastTransitionAt);
+    string LastTransitionAt,
+    bool WaitingForDevice = false);
 
 // ─── FlatDevice (§10.6 row 10) ────────────────────────────────────────────────
 
@@ -519,7 +563,8 @@ public sealed record FlatDeviceDto(
     string DeviceId,
     string Name,
     EquipmentConnectionState State,
-    FlatDeviceStateDto Runtime);
+    FlatDeviceStateDto Runtime,
+    bool WaitingForDevice = false);
 
 public sealed record FlatDeviceStateDto(
     string State,    // "cover_open" | "cover_moving" | "cover_closed" | "light_on" | "error"
@@ -551,7 +596,8 @@ public sealed record GuiderDto(
     string DeviceId,
     string Name,
     EquipmentConnectionState State,
-    GuiderStateDto Runtime);
+    GuiderStateDto Runtime,
+    bool WaitingForDevice = false);
 
 /// <summary>Guider runtime snapshot. <c>RmsTotal/Ra/Dec</c> are raw PIXELS over the recent
 /// guide-step window; the <c>*Arcsec</c> twins are the same figures scaled by the guider's
@@ -583,7 +629,16 @@ public sealed record GuiderStateDto(
     System.Collections.Generic.IReadOnlyList<GuiderProfileDto>? Profiles = null,
     /// <summary>#1665 — why the guider does not hold the active profile's guider settings, and how to fix
     /// it. Null when it does, or when that is not known yet.</summary>
-    string? OutOfStepReason = null);
+    string? OutOfStepReason = null,
+    /// <summary>#1871 — the guider lost its guide camera, and why: <c>not_connected</c>, <c>no_pictures</c>,
+    /// <c>bridge_silent</c> (AlpacaBridge does not answer), <c>keeps_dropping</c> or <c>unknown</c>. Null while the
+    /// camera is there. It is set from the drop until real guide pictures come again, whatever <c>State</c> says.</summary>
+    string? GuideCameraLost = null,
+    /// <summary>#1871 — what a guide camera drop ended that no plan brings back. <c>live_view_waits</c>: the looping
+    /// starts again by itself when the camera is back, until someone stops it (the guider's Stop does) or guiding or
+    /// another activity takes the camera. <c>guiding_ended</c>: guiding that a person started; it moves the mount, so it
+    /// stays off, also after the camera is back, until someone starts guiding. Null otherwise.</summary>
+    string? AfterCameraDrop = null);
 
 /// <summary>One guider profile: the daemon's id and its name.</summary>
 public sealed record GuiderProfileDto(int Id, string Name);
@@ -596,6 +651,7 @@ public sealed record GuiderProfileDto(int Id, string Name);
 /// centroid under the lock position while it is Selected; null otherwise), whether multi-star tracking is on, and the other stars the
 /// guider found (<c>Stars</c>, brightest first; empty when it has no image). Coordinates are guide-camera
 /// pixels. Fields the guider could not answer are null, never an error — the picture still shows.
+/// <c>LiveViewWaits</c> (#1871): the guide camera is away and the live view starts again with it; a stop ends that.
 /// </summary>
 public sealed record GuiderLiveDto(
     bool Connected,
@@ -609,7 +665,8 @@ public sealed record GuiderLiveDto(
     double? StarMass,
     bool? MultiStarEnabled,
     IReadOnlyList<GuiderLiveStarDto> Stars,
-    bool HasFrame);
+    bool HasFrame,
+    bool LiveViewWaits = false);
 
 /// <summary>One star the guider sees, in guide-camera pixels.</summary>
 public sealed record GuiderLiveStarDto(double X, double Y, double? Snr, double? Mass, double? Hfd);
@@ -766,7 +823,15 @@ public sealed record GuidingAssistantApplyResultDto(IReadOnlyList<string> Applie
 /// uncertainty is more than 2′ above <c>AlignErrorArcmin</c> (#1731). <c>AlignErrorArcmin</c> is the last
 /// Polar Align result in the 12 h before, for comparison. <c>AboveAlign</c> (#2072) is that second rule on its own:
 /// the two numbers disagree (Dec lost motion inflated the guiding figure, or the mount shifted or the alignment was
-/// wrong); null with no Polar Align result to compare. Hour angle / Dec are the mount's at the end.
+/// wrong); null with no Polar Align result to compare. Stored with the row (<c>pa_residuals.above_align</c>, #2103), so a
+/// listed row carries the verdict given live; null on a row stored before it. Hour angle / Dec are the mount's at the end.
+/// <c>AlignSigmaArcmin</c> (#2072) is that Polar Align result's own 1σ; with it, the two disagree when the value is
+/// above the result by more than twice their combined 1σ, √(<c>UncertaintyArcmin</c>² + <c>AlignSigmaArcmin</c>²)
+/// (without it, an older row, the fixed 2′ margin stands in for the result's error). Stored with the row
+/// (<c>pa_residuals.align_sigma_arcmin</c>), so a listed row is judged as the live one was; null on a row stored before it.
+/// <c>DecPulsesUnanswered</c> (#2072) is true when the star did not answer the Dec pulses (Dec backlash: the pulses went one
+/// way and the star kept moving away from them), so the figure is the pulses, not drift: <c>Reliable</c> is false and
+/// <c>AboveAlign</c> null. Always sent; false while measuring, when unavailable, and on a row stored before it.
 /// </summary>
 public sealed record PaResidualDto(
     Guid Id,
@@ -786,7 +851,9 @@ public sealed record PaResidualDto(
     DateTimeOffset? AlignEndedUtc = null,
     Guid? SessionId = null,
     string? Reason = null,
-    bool? AboveAlign = null);
+    bool? AboveAlign = null,
+    double? AlignSigmaArcmin = null,
+    bool DecPulsesUnanswered = false);
 
 /// <summary>Null host/port mean "use the ACTIVE PROFILE's phd2 host/port" — an
 /// omitted field must not silently repoint a remote-PHD2 profile (e.g. an SBC at
@@ -919,83 +986,27 @@ public sealed record GuiderAlpacaDiscoveryDto(IReadOnlyList<string> Servers);
 
 // ─── Polar Alignment (§10.6 row 12) ───────────────────────────────────────────
 
-/// <summary>The routine's measurements (<see cref="PolarAlignStateDto.Stage"/>), one per Start (#2082): <c>coarse</c> —
-/// from where the user pointed the mount, the three-point seed (two RA-motor turns, three solves) + live adjust loop on the
-/// main camera (slower frames, for the big moves); <c>fine</c> — the same seed + live adjust loop on the guide camera;
-/// <c>check</c> — three guide-camera solves with two RA turns, an exact three-point axis fit, no adjusting. No stage sends
-/// the mount Home, slews it or moves its Dec axis (#2048, NINA's start), and none leads into another.</summary>
+/// <summary>The two measurements of one run (<see cref="PolarAlignStateDto.Stage"/>). <c>align</c>: three points with two
+/// timed RA-motor turns, the three-point axis fit, then the live adjust loop, until Done. <c>verify</c>: from Done on —
+/// the mount goes Home, the axis is measured afresh over the same turn (four points where a fourth fits, else three) and gives its verdict, and the mount goes Home again
+/// (a mount that cannot find Home turns back the way it came instead). Both measure with the profile's
+/// <c>polar_align.camera</c>.</summary>
 public static class PolarAlignStages {
-    public const string Coarse = "coarse";
-    public const string Fine = "fine";
-    public const string Check = "check";
-
-    public static bool IsValid(string? stage) => stage is Coarse or Fine or Check;
+    public const string Align = "align";
+    public const string Verify = "verify";
 }
 
-/// <summary><c>POST /polaralign/start</c> body: the measurement to make (null/absent = fine, #2082), and the user's
-/// confirmation of the start (#2048). The
-/// routine starts from where the mount points now; it moves only with <c>Confirmed</c> true and <c>Direction</c> equal
-/// to the <see cref="PolarAlignStartPlanDto.Direction"/> the user was shown. Without them the start is refused
-/// (<c>polar-align-unconfirmed</c>, with the direction the run would turn now). <c>NewOrigin</c> echoes the plan's
-/// <see cref="PolarAlignStartPlanDto.NewOrigin"/>: a start whose plan changed between a new start pose and a continued
-/// one since the user saw it is refused the same way.
-/// <para>#2083 — <c>HandTurn</c> (NINA's manual mode): the user turns the RA axis by hand (the hand pad, or the clutch)
-/// between the three solves, and the run detects each turn from the solves. Such a run sends the mount no motor move,
-/// no GoTo and no Find Home, never drives a Polar Aligner's motors, and never turns tracking on while it runs (its end
-/// gives back the tracking it found where every run does). Per run, not a profile setting.</para></summary>
-public sealed record PolarAlignStartRequestDto(string? Stage = null, bool Confirmed = false, string? Direction = null, bool NewOrigin = false,
-    bool HandTurn = false);
-
-/// <summary>#2048 — what a confirmed start will do, for the confirm step the user answers before the mount moves
-/// (<c>GET /polaralign/start-plan</c>). <c>Direction</c> (<c>east</c> | <c>west</c>) is the way the RA axis turns
-/// first, chosen away from the meridian from the mount's current pointing; <c>StepDeg</c> is each of the
-/// <c>Turns</c> turns; <c>MaxSweepDeg</c> is how far the run turns the RA axis from where it starts (its two turns:
-/// one measurement per Start, #2082). <c>Stage</c> echoes the request.
-/// <para>#2089 — the session's sweep origin, from RA differences the mount reports (never its clock, LST or absolute
-/// RA): <c>NewOrigin</c> is true when this start's pose becomes Polar Align's origin (the first start since the mount
-/// connected, or the mount was moved by other means since Polar Align last turned it); otherwise
-/// <c>OriginOffsetDeg</c> is how far the RA axis has turned from the origin (signed: + east, − west), and
-/// <c>Direction</c> turns back toward it. No turn takes the axis more than <c>SweepLimitDeg</c> from the
-/// origin (else the <c>polar-align-sweep-limit</c> Refusal).</para>
-/// <para>#2082 — <c>Camera</c> (<see cref="PolarAlignCameras"/>) is the camera the run measures with: <c>main</c> for the
-/// <c>coarse</c> stage ("Rough first"), else the profile's <c>polar_align.camera</c>.</para>
-/// <para>#2083 — <c>HandTurnAvailable</c>: this daemon takes a hand-turn start (<c>hand_turn</c> on
-/// <see cref="PolarAlignStartRequestDto"/>). An older daemon leaves it out, and the app then offers no hand turn: that
-/// daemon would ignore <c>hand_turn</c> and turn the mount with its motor.</para></summary>
-public sealed record PolarAlignStartPlanDto(string? Stage, string Direction, double StepDeg, int Turns, double MaxSweepDeg,
-    bool NewOrigin = true, double OriginOffsetDeg = 0.0, double SweepLimitDeg = 30.0, string Camera = PolarAlignCameras.Guide,
-    bool HandTurnAvailable = true);
-
-/// <summary>#2048 — the user's answer to the confirm step: they were shown the plan and the RA turn direction
-/// (<see cref="PolarAlignStartPlanDto.Direction"/>), and agreed the mount may move. <c>NewOrigin</c> (#2089): the plan
-/// they saw made this pose Polar Align's new origin. <c>HandTurn</c> (#2083): the user turns RA by hand, so the run
-/// moves nothing (<see cref="PolarAlignStartRequestDto"/>).</summary>
-public sealed record PolarAlignStartConfirmation(string Direction, bool NewOrigin = false, bool HandTurn = false);
-
-/// <summary>#2083 — a hand-turn run waiting for the user to turn the RA axis (<c>hand_turn_wait</c> on the status, and
-/// the <c>polar_align.hand_turn</c> payload). <c>Point</c> is the solve it waits for (2 or 3 of three);
-/// <c>Direction</c> (<c>east</c> | <c>west</c>) and <c>TargetDeg</c> are the turn asked for; <c>TurnedDeg</c> is how far
-/// the mount's RA reading says the axis has turned that way since the last point (negative: the other way), null before a
-/// solve and whenever the reading has not moved (the clutch is open: the solves alone give no angle about the RA axis).
-/// <c>Waiting</c> turns false once the turn is taken (the event's last payload for that point).</summary>
-public sealed record PolarAlignHandTurnDto(int Point, string Direction, double TargetDeg, double? TurnedDeg, bool Waiting = true);
-
-/// <summary>The RA turn directions of <see cref="PolarAlignStartPlanDto.Direction"/>.</summary>
-public static class PolarAlignDirections {
-    /// <summary>The mount's RA reading increases: the tube turns toward the east.</summary>
-    public const string East = "east";
-    /// <summary>The mount's RA reading decreases: the tube turns toward the west.</summary>
-    public const string West = "west";
-}
-
-/// <summary>The check stage's three-point result: the axis error against the apparent pole, the
-/// cone half-angle the three pointings sat at (conditioning), how far the solved turns disagreed
-/// with the mount's reported RA turns, the last run's readout for comparison (#2082: <c>FineErrorArcmin</c> keeps its
-/// wire name from when the fine stage led into the check; it is the readout of the last run that ended with one, null
-/// when none did since the daemon started. <c>FineDeltaArcmin</c> is the distance between the two measured axes — alt
+/// <summary>The verify measurement's result, from four points or three: the axis error against the apparent pole, the
+/// cone half-angle the solved pointings sat at (how far the camera looks off the RA axis), how far the solved turns
+/// disagreed with the turns the RA motor was told, the run's adjust readout at Done for comparison
+/// (<c>FineErrorArcmin</c>; <c>FineDeltaArcmin</c> is the distance between the two measured axes — alt
 /// and az both — so a readout of the same size on the other side of the pole still reads as a disagreement), the verdict band
 /// (<c>excellent</c> ≤1′, <c>very_good</c> ≤3′, <c>good</c> ≤10′, <c>rough</c> ≤30′, else <c>far_off</c>), and whether a
-/// point stayed noisy after its retake (#2082, <c>Noisy</c>).</summary>
+/// point stayed noisy after its retake (#2082, <c>Noisy</c>). The <c>*SigmaArcmin</c> fields (#2072) are the fit's 1σ on
+/// each error, from the scatter of each point's frames (a single-frame point counts a floor of 0.15 px at the solving
+/// camera's pixel scale, 1″ when that is unknown); the total's is the rms length of the error vector, √(alt² + az²) of
+/// the two. Null from an older daemon. With them, the verdict band rates the total plus twice its 1σ (#2072), so a
+/// noisy measurement does not read <c>excellent</c>.</summary>
 public sealed record PolarAlignCheckResultDto(
     double AltitudeErrorArcmin,
     double AzimuthErrorArcmin,
@@ -1006,15 +1017,28 @@ public sealed record PolarAlignCheckResultDto(
     double? FineDeltaArcmin,
     string Verdict,
     DateTimeOffset MeasuredAt,
-    // #2082 — a point of the check stayed scattered over 3″ after its retake (polar_align.frames_per_point).
-    bool Noisy = false);
+    // #2082 — a point of the measurement stayed scattered over 3″ after its retake (polar_align.frames_per_point).
+    bool Noisy = false,
+    // #2072 — the fit's 1σ on each error (arcmin).
+    double? AltitudeSigmaArcmin = null,
+    double? AzimuthSigmaArcmin = null,
+    double? TotalSigmaArcmin = null,
+    // How far the solved points lie off one circle (arcseconds, the length of their distances from it): the solves' own noise
+    // when the mount only turned about its axis. It is in the sigmas above. Null for a check of three points, which always lie
+    // on one circle.
+    double? MisfitArcsec = null,
+    // That misfit is far over the noise and is worth 1′ of the result or more: the mount shifted once or did not turn cleanly
+    // during the check. The app says so and offers to measure again.
+    bool TurnNotClean = false);
 
 public sealed record PolarAlignStateDto(
-    // §45 engine states: homing (retired by #2048, never published), seeding (3-point axis measurement: two RA-motor turns),
-    // adjusting (live loop, error fields populated — every stage reaches it through seeding), paused
-    // (5 consecutive failed solves — still retrying), checking (the three check solves), checked
-    // (terminal: CheckResult populated), failed (fatal routine error; see the polar_align.error WS event).
-    string State,    // "idle" | "homing" | "seeding" | "adjusting" | "paused" | "checking" | "checked" | "stopped" | "failed"
+    // §45 engine states: seeding (3-point axis measurement: two RA-motor turns), adjusting (live loop, error
+    // fields populated — reached through seeding), paused (5 consecutive failed solves — still retrying), homing (the
+    // mount is stopped and goes Home: with stage align for Measure again, before the axis is measured afresh; with stage
+    // verify from Done on, before the verify measurement and again after it), checking (the verify measurement's solves,
+    // CheckSolvesTotal of them: four or three), checked (terminal: CheckResult populated; the mount is back Home, or back where
+    // the run started on a mount that cannot find Home), failed (fatal routine error; see the polar_align.error WS event).
+    string State,    // "idle" | "seeding" | "adjusting" | "paused" | "homing" | "checking" | "checked" | "stopped" | "failed"
     double? CurrentErrorArcmin,
     double? AzimuthAdjustmentArcmin,
     double? AltitudeAdjustmentArcmin,
@@ -1023,39 +1047,137 @@ public sealed record PolarAlignStateDto(
     // Single-frame mode: the adjust loop is parked until POST /polaralign/capture.
     bool WaitingForCapture = false,
     PolarAlignLastFrameDto? LastFrame = null,
-    // Which stage is running (PolarAlignStages); null when idle/stopped before any run.
+    // The run's measurement (PolarAlignStages): align until Done, verify from the first homing on; null before any run.
     string? Stage = null,
-    // Always false since #2048: no stage sends the mount Home or waits for it. Kept for older clients.
-    bool WaitingForHome = false,
-    // Check stage: solves done so far (0–3).
+    // The verify measurement: points solved so far (0 to CheckSolvesTotal).
     int CheckSolvesDone = 0,
+    // The verify measurement's verdict, from the moment it is known (the last homing still runs then).
     PolarAlignCheckResultDto? CheckResult = null,
-    // #1565 — the last routine to stop or finish with an error reading outside the rough stage, kept in memory per
+    // #1565 — the last routine to stop or finish with an error reading, kept in memory per
     // daemon boot (like the autofocus run tracker); null until one has. A new run does not clear it: it describes
-    // the last finished one.
+    // the last finished one. A run whose mount shifts (PolarAlignReadoutCautions.MountShifted) does.
     PolarAlignLastResultDto? LastResult = null,
     // #1971 — what the Polar Aligner is doing in this run; null when the rig has none, when Ara cannot
     // drive the one it has, or before the run's first measurement.
     PolarAlignCorrectionDto? Correction = null,
-    // #2072 — a caution on the live readout from the last seed (PolarAlignReadoutCautions), also on each
-    // polar_align.progress event; null when the readout is sound, before the first seed, and outside adjusting/paused.
+    // #2072 — a caution on the live readout (PolarAlignReadoutCautions), also on each polar_align.progress event; null when
+    // the readout is sound, before the first seed, and outside adjusting/paused. mount_shifted stays after a Stop or a
+    // failure too, where the errors are null: it says why.
     string? ReadoutCaution = null,
     // #2082 — the camera this run measures with (PolarAlignCameras); null before the first run.
     string? Camera = null,
     // #2082 — a point of this run's measurement stayed scattered over 3″ after its retake: the readout rests on noisy
     // solves. Also on each polar_align.progress event. False before the first measurement.
     bool MeasurementNoisy = false,
-    // #2083 — the current run, or the last one, turns RA by hand (no motor moves); false before any run.
-    bool HandTurn = false,
-    // #2083 — a hand-turn run waiting for the user's turn; null otherwise.
-    PolarAlignHandTurnDto? HandTurnWait = null);
+    // #2072 — the 1σ of CurrentErrorArcmin, AzimuthAdjustmentArcmin and AltitudeAdjustmentArcmin (arcmin): the fit the
+    // readout rests on (the seed's in the live loop, the verdict's once checked). Null whenever the error is null.
+    // The clients show "aligned" only when error + 2σ is inside the tolerance (Done is not held by it).
+    double? CurrentSigmaArcmin = null,
+    double? AzimuthSigmaArcmin = null,
+    double? AltitudeSigmaArcmin = null,
+    // The total RA spread of this run's measurements (degrees; two turns of half of it, or three of a third for a check of four points), after the safety cut; null before
+    // a run. TurnSpreadNote says in plain words when it is less than polar_align.turn_spread_deg, and why.
+    double? TurnSpreadDeg = null,
+    string? TurnSpreadNote = null,
+    // The live loop's readout: the readings its errors rest on (0 outside it; 1 while a knob turns and in Single mode), their
+    // noise 1σ (arcmin; null before the first live reading; already inside CurrentSigmaArcmin) and whether it is steady: five
+    // or more readings that agree. A live frame that does not solve ends steady, the number stays.
+    int LiveSamples = 0,
+    double? LiveSigmaArcmin = null,
+    bool Steady = false,
+    // The repeat test this run makes (POST /polaralign/precision); null for an align run and before any run.
+    PolarAlignPrecisionDto? Precision = null,
+    // The newest stored repeat test, of any session: for a before/after comparison. Null when none was stored.
+    PolarAlignPrecisionSummaryDto? LastPrecision = null,
+    // The last Guiding Assistant drift measurement of 10 minutes or more, beside this result; null when there is none.
+    PolarAlignDriftCheckDto? DriftCheck = null,
+    // Where this run started (PolarAlignStartModes: "home" or "here"); null before the first run. From here a run never
+    // goes Home: its verify measurement and its repeat test turn back the way they came.
+    string? StartMode = null,
+    // The points of the verify measurement: 4 (the fourth shows whether the mount turned cleanly), or 3 where there is no safe
+    // room or not enough time for a fourth, and in a repeat test. Set when the measurement begins.
+    int CheckSolvesTotal = 3,
+    // #2067 — the run waits before it moves the mount: the mount connected less than 35 s ago, and its driver may still answer with an
+    // old position. Also on each polar_align.stage event.
+    bool WaitingForMount = false);
+
+/// <summary>One measurement of a repeat test: the verify measurement's errors and its stated 1σ (arcmin).</summary>
+public sealed record PolarAlignPrecisionMeasurementDto(
+    double AltitudeErrorArcmin,
+    double AzimuthErrorArcmin,
+    double TotalErrorArcmin,
+    double? TotalSigmaArcmin);
+
+/// <summary>A repeat test (<c>POST /equipment/polaralign/precision</c>): the verify measurement made <c>Count</c> times,
+/// nothing adjusted between them. <c>Spread*</c> is the sample standard deviation of each error across the measurements,
+/// the measured precision (<c>SpreadTotalArcmin</c> = √(sd(alt)² + sd(az)²), comparable with a measurement's stated total
+/// 1σ); null until two are in. <c>StatedSigmaArcmin</c> is the rms of the measurements' stated total 1σ.
+/// <c>Previous</c> is the newest test stored before this one, for a before/after comparison.</summary>
+public sealed record PolarAlignPrecisionDto(
+    int Count,
+    int Done,
+    IReadOnlyList<PolarAlignPrecisionMeasurementDto> Measurements,
+    double? MeanAltitudeArcmin,
+    double? MeanAzimuthArcmin,
+    double? MeanTotalArcmin,
+    double? SpreadAltitudeArcmin,
+    double? SpreadAzimuthArcmin,
+    double? SpreadTotalArcmin,
+    double? StatedSigmaArcmin,
+    DateTimeOffset? FinishedUtc,
+    PolarAlignPrecisionSummaryDto? Previous);
+
+/// <summary>A stored repeat test, in short.</summary>
+public sealed record PolarAlignPrecisionSummaryDto(
+    DateTimeOffset FinishedUtc,
+    int Count,
+    double MeanTotalArcmin,
+    double? SpreadTotalArcmin,
+    double? StatedSigmaArcmin);
+
+/// <summary>The Guiding Assistant's drift-based polar error (the Checklist's Guiding step, a run of 10 minutes or more near
+/// Dec 0 and the meridian), beside Polar Align's own result. <c>LowerBound</c>: the guider says the true error is at least
+/// this. The guider gives no uncertainty: <c>SigmaArcmin</c> is Ara's rough estimate, max(0.5′, 30% of the value), and
+/// <c>Rough</c> says so. <c>Agreement</c> compares it with the Polar Align result shown (the verdict, else the last result,
+/// whose error and 1σ are <c>Compared*</c>): <c>agrees</c>, <c>drift_higher</c>, <c>drift_lower</c>, or null when there is
+/// none. Drift also holds backlash creep, flexure and refraction, so it often reads higher. <c>AfterAlignment</c>: the drift
+/// was measured after that result (a real cross-check); false: it describes an earlier alignment.</summary>
+public sealed record PolarAlignDriftCheckDto(
+    double ErrorArcmin,
+    bool LowerBound,
+    double SigmaArcmin,
+    bool Rough,
+    DateTimeOffset MeasuredUtc,
+    double Seconds,
+    double? DecDeg,
+    string? Agreement,
+    double? ComparedErrorArcmin,
+    double? ComparedSigmaArcmin,
+    bool? AfterAlignment);
+
+/// <summary>The tokens of <see cref="PolarAlignDriftCheckDto.Agreement"/>.</summary>
+public static class PolarAlignDriftAgreement {
+    public const string Agrees = "agrees";
+    public const string DriftHigher = "drift_higher";
+    public const string DriftLower = "drift_lower";
+}
+
+/// <summary><c>POST /equipment/polaralign/precision</c>: how many verify measurements the repeat test makes (2–5; null =
+/// 3).</summary>
+public sealed record PolarAlignPrecisionRequestDto(int? Count = null);
 
 /// <summary>#2072 — the tokens of <see cref="PolarAlignStateDto.ReadoutCaution"/>.</summary>
 public static class PolarAlignReadoutCautions {
-    /// <summary>The camera sits nearly due east or west of the pole's azimuth (|cos ψ| under 0.2): the live readout
-    /// amplifies solve noise in altitude five times or more, and near ψ = ±90° it under-reads the altitude knob. The
-    /// Check (a fresh three-point measurement) is the number to trust.</summary>
+    /// <summary>The camera sits nearly square to the mount axis, due east or west of it (|cos ψ| under 0.2): the live readout
+    /// amplifies solve noise in altitude five times or more, and near ψ = ±90° it reads a turn of the altitude knob
+    /// short or even the wrong way, and the azimuth wrong with it. The verify measurement (the axis measured afresh)
+    /// is the number to trust.</summary>
     public const string AltitudeWeak = "altitude_weak";
+
+    /// <summary>Something besides the two knobs moved while they were turned (the mount slipped, the tripod leans, or the camera
+    /// turned in its holder), so the readout no longer shows where the axis is. It stays until the next measurement: the user
+    /// taps Measure again (<c>POST /equipment/polaralign/remeasure</c>), or Done, whose check measures afresh.</summary>
+    public const string MountShifted = "mount_shifted";
 }
 
 /// <summary>#1971 the Polar Aligner in a running routine, also the payload of <c>polar_align.correction</c>.
@@ -1072,8 +1194,8 @@ public sealed record PolarAlignCorrectionDto(
     string? DeviceText = null,
     int Moves = 0);
 
-/// <summary>#1565 the last polar-align routine's final error (total, arcmin) and when it ended; a Stop in the rough
-/// stage records none. Simple Mode's Night Setup counts polar alignment as done tonight when this is under the green
+/// <summary>#1565 the last polar-align routine's final error (total, arcmin) and when it ended (the adjust readout at Done, then the verdict); a Stop
+/// before the first solve records none. Simple Mode's Night Setup counts polar alignment as done tonight when this is under the green
 /// zone and ended in tonight's observing night.</summary>
 public sealed record PolarAlignLastResultDto(double ErrorArcmin, DateTimeOffset CompletedUtc);
 

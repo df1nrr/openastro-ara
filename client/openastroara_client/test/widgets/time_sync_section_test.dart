@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/server.dart';
@@ -234,6 +234,29 @@ void main() {
       findsOneWidget,
       reason: 'a silently dropped position must not look like success',
     );
+  });
+
+  testWidgets('the manual modal takes a place written with decimal commas', (
+    tester,
+  ) async {
+    final api = _FakeTimeSyncClient(const TimeSyncState(synced: false));
+    await _pump(tester, api);
+    await tester.tap(find.byKey(const ValueKey('time_sync_manual_open')));
+    await tester.pumpAndSettle();
+    for (final (field, text) in [
+      ('lat', '-23,550'),
+      ('lng', '-46,633'),
+      ('alt', '1,760'),
+    ]) {
+      await tester.enterText(
+        find.byKey(ValueKey('time_sync_manual_$field')),
+        text,
+      );
+    }
+    await tester.tap(find.byKey(const ValueKey('time_sync_manual_apply')));
+    await tester.pumpAndSettle();
+    final call = api.lastManual!;
+    expect((call.lat, call.lng, call.alt), (-23.55, -46.633, 1760));
   });
 
   testWidgets('the manual modal refuses latitude without longitude', (

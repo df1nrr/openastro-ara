@@ -1,5 +1,5 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/calibration_status.dart';
@@ -12,6 +12,7 @@ import 'package:openastroara/services/guider_calibration_api.dart';
 import 'package:openastroara/services/guider_equipment_api.dart';
 import 'package:openastroara/services/profile_api.dart';
 import 'package:openastroara/services/saved_server_service.dart';
+import 'package:openastroara/state/guider/guide_darks_state.dart';
 import 'package:openastroara/state/guider/guider_calibration_state.dart';
 import 'package:openastroara/state/guider/guider_equipment_state.dart';
 import 'package:openastroara/state/guider/guider_state.dart';
@@ -20,10 +21,12 @@ import 'package:openastroara/state/saved_server_state.dart';
 import 'package:openastroara/state/settings/phd2_settings_state.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
 import 'package:openastroara/widgets/guider/guider_setup_wizard.dart';
+import '../../support/fake_guide_darks.dart';
+import '../../support/settings_values.dart';
 
 const _server = AraServer(hostname: 'h', port: 5555);
 
-const _daemonSettings = Phd2Settings(
+const _daemonSettings = TestPhd2Settings(
   host: 'rc91.lan',
   port: 4400,
   guiderCamera: 'Old Camera',
@@ -51,7 +54,7 @@ class _FakeProfileApi extends ProfileApi {
   Phd2Settings stored = _daemonSettings;
   // Unconfigured first-run shape: no camera/mount ever selected.
   void makeUnconfigured() =>
-      stored = const Phd2Settings(host: 'rc91.lan', port: 4400);
+      stored = const TestPhd2Settings(host: 'rc91.lan', port: 4400);
   Phd2Settings? lastPut;
   String? lastIfMatch;
   /// The rig's tag for its copy; [savedElsewhere] moves it on.
@@ -201,6 +204,7 @@ typedef _Harness = ({
   _FakeGuiderApi guider,
   _FakeEquipmentApi equipment,
   _FakeCalibrationApi calibration,
+  FakeGuideDarks darks,
 });
 
 Future<_Harness> _pump(WidgetTester tester,
@@ -217,6 +221,7 @@ Future<_Harness> _pump(WidgetTester tester,
   }
   final equipment = _FakeEquipmentApi();
   final calibration = _FakeCalibrationApi();
+  final darks = FakeGuideDarks();
   final names = _FakeAlpacaNames();
   final container = ProviderContainer(overrides: [
     savedServerServiceProvider
@@ -225,6 +230,7 @@ Future<_Harness> _pump(WidgetTester tester,
     guiderApiFactoryProvider.overrideWithValue((_) => guider),
     guiderEquipmentApiFactoryProvider.overrideWithValue((_) => equipment),
     guiderCalibrationApiFactoryProvider.overrideWithValue((_) => calibration),
+    guideDarksApiFactoryProvider.overrideWithValue((_) => darks),
     alpacaDeviceNamesApiProvider.overrideWithValue(names),
     // The darks step watches the build-activity fold, which would otherwise
     // open a real WS connection (leaking reconnect timers into the test).
@@ -242,6 +248,7 @@ Future<_Harness> _pump(WidgetTester tester,
     guider: guider,
     equipment: equipment,
     calibration: calibration,
+    darks: darks,
   );
 }
 
@@ -345,10 +352,11 @@ void main() {
     await tester.tap(find.text('Apply to guider'));
     await tester.pumpAndSettle();
     await _next(tester); // darks — reachable now
-    expect(find.text('Guider setup — Dark library'), findsOneWidget);
+    expect(find.text('Guider setup — Guide darks'), findsOneWidget);
   });
 
-  testWidgets('darks step kicks off the dark-library build', (tester) async {
+  testWidgets('the darks step builds guide darks behind the cap',
+      (tester) async {
     final h = await _pump(tester);
     await _next(tester); // camera
     await _next(tester); // optics
@@ -357,14 +365,20 @@ void main() {
     await tester.tap(find.text('Apply to guider'));
     await tester.pumpAndSettle();
     await _next(tester); // darks
-    await tester.tap(find.text('Build dark library'));
-    // No pumpAndSettle: the indeterminate progress bar animates forever.
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(h.calibration.calls, contains('darks:5:1000:6000'));
-    // Progress surface replaces the controls (indeterminate until a tick).
-    expect(find.byType(LinearProgressIndicator), findsOneWidget);
-    expect(find.textContaining('Capturing dark frames'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('guide-darks-build')));
+    await tester.pump();
+    await tester.pump();
+    expect(h.darks.calls, ['build']);
+    expect(find.byKey(const Key('guide-darks-cap-ask')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('guide-darks-continue')));
+    // No pumpAndSettle: the progress bar animates while it builds.
+    await tester.pump();
+    await tester.pump();
+    expect(h.darks.calls, ['build', 'continue']);
+    expect(find.byKey(const Key('guide-darks-progress')), findsOneWidget);
+    // The free-range dark library build is gone from this step.
+    expect(h.calibration.calls, isEmpty);
   });
 
   testWidgets('Cancel discards the draft — provider untouched',
@@ -439,7 +453,7 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     final h = await _pump(tester,
-        stored: const Phd2Settings(
+        stored: const TestPhd2Settings(
           host: 'rc91.lan',
           port: 4400,
           guiderCamera: 'Old Camera',
@@ -470,7 +484,7 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     final h = await _pump(tester,
-        stored: const Phd2Settings(
+        stored: const TestPhd2Settings(
           host: 'rc91.lan',
           port: 4400,
           guiderCamera: 'Old Camera',

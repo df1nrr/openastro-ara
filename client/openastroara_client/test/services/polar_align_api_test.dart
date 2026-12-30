@@ -2,9 +2,9 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:openastroara/models/polar_align.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/services/polar_align_api.dart';
+import 'package:openastroara/services/refusal.dart';
 
 /// #2048 — the routine's client against a stub daemon that records each
 /// request's receive timeout.
@@ -21,64 +21,95 @@ class _Daemon implements HttpClientAdapter {
   }
 }
 
-/// #2089 — a stub daemon that answers the start plan and records the start's body.
-class _PlanDaemon implements HttpClientAdapter {
-  _PlanDaemon({this.camera});
+/// A stub daemon that records each request's body, and refuses when told to.
+class _StartDaemon implements HttpClientAdapter {
+  _StartDaemon({this.refusal});
 
-  /// The plan's `camera`; null = an older daemon's plan, with no key.
-  final String? camera;
-  Object? startBody;
+  /// A 409 problem body to answer with; null = 202.
+  final String? refusal;
+  final bodies = <Object?>[];
+  final queries = <Map<String, dynamic>>[];
 
   @override
   void close({bool force = false}) {}
 
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
-    if (options.path.endsWith('/start-plan')) {
-      return ResponseBody.fromString(
-        '{"stage":"fine","direction":"west","step_deg":10,"turns":2,"max_sweep_deg":20,'
-        '"new_origin":false,"origin_offset_deg":20.3,"sweep_limit_deg":30'
-        '${camera == null ? '' : ',"camera":"$camera"'}}',
-        200,
-        headers: {
-          Headers.contentTypeHeader: [Headers.jsonContentType],
-        },
-      );
+    bodies.add(options.data);
+    queries.add(options.queryParameters);
+    if (refusal case final body?) {
+      return ResponseBody.fromString(body, 409, headers: {
+        Headers.contentTypeHeader: ['application/problem+json'],
+      });
     }
-    startBody = options.data;
     return ResponseBody.fromString('', 202);
   }
 }
 
 void main() {
-  test('the start plan reads where RA stands from the origin, and the start sends new_origin back (#2089)', () async {
-    final d = _PlanDaemon();
+  test('a start posts no body: no stage, confirmation, direction or plan goes with it', () async {
+    final d = _StartDaemon();
     final api = PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = d);
-    final plan = await api.startPlan(stage: PolarAlignStages.fine);
-    expect((plan.newOrigin, plan.originOffsetDeg, plan.sweepLimitDeg), (false, 20.3, 30.0));
-    await api.start(plan);
-    expect(d.startBody, {'stage': 'fine', 'confirmed': true, 'direction': 'west', 'new_origin': false});
+    await api.start();
+    expect(d.bodies, [null]);
   });
 
-  test('the start plan names the camera the run measures with; a plan without one is the guide camera (#2082)', () async {
-    final main = PolarAlignApi(const AraServer(hostname: 'x', port: 80),
-        dio: Dio()..httpClientAdapter = _PlanDaemon(camera: PolarAlignCameras.main));
-    final older = PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = _PlanDaemon());
-    expect((await main.startPlan(stage: PolarAlignStages.coarse)).camera, PolarAlignCameras.main);
-    expect((await older.startPlan(stage: PolarAlignStages.fine)).camera, PolarAlignCameras.guide);
-  });
-
-  test('an older rig does not take a hand turn; a hand-turn start sends hand_turn, a motor start never does (#2083)', () async {
-    final d = _PlanDaemon();
+  test('a start from here names its mode in the query, still with no body; a plain start names none', () async {
+    final d = _StartDaemon();
     final api = PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = d);
-    final plan = await api.startPlan(stage: PolarAlignStages.fine);
-    expect(plan.handTurnAvailable, isFalse, reason: 'the stub plan has no hand_turn_available: an older rig');
-    await api.start(plan.byHand());
-    expect(d.startBody, {'stage': 'fine', 'confirmed': true, 'direction': 'west', 'new_origin': false, 'hand_turn': true});
-    expect(PolarAlignStartPlan.fromJson({'direction': 'east', 'hand_turn_available': true}).handTurnAvailable, isTrue);
+    await api.start(mode: 'here');
+    await api.start();
+    expect(d.bodies, [null, null]);
+    expect(d.queries, [
+      {'mode': 'here'},
+      <String, dynamic>{},
+    ]);
   });
 
-  test('Stop and Done wait for the daemon to confirm the mount stopped, past the 5 s default (#2048)', () async {
+  test('a start the rig refuses as not safe from here is the polar-align-not-safe-here Refusal with its risks', () async {
+    final d = _StartDaemon(
+      refusal: '{"type":"about:blank","title":"Polar Align cannot turn the mount safely from here","status":409,'
+          '"detail":"…","reason":"polar-align-not-safe-here","risks":"horizon"}',
+    );
+    final api = PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = d);
+    await expectLater(
+      api.start(mode: 'here'),
+      throwsA(isA<Refusal>()
+          .having((r) => r.cause, 'cause', RefusalCause.polarAlignNotSafeHere)
+          .having((r) => r.parameters['risks'], 'risks', 'horizon')),
+    );
+  });
+
+  test('a start the rig refuses for a mount away from Home is the polar-align-not-home Refusal', () async {
+    final d = _StartDaemon(
+      refusal: '{"type":"about:blank","title":"The mount is not at Home","status":409,'
+          '"detail":"Send the mount Home first","reason":"polar-align-not-home"}',
+    );
+    final api = PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = d);
+    await expectLater(
+      api.start(),
+      throwsA(isA<Refusal>().having((r) => r.cause, 'cause', RefusalCause.polarAlignNotHome)),
+    );
+  });
+
+  test('Measure again asks the rig to measure afresh, and a refusal of its turn is the Refusal with its risks', () async {
+    final d = _Daemon();
+    await PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = d).measureAgain();
+    expect(d.seen, [('POST /api/v1/equipment/polaralign/remeasure', null)]);
+
+    final refusing = _StartDaemon(
+      refusal: '{"type":"about:blank","title":"Polar Align cannot turn the mount safely from here","status":409,'
+          '"detail":"…","reason":"polar-align-not-safe-here","risks":"horizon"}',
+    );
+    await expectLater(
+      PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = refusing).measureAgain(),
+      throwsA(isA<Refusal>()
+          .having((r) => r.cause, 'cause', RefusalCause.polarAlignNotSafeHere)
+          .having((r) => r.parameters['risks'], 'risks', 'horizon')),
+    );
+  });
+
+  test('Stop waits past the 5 s default for the confirmed stop (#2048); Done answers at once on the default', () async {
     final d = _Daemon();
     final api = PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = d);
     await api.stop();
@@ -86,39 +117,20 @@ void main() {
     await api.requestCapture();
     expect(d.seen, [
       ('POST /api/v1/equipment/polaralign/stop', PolarAlignApi.endTimeout),
-      ('POST /api/v1/equipment/polaralign/complete', PolarAlignApi.endTimeout),
+      ('POST /api/v1/equipment/polaralign/complete', null),
       ('POST /api/v1/equipment/polaralign/capture', null),
     ]);
   });
 
-  test('a Check waits as long as Stop: from the adjust screen it ends the loop first (#2082)', () async {
-    final d = _Daemon();
-    final api = PolarAlignApi(const AraServer(hostname: 'x', port: 80), dio: Dio()..httpClientAdapter = d);
-    PolarAlignStartPlan plan(String stage) => PolarAlignStartPlan.fromJson(<String, dynamic>{
-      'stage': stage,
-      'direction': 'west',
-      'step_deg': 10,
-      'turns': 2,
-      'max_sweep_deg': 20,
-      'new_origin': false,
-    }, stage: stage);
-    await api.start(plan(PolarAlignStages.check));
-    await api.start(plan(PolarAlignStages.fine));
-    expect(d.seen, [
-      ('POST /api/v1/equipment/polaralign/start', PolarAlignApi.endTimeout),
-      ('POST /api/v1/equipment/polaralign/start', null),
-    ]);
-  });
-
   test("the end timeout outlasts the daemon's slowest end, a stuck run (#2048)", () {
-    // The daemon's defaults (PolarAlignService.MountStop.cs EndWorstCase): each stop command or read 3 s, three
-    // commands a round, the 15 s unwind grace, and the end's own confirmation (8 s window, 250 ms poll, two reads,
-    // one more round).
+    // The daemon's defaults (PolarAlignService.MountStop.cs EndWorstCase): each stop command 3 s, three
+    // commands a round, the 15 s unwind grace, and the one confirmation (8 s for a mount that is not connected, a round,
+    // the 20 s window, one more round).
     const command = Duration(seconds: 3);
     final round = command * 3;
-    final confirmedStop = const Duration(seconds: 8) + const Duration(milliseconds: 250) + command * 2 + round;
+    final confirmedStop = const Duration(seconds: 8) + round + const Duration(seconds: 20) + round;
     final worstCase = round + const Duration(seconds: 15) + confirmedStop;
-    expect(worstCase, const Duration(milliseconds: 47250));
+    expect(worstCase, const Duration(seconds: 70));
     // Ten seconds at least for tracking off, the session row and the camera release after the stop.
     expect(PolarAlignApi.endTimeout - worstCase, greaterThanOrEqualTo(const Duration(seconds: 10)));
   });

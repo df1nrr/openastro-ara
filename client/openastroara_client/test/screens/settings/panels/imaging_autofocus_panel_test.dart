@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/screens/settings/panels/imaging_autofocus_panel.dart';
@@ -13,10 +13,12 @@ import 'package:openastroara/state/focus/focus_presets.dart';
 import 'package:openastroara/state/settings/autofocus_settings_state.dart';
 import 'package:openastroara/state/settings/panel_save_registry.dart';
 import 'package:openastroara/state/settings/settings_nav.dart';
+import 'package:openastroara/theme/ara_colors.dart';
 import 'package:openastroara/widgets/settings/editable_field.dart';
 
 import '../../../support/fake_section_rig.dart';
 import '../../../support/imaging_sections.dart';
+import '../../../support/settings_values.dart';
 
 /// The profile's autofocus section the last pump loaded (no HTTP).
 late FakeAutofocusSection _af;
@@ -50,7 +52,7 @@ Future<void> _pump(
         profileApiProvider.overrideWithValue(FakeSectionRig({}).api()),
         autofocusSettingsProvider.overrideWith(
           () => _af = FakeAutofocusSection(
-            initial: loaded ? const AutofocusSettings() : null,
+            initial: loaded ? const TestAutofocusSettings() : null,
           ),
         ),
         autofocusApiProvider.overrideWithValue(api),
@@ -121,6 +123,15 @@ void main() {
     await tester.tap(find.byKey(const Key('af-reset-calibration')));
     await tester.pumpAndSettle();
     expect(api.recalibrates, 0, reason: 'it asks first');
+    expect(
+      tester
+          .widget<FilledButton>(find.byKey(const Key('af-reset-calibration-confirm')))
+          .style
+          ?.backgroundColor
+          ?.resolve({}),
+      AraColors.emergencyStop,
+      reason: 'red: it deletes',
+    );
 
     await tester.tap(find.byKey(const Key('af-reset-calibration-confirm')));
     await tester.pumpAndSettle();

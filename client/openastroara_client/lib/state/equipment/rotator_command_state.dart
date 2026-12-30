@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 
 import '../../models/rotator_status.dart';
 import 'device_command_state.dart';
+import 'equipment_device_state.dart';
 import 'rotator_state.dart';
 
 /// What a rotator command asks for: a move to an angle (sky or mechanical) or
@@ -63,7 +64,8 @@ class RotatorCommandNotifier
   }
 
   @override
-  Future<void> refresh() => ref.read(rotatorProvider.notifier).refresh();
+  EquipmentDeviceNotifier<RotatorStatus> get reader =>
+      ref.read(rotatorProvider.notifier);
 
   // A null status is no news (a read with no server), not a lost rotator.
   @override
@@ -99,7 +101,7 @@ class RotatorCommandNotifier
   @override
   Duration firstStall(RotatorTarget target) => const Duration(seconds: 3);
 
-  // RotatorService.Mediator.cs MovePolicy HardTimeout, 5 min.
+  // RotatorService.Sequencer.cs MovePolicy HardTimeout, 5 min.
   @override
   Duration backstop(RotatorTarget target) => const Duration(seconds: 300);
 }

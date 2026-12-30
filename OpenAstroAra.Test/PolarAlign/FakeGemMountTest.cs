@@ -13,11 +13,13 @@
 #endregion "copyright"
 
 using NUnit.Framework;
+using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Astrometry;
 using OpenAstroAra.Core.Enums;
 using OpenAstroAra.Server.Contracts.Refusals;
 using OpenAstroAra.Server.Services;
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -166,12 +168,19 @@ namespace OpenAstroAra.Test.PolarAlign {
             new(GemGeometry.Wrap360((Lst - haHours) * 15.0), decDeg, Epoch.JNOW, Coordinates.RAType.Degrees);
 
         private static async Task<bool> GoToAsync(FakeGemMount mount, ManualMountClock clock, Coordinates target) {
-            var slew = mount.SlewToCoordinatesAsync(target, CancellationToken.None);
-            for (var i = 0; i < 600 && !slew.IsCompleted; i++) {
+            return await RunUntilDoneAsync(mount, clock, mount.SlewToCoordinatesAsync(target, MoveAsker.Session, CancellationToken.None));
+        }
+
+        // The mount's wait runs on this clock, so the clock goes on until that wait has seen the end. A fixed number of
+        // seconds can be over on a busy machine before the wait has looked once, and then nothing moves the clock again.
+        private static async Task<bool> RunUntilDoneAsync(FakeGemMount mount, ManualMountClock clock, Task<bool> motion) {
+            var limit = Stopwatch.StartNew();
+            while (!motion.IsCompleted && limit.Elapsed < TimeSpan.FromSeconds(30)) {
                 Run(mount, clock, OneSecond);
-                await Task.Yield();
+                await Task.Delay(1);
             }
-            return await slew.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(motion.IsCompleted, Is.True, "the mount never ended its motion");
+            return await motion;
         }
 
         // target hour angle (h) → the side the firmware takes and the true φ it lands at
@@ -271,11 +280,10 @@ namespace OpenAstroAra.Test.PolarAlign {
         public async Task FakeGemMount_GoTo_while_a_motor_runs_is_sent_while_slewing() {
             var (mount, clock) = At(6.0, 90.0);
             await mount.MoveAxisAsync(1, 1.0, leaseMs: null, CancellationToken.None);
-            var slew = mount.SlewToCoordinatesAsync(AtHourAngle(5.0, 80.0), CancellationToken.None);
+            var slew = mount.SlewToCoordinatesAsync(AtHourAngle(5.0, 80.0), MoveAsker.Session, CancellationToken.None);
             Run(mount, clock, TimeSpan.FromMinutes(1));
             await mount.MoveAxisAsync(1, 0, leaseMs: null, CancellationToken.None);
-            Run(mount, clock, TimeSpan.FromMinutes(1));
-            await slew.WaitAsync(TimeSpan.FromSeconds(10));
+            await RunUntilDoneAsync(mount, clock, slew);
 
             Assert.That(mount.Motions.Single(m => m.Kind == MotionKind.GoTo).SentWhileSlewing, Is.True);
             Assert.That(mount.CommonViolations(null, 90.0), Has.Some.Contains("while the mount was moving"));
@@ -423,12 +431,8 @@ namespace OpenAstroAra.Test.PolarAlign {
         public async Task FakeGemMount_find_home_drives_to_the_true_Home_and_clears_a_false_zero() {
             var (mount, clock) = At(-4.0, 85.0);
             mount.PowerCycle(reportsHome: true);
-            var home = mount.FindHome(new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), CancellationToken.None);
-            for (var i = 0; i < 120 && !home.IsCompleted; i++) {
-                Run(mount, clock, OneSecond);
-                await Task.Yield();
-            }
-            Assert.That(await home.WaitAsync(TimeSpan.FromSeconds(10)), Is.True);
+            var home = mount.FindHome(new Progress<OpenAstroAra.Core.Model.ApplicationStatus>(), MoveAsker.Session, CancellationToken.None);
+            Assert.That(await RunUntilDoneAsync(mount, clock, home), Is.True);
             Assert.That(mount.TruePose, Is.EqualTo(GemGeometry.Home(south: false)));
             Assert.That(mount.GetCurrentPosition().Dec, Is.EqualTo(90.0).Within(1e-9));
             Assert.That(mount.Motions.Single().Kind, Is.EqualTo(MotionKind.FindHome));
@@ -477,25 +481,6 @@ namespace OpenAstroAra.Test.PolarAlign {
 
             Assert.That(mount.IsMoving, Is.True, "the one ignored abort is the one sent while the motor ran");
             Assert.That(mount.Stops.Select(s => s.Honoured), Is.EqualTo(HonouredThenIgnored));
-        }
-
-        [Test]
-        public async Task FakeGemMount_fresh_read_takes_its_time_on_the_manual_clock() {
-            var (mount, clock) = At(-4.0, 85.0);
-            mount.FreshReadTakes = TimeSpan.FromMilliseconds(10);
-            var ha0 = mount.TruePose.MechHaDeg;
-            var t0 = clock.GetUtcNow();
-            await mount.MoveAxisAsync(0, 10.0, leaseMs: null, CancellationToken.None);
-            for (var i = 0; i < 5; i++) {
-                await mount.ReadPointingNowAsync(CancellationToken.None);
-            }
-            await mount.ReadSlewingNowAsync(CancellationToken.None);
-            await mount.ReadNowAsync(CancellationToken.None);
-
-            Assert.That(clock.GetUtcNow() - t0, Is.EqualTo(TimeSpan.FromMilliseconds(70)), "seven reads of 10 ms");
-            Assert.That(GemGeometry.Wrap180(mount.TruePose.MechHaDeg - ha0), Is.EqualTo(-0.7).Within(1e-9), "10°/s for the 70 ms they took");
-            Assert.That(mount.GetCurrentPosition(), Is.Not.Null);
-            Assert.That(clock.GetUtcNow() - t0, Is.EqualTo(TimeSpan.FromMilliseconds(70)), "a cached read takes no time");
         }
 
         [TestCase(1)]

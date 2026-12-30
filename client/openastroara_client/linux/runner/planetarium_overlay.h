@@ -12,8 +12,8 @@
 // the whole app window (flutter/flutter#88168, #70811). So instead of routing
 // the WebKitGTK surface through Flutter's platform-view/GL path, we add a real
 // `WebKitWebView` GtkWidget as a child of a `GtkOverlay` wrapped around `FlView`.
-// It renders in its OWN GTK/GL surface, composited by GTK on top of the Flutter
-// view, and never touches Flutter's GL context — so the blank-screen bug can't
+// It renders in its OWN Wayland subsurface, which the compositor stacks above
+// the Flutter view's, and never touches Flutter's GL context — so the blank-screen bug can't
 // trigger. Dart drives its rect / visibility / URL over a method channel
 // (see lib/services/planetarium_overlay.dart).
 //
@@ -23,8 +23,8 @@ void planetarium_overlay_register(GtkOverlay* overlay,
                                   FlView* view,
                                   FlBinaryMessenger* messenger);
 
-// Tears the WebKit view down so its web process exits cleanly. Called from
-// the application's shutdown path and the SIGTERM/SIGINT handler.
+// Ends WebKit's web process outright and destroys the view. Called from the
+// application's shutdown, which every way of closing the app goes through.
 void planetarium_overlay_shutdown();
 
 // Decides WebKit's renderer before any thread exists: probes GBM on the DRM

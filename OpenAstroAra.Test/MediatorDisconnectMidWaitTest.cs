@@ -75,7 +75,7 @@ namespace OpenAstroAra.Test {
             await WaitForAsync(async () => (await svc.GetAsync(CancellationToken.None))?.State == EquipmentConnectionState.Connected,
                 TimeSpan.FromSeconds(15), "focuser never connected");
 
-            var move = ((IFocuserMediator)svc).MoveFocuser(6000, CancellationToken.None);
+            var move = svc.MoveToAsync(6000, CancellationToken.None);
             await Task.Delay(MidWait);
             Assert.That(move.IsCompleted, Is.False, "the wait is still confirming against the never-settling device");
             await svc.DisconnectAsync(null, CancellationToken.None);
@@ -99,7 +99,7 @@ namespace OpenAstroAra.Test {
             await WaitForAsync(async () => (await svc.GetAsync(CancellationToken.None))?.State == EquipmentConnectionState.Connected,
                 TimeSpan.FromSeconds(15), "rotator never connected");
 
-            var move = ((IRotatorMediator)svc).MoveMechanical(90f, CancellationToken.None);
+            var move = svc.MoveToMechanicalAsync(90f, CancellationToken.None);
             await Task.Delay(MidWait);
             Assert.That(move.IsCompleted, Is.False, "the wait is still confirming against the never-settling device");
             await svc.DisconnectAsync(null, CancellationToken.None);
@@ -122,7 +122,7 @@ namespace OpenAstroAra.Test {
                 return dto?.State == EquipmentConnectionState.Connected && dto.Slots.Count == 2;
             }, TimeSpan.FromSeconds(15), "filter wheel never connected with its slots read");
 
-            var change = ((IFilterWheelMediator)svc).ChangeFilter(new FilterInfo("R", 0, 1), null, CancellationToken.None);
+            var change = svc.ChangeFilter(new FilterInfo("R", 0, 1), null, CancellationToken.None);
             await Task.Delay(MidWait);
             Assert.That(change.IsCompleted, Is.False, "the wait is still confirming against the never-landing wheel");
             await svc.DisconnectAsync(null, CancellationToken.None);
@@ -148,7 +148,7 @@ namespace OpenAstroAra.Test {
                 TimeSpan.FromSeconds(15), "mount never connected");
 
             var target = new Coordinates(Angle.ByHours(5.5), Angle.ByDegree(20.0), Epoch.JNOW);
-            var slew = ((ITelescopeMediator)svc).SlewToCoordinatesAsync(target, CancellationToken.None);
+            var slew = ((ITelescopeMediator)svc).SlewToCoordinatesAsync(target, MoveAsker.Session, CancellationToken.None);
             await Task.Delay(MidWait);
             Assert.That(slew.IsCompleted, Is.False, "the wait is still confirming against the never-settling mount");
             await svc.DisconnectAsync(null, CancellationToken.None);
@@ -173,7 +173,7 @@ namespace OpenAstroAra.Test {
             await WaitForAsync(async () => (await svc.GetAsync(CancellationToken.None))?.State == EquipmentConnectionState.Connected,
                 TimeSpan.FromSeconds(15), "dome never connected");
 
-            var slew = ((IDomeMediator)svc).SlewToAzimuth(200.0, CancellationToken.None);
+            var slew = svc.SlewToAzimuthAsync(200.0, CancellationToken.None);
             await Task.Delay(MidWait);
             Assert.That(slew.IsCompleted, Is.False, "the wait is still confirming against the never-settling dome");
             await svc.DisconnectAsync(null, CancellationToken.None);

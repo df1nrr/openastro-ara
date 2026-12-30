@@ -1,11 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/intl.dart';
 import 'package:openastroara/l10n/app_localizations.dart';
+import 'package:openastroara/l10n_delegates.dart';
 import 'package:openastroara/models/server.dart';
 import 'package:openastroara/screens/settings/panels/storage_panel.dart';
 import 'package:openastroara/state/profile_management_state.dart';
@@ -144,7 +145,7 @@ Future<(ProviderContainer, _FakeApi)> _pump(
         theme:
             theme ??
             ThemeData(materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        localizationsDelegates: appLocalizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(
           body: SingleChildScrollView(
@@ -265,6 +266,7 @@ void main() {
       );
       expect(find.text('Internal storage'), findsNothing);
       expect(find.text('Checking the disk…'), findsOneWidget);
+      expect(find.textContaining('wears out SD cards'), findsNothing);
     },
   );
 
@@ -277,6 +279,7 @@ void main() {
       );
       expect(find.text('Internal storage'), findsNothing);
       expect(find.text('Unknown disk'), findsOneWidget);
+      expect(find.textContaining('wears out SD cards'), findsNothing);
     },
   );
 
@@ -286,6 +289,23 @@ void main() {
     await _pump(tester, devices: const [_ntfs]);
     expect(find.text('Internal storage'), findsOneWidget);
   });
+
+  testWidgets(
+    'a disk that is not plugged in is not taken for the internal SD card',
+    (tester) async {
+      await _pump(
+        tester,
+        devices: const [_ntfs],
+        space: () async =>
+            const StorageSpace(saveDirectory: '/mnt/store', isFallback: false),
+      );
+      expect(
+        find.text("No disk is plugged in. Frames can't be saved."),
+        findsOneWidget,
+      );
+      expect(find.textContaining('wears out SD cards'), findsNothing);
+    },
+  );
 
   testWidgets('Eject and Check disk results are in Brazilian Portuguese', (
     tester,
@@ -395,7 +415,7 @@ void main() {
       fontSize(
         tester,
         find.ancestor(
-          of: find.text('Include everything'),
+          of: find.text('Redact all sensitive items'),
           matching: find.byType(DropdownButton<String>),
         ),
       ),

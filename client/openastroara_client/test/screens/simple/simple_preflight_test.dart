@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/screens/simple/simple_preflight.dart';
@@ -11,7 +11,6 @@ import 'package:openastroara/state/sequencer/sequence_list_state.dart';
 import 'package:openastroara/models/mount_status.dart';
 import 'package:openastroara/state/equipment/mount_state.dart';
 import 'package:openastroara/state/guider/guider_state.dart';
-import 'package:openastroara/state/imaging/capture_progress_state.dart';
 import 'package:openastroara/state/polar_align/polar_align_state.dart';
 import 'package:openastroara/models/polar_align.dart';
 import 'package:openastroara/state/setup/setup_readiness.dart';
@@ -19,6 +18,8 @@ import 'package:openastroara/state/simple_preflight_state.dart'
     show nightFocusStateProvider, nightPolarAlignStateProvider;
 import 'package:openastroara/state/simple_mode_state.dart';
 import 'package:openastroara/theme/ara_colors.dart';
+
+import '../../support/real_fonts.dart';
 
 /// The checklist's focus and polar-align states, set by the test.
 class _Step extends Notifier<SetupStepState> {
@@ -34,11 +35,10 @@ final _aligned = NotifierProvider<_Step, SetupStepState>(() => _Step(SetupStepSt
 
 class _PolarApi implements PolarAlignClient {
   @override
-  Future<PolarAlignStartPlan> startPlan({String? stage}) async =>
-      PolarAlignStartPlan(stage: stage, direction: PolarAlignDirections.east);
+  Future<void> measurePrecision({int count = 3}) async => calls.add('precision:$count');
   final calls = <String>[];
   @override
-  Future<void> start(PolarAlignStartPlan plan) async => calls.add('start');
+  Future<void> start({String? mode}) async => calls.add(mode == null ? 'start' : 'start:$mode');
   @override
   Future<void> stop() async => calls.add('stop');
   @override
@@ -105,6 +105,9 @@ class _Live extends PolarAlignLiveNotifier {
   @override
   PolarAlignLive build() => const PolarAlignLive();
   void run() => state = const PolarAlignLive(phase: PolarAlignStates.adjusting);
+
+  /// Verified and back Home: the run is over.
+  void checked() => state = const PolarAlignLive(phase: PolarAlignStates.checked);
 }
 
 class _Run extends SequenceRunStateNotifier {
@@ -140,6 +143,8 @@ Future<(ProviderContainer, _PolarApi)> _container(
 }
 
 void main() {
+  setUpAll(loadRealFonts);
+
   test('Plan first, then the first setup step not done; nothing left means start imaging', () {
     expect(preflightNextStep(focused: true, aligned: true, permanentPier: false, guided: true), SimplePreflightStep.plan,
         reason: 'the plan is never done beforehand: Preflight starts on it');
@@ -165,8 +170,30 @@ void main() {
         isNull, reason: 'the last step');
   });
 
-  test('the Guide step does not start guiding while the main camera is busy: calibration turns the mount '
-      '(review, #1490: Preflight can run over an imaging queue)', () async {
+  test('no step of Preflight starts guiding, whatever the queue does: the plan starts it once Preflight is done', () async {
+    // User, 2026-12-22: entering Guide started the guider, indoors.
+    for (final queue in [null, SequenceRunState.paused, SequenceRunState.pausedAwaitingUser, SequenceRunState.running]) {
+      final guider = _Guider();
+      final (c, _) = await _container(guider: guider, queue: queue);
+      final plan = c.read(simpleRunProvider.notifier) as _Plan;
+      final pilot = c.read(simplePreflightProvider.notifier);
+      pilot.start();
+      plan.queued();
+      c.read(_focus.notifier).set(SetupStepState.done);
+      pilot.next(); // the plan's Next: focus is done, so polar align
+      expect(c.read(simplePreflightProvider), SimplePreflightStep.polarAlign);
+      pilot.next(); // polar align's Done (or Skip)
+      expect(c.read(simplePreflightProvider), SimplePreflightStep.guide);
+      await Future<void>.delayed(Duration.zero); // a mount status read, then a start
+      expect(guider.calls, isEmpty, reason: 'on the Guide step ($queue)');
+      pilot.next(); // Guide's Done · Start imaging
+      await Future<void>.delayed(Duration.zero);
+      expect(plan.starts, hasLength(1), reason: 'imaging starts ($queue)');
+      expect(guider.calls, isEmpty, reason: "the plan's own step starts it, at the target ($queue)");
+    }
+  });
+
+  test('guiding started by hand in Preflight keeps going into imaging', () async {
     final guider = _Guider();
     final (c, _) = await _container(guider: guider);
     final plan = c.read(simpleRunProvider.notifier) as _Plan;
@@ -175,55 +202,13 @@ void main() {
     plan.queued();
     c.read(_focus.notifier).set(SetupStepState.done);
     c.read(_aligned.notifier).set(SetupStepState.done);
-    c.read(captureProgressProvider.notifier).beginExposing(const Duration(seconds: 30));
-    pilot.next(); // the plan's Next: focus and polar align done, so Guide
-    expect(c.read(simplePreflightProvider), SimplePreflightStep.guide, reason: 'the step is held, not skipped');
-    await Future<void>.value();
-    expect(guider.calls, isEmpty, reason: 'no calibration under a frame; the shutter says why');
-    c.read(captureProgressProvider.notifier).reset();
-  });
-
-  test('the Guide step starts guiding under a paused Queue, not under a running or aborting one (#1725)', () async {
-    for (final (queue, starts) in [
-      (SequenceRunState.paused, true),
-      (SequenceRunState.pausedAwaitingUser, true),
-      (SequenceRunState.running, false),
-      (SequenceRunState.aborting, false),
-    ]) {
-      final guider = _Guider();
-      final (c, _) = await _container(guider: guider, queue: queue);
-      final plan = c.read(simpleRunProvider.notifier) as _Plan;
-      final pilot = c.read(simplePreflightProvider.notifier);
-      pilot.start();
-      plan.queued();
-      c.read(_focus.notifier).set(SetupStepState.done);
-      c.read(_aligned.notifier).set(SetupStepState.done);
-      pilot.next();
-      expect(c.read(simplePreflightProvider), SimplePreflightStep.guide);
-      await Future<void>.delayed(Duration.zero); // the mount status read, then the start
-      expect(guider.calls, starts ? ['start'] : isEmpty, reason: '$queue');
-    }
-  });
-
-  test('with a guider connected, polar align hands over to Guide, which starts guiding on entry', () async {
-    final guider = _Guider();
-    final (c, _) = await _container(guider: guider);
-    final plan = c.read(simpleRunProvider.notifier) as _Plan;
-    final pilot = c.read(simplePreflightProvider.notifier);
-    pilot.start();
-    plan.queued();
-    c.read(_focus.notifier).set(SetupStepState.done);
-    pilot.next(); // the plan's Next: focus is done, so polar align
-    expect(c.read(simplePreflightProvider), SimplePreflightStep.polarAlign);
-    pilot.next(); // polar align's Done (or Skip)
+    pilot.next();
     expect(c.read(simplePreflightProvider), SimplePreflightStep.guide);
-    await Future<void>.delayed(Duration.zero); // the mount status read, then the start
-    expect(guider.calls, ['start'], reason: 'entering Guide starts the routine (calibrating when needed)');
     guider.guiding();
-    pilot.next(); // Guide's Done · Start imaging
-    await Future<void>.value();
-    expect(plan.starts, hasLength(1), reason: 'imaging starts');
-    expect(guider.calls, ['start'], reason: 'leaving Guide keeps it guiding for imaging');
+    pilot.next();
+    await Future<void>.delayed(Duration.zero);
+    expect(plan.starts, hasLength(1));
+    expect(guider.calls, isEmpty, reason: 'no stop');
   });
 
   test('Preflight opens on the plan; its Next goes to Focus', () async {
@@ -234,7 +219,7 @@ void main() {
     expect(c.read(simplePreflightProvider), SimplePreflightStep.focus);
   });
 
-  test('a finished autofocus moves on to polar align, whose routine waits for the shutter and its confirm step (#2048)', () async {
+  test('a finished autofocus moves on to polar align, whose routine waits for the shutter', () async {
     final (c, api) = await _container();
     c.read(simplePreflightProvider.notifier).start();
     c.read(simplePreflightProvider.notifier).next();
@@ -242,7 +227,7 @@ void main() {
     c.read(_focus.notifier).set(SetupStepState.done);
     expect(c.read(simplePreflightProvider), SimplePreflightStep.polarAlign);
     await Future<void>.delayed(Duration.zero);
-    expect(api.calls, isEmpty, reason: 'the routine turns the mount from where it points: the user starts it');
+    expect(api.calls, isEmpty, reason: 'the routine turns the mount: the user starts it');
   });
 
   test("on a permanent pier a finished autofocus waits for its Done: nothing starts on its own", () async {
@@ -329,7 +314,7 @@ void main() {
     });
   }
 
-  test("the polar step's Done completes the routine: moving on stops nothing", () async {
+  test("the polar result's Done finds the run over: moving on stops nothing and starts imaging", () async {
     final (c, api) = await _container();
     final plan = c.read(simpleRunProvider.notifier) as _Plan;
     final pilot = c.read(simplePreflightProvider.notifier);
@@ -338,10 +323,12 @@ void main() {
     pilot.next();
     c.read(_focus.notifier).set(SetupStepState.done);
     expect(c.read(simplePreflightProvider), SimplePreflightStep.polarAlign);
-    (c.read(polarAlignLiveProvider.notifier) as _Live).run(); // complete sent, the rig not caught up yet
-    pilot.polarDone();
+    final live = c.read(polarAlignLiveProvider.notifier) as _Live;
+    live.run(); // started, adjusted, Done
+    live.checked(); // verified, the mount back Home
+    pilot.next(); // the result's Done
     await Future<void>.value();
-    expect(api.calls, isNot(contains('stop')));
+    expect(api.calls, isEmpty, reason: 'nothing runs: no stop, and Done sends nothing');
     expect(plan.starts, hasLength(1));
   });
 
@@ -365,7 +352,7 @@ void main() {
     ));
     final x = [for (final s in ['Plan', 'Focus', 'Polar align']) tester.getCenter(find.text(s)).dx];
     expect(x, orderedEquals([...x]..sort()), reason: 'Plan first');
-    expect(tester.widget<TextButton>(find.byKey(const Key('preflight-back'))).onPressed, isNull);
+    expect(find.byKey(const Key('preflight-back')), findsNothing, reason: 'no step before the plan');
     (c.read(simpleRunProvider.notifier) as _Plan).queued();
     await tester.tap(find.byKey(const Key('preflight-skip')));
     await tester.pump();
@@ -376,7 +363,9 @@ void main() {
     await tester.tap(find.byKey(const Key('preflight-skip')));
     await tester.pump();
     expect(find.bySemanticsLabel('Focus, skipped'), findsOneWidget);
-    expect(tester.widget<Icon>(find.byIcon(Icons.skip_next)).color, AraColors.accentBusy);
+    final skipped = tester.widget<Container>(
+        find.descendant(of: find.bySemanticsLabel('Focus, skipped'), matching: find.byType(Container)));
+    expect((skipped.decoration! as BoxDecoration).color, AraColors.accentBusy);
     await tester.tap(find.byKey(const Key('preflight-back')));
     await tester.pump();
     expect(c.read(simplePreflightProvider), SimplePreflightStep.focus);

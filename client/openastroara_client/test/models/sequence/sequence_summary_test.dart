@@ -10,6 +10,37 @@ void main() {
     expect(info.applyWsProgress(const {'stop_after_frame': false}).stopAfterFrame, isFalse);
   });
 
+  group('the turn of the camera a run waits for (#2344)', () {
+    const turn = {
+      'target_name': 'M 31',
+      'position_angle_deg': 35,
+      'camera_angle_deg': 2.6,
+      'turn_deg': 32.4,
+      'tolerance_deg': 1.5,
+      'rotator_not_connected': true,
+    };
+
+    test('is read with its target, angles and rotator', () {
+      final read = SequenceRunStateInfo.fromJson(const {'camera_turn': turn}).cameraTurn!;
+      expect((read.targetName, read.positionAngleDeg, read.cameraAngleDeg), ('M 31', 35, 2.6));
+      expect((read.turnDeg, read.toleranceDeg, read.rotatorNotConnected), (32.4, 1.5, true));
+    });
+
+    test('an older daemon sends none, and one without its angles is none', () {
+      expect(SequenceRunStateInfo.fromJson(const {}).cameraTurn, isNull);
+      expect(SequenceRunStateInfo.fromJson(const {'camera_turn': {'target_name': 'M 31'}}).cameraTurn, isNull);
+    });
+
+    test('an event sets it, takes it back with null, and keeps it when it says nothing', () {
+      const before = SequenceRunStateInfo();
+      final asked = before.applyWsProgress(const {'camera_turn': turn});
+      expect(asked.cameraTurn?.turnDeg, 32.4);
+      expect(asked, isNot(before), reason: 'a new question is a new state');
+      expect(asked.applyWsProgress(const {}).cameraTurn?.turnDeg, 32.4);
+      expect(asked.applyWsProgress(const {'camera_turn': null}).cameraTurn, isNull);
+    });
+  });
+
   group('the run state\'s meridian flip (#1597)', () {
     const flip = {'expected_utc': '2026-11-09T10:30:00+00:00', 'state': 'due_at', 'target': 'M 31'};
 
@@ -86,6 +117,41 @@ void main() {
       expect(SequenceRunState.running.isAnyPaused, isFalse);
       expect(SequenceRunState.failed.isAnyPaused, isFalse);
     });
+  });
+
+  test('two run states that differ only in the flip or in stop after frame are not equal (#1589)', () {
+    SequenceRunStateInfo info({Map<String, dynamic>? flip, bool stop = false}) =>
+        SequenceRunStateInfo.fromJson({
+          'sequence_id': 's',
+          'meridian_flip': flip,
+          'stop_after_frame': stop,
+        });
+    final due = {'state': 'due_at', 'expected_utc': '2026-12-16T02:44:00Z', 'target': 'M 31'};
+    final base = info(flip: due);
+    expect(info(flip: {...due}), base);
+    expect(info(flip: {...due}).hashCode, base.hashCode);
+    expect(info(flip: {...due, 'state': 'flipping'}), isNot(base));
+    expect(info(flip: {...due, 'expected_utc': '2026-12-16T02:45:00Z'}), isNot(base));
+    expect(info(flip: {...due, 'target': 'M 33'}), isNot(base));
+    expect(info(), isNot(base));
+    expect(info(flip: due, stop: true), isNot(base));
+  });
+
+  test('an unconfirmed flip is read from the state and from a live frame, and an older daemon keeps it false (#1589)', () {
+    final state = SequenceRunStateInfo.fromJson(const {'meridian_flip_unconfirmed': true});
+    expect(state.meridianFlipUnconfirmed, isTrue);
+    expect(SequenceRunStateInfo.fromJson(const {}).meridianFlipUnconfirmed, isFalse);
+    expect(state, isNot(const SequenceRunStateInfo()));
+    expect(state.applyWsProgress(const {'state': 'paused'}).meridianFlipUnconfirmed, isTrue);
+    expect(state.applyWsProgress(const {'meridian_flip_unconfirmed': false}).meridianFlipUnconfirmed, isFalse);
+  });
+
+  test('flats that Ara started are read from the state, a live frame keeps that, and an older daemon has none (#1185)', () {
+    final state = SequenceRunStateInfo.fromJson(const {'gives_way': true});
+    expect(state.givesWay, isTrue);
+    expect(SequenceRunStateInfo.fromJson(const {}).givesWay, isFalse);
+    expect(state, isNot(const SequenceRunStateInfo()));
+    expect(state.applyWsProgress(const {'state': 'paused'}).givesWay, isTrue);
   });
 
   group('SequenceRunStateInfo estimated seconds (#1068)', () {

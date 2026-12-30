@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
@@ -37,7 +37,7 @@ class AutoConnectRow extends ConsumerWidget {
     }
 
     final row = SettingsSwitchRow(
-      label: 'Auto-connect on boot',
+      label: l10n.equipmentAutoConnect,
       helpKey: 'eq.auto_connect_on_boot',
       value: settings?.autoConnect(type) ?? false,
       // Not loaded: say why the switch is dead rather than show it Off.

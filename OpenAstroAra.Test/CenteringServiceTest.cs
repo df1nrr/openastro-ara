@@ -22,6 +22,7 @@ using OpenAstroAra.Equipment.Model;
 using OpenAstroAra.PlateSolving;
 using OpenAstroAra.PlateSolving.Interfaces;
 using OpenAstroAra.Profile.Interfaces;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.SequenceItem.Platesolving;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
@@ -40,9 +41,11 @@ namespace OpenAstroAra.Test {
     [TestFixture]
     public class CenteringServiceTest {
 
-        private static CenteringService CreateSUT(IProfileService profileService, IPlateSolverFactory factory) =>
-            new(profileService, factory, Mock.Of<IImagingMediator>(), Mock.Of<ITelescopeMediator>(),
-                Mock.Of<IFilterWheelMediator>(), Mock.Of<IDomeMediator>(), Mock.Of<IDomeFollower>());
+        private static CenteringService CreateSUT(IProfileService profileService, IPlateSolverFactory factory, IMountMotionControl? mountMotion = null) =>
+            new(profileService, factory, Mock.Of<IPlateSolveCamera>(),
+                Mock.Of<IPlateSolveMount>(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()) == Task.FromResult(true)),
+                mountMotion ?? Mock.Of<IMountMotionControl>(),
+                Mock.Of<IPlateSolveFilterWheel>(), Mock.Of<IPlateSolveDome>(), Mock.Of<IDomeFollower>());
 
         [Test]
         public async Task CenterOnTarget_builds_param_from_profile_and_delegates_to_the_centering_solver() {
@@ -79,8 +82,8 @@ namespace OpenAstroAra.Test {
             factory.Setup(f => f.GetPlateSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
             factory.Setup(f => f.GetBlindSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
             factory.Setup(f => f.GetCenteringSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(),
-                    It.IsAny<IImagingMediator>(), It.IsAny<ITelescopeMediator>(), It.IsAny<IFilterWheelMediator>(),
-                    It.IsAny<IDomeMediator>(), It.IsAny<IDomeFollower>()))
+                    It.IsAny<IPlateSolveCamera>(), It.IsAny<IPlateSolveMount>(), It.IsAny<IPlateSolveFilterWheel>(),
+                    It.IsAny<IPlateSolveDome>(), It.IsAny<IDomeFollower>()))
                 .Returns(centeringSolver.Object);
 
             using var sut = CreateSUT(profileService.Object, factory.Object);
@@ -105,6 +108,86 @@ namespace OpenAstroAra.Test {
             Assert.That(capturedSeq!.ExposureTime, Is.EqualTo(5));
             Assert.That(capturedSeq.Gain, Is.EqualTo(120));
             Assert.That(capturedSeq.Binning.X, Is.EqualTo(1));
+        }
+
+        // A centre over mocked equipment: the settings start from a usable profile, configure() changes them,
+        // and Seen() is the CenterSolveParameter the centering solver was handed.
+        private static (CenteringService Sut, Func<CenterSolveParameter?> Seen) CentreWith(Action<Mock<IPlateSolveSettings>> configure,
+                IMountMotionControl? mountMotion = null) {
+            var settings = new Mock<IPlateSolveSettings>();
+            settings.SetupGet(s => s.ExposureTime).Returns(5);
+            settings.SetupGet(s => s.Binning).Returns((short)1);
+            settings.SetupGet(s => s.Threshold).Returns(1.0);
+            settings.SetupGet(s => s.SolveTimeoutSeconds).Returns(45);
+            settings.SetupGet(s => s.NumberOfAttempts).Returns(3);
+            settings.SetupGet(s => s.BlindFailoverEnabled).Returns(true);
+            configure(settings);
+            var profileService = new Mock<IProfileService>();
+            profileService.SetupGet(p => p.ActiveProfile.PlateSolveSettings).Returns(settings.Object);
+            profileService.SetupGet(p => p.ActiveProfile.TelescopeSettings.FocalLength).Returns(800);
+            profileService.SetupGet(p => p.ActiveProfile.CameraSettings.PixelSize).Returns(3.8);
+            CenterSolveParameter? seen = null;
+            var centeringSolver = new Mock<ICenteringSolver>();
+            centeringSolver
+                .Setup(s => s.Center(It.IsAny<CaptureSequence>(), It.IsAny<CenterSolveParameter>(),
+                    It.IsAny<IProgress<PlateSolveProgress>>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
+                .Callback<CaptureSequence, CenterSolveParameter, IProgress<PlateSolveProgress>?, IProgress<ApplicationStatus>?, CancellationToken>(
+                    (_, p, _, _, _) => seen = p)
+                .ReturnsAsync(new PlateSolveResult { Success = true });
+            var factory = new Mock<IPlateSolverFactory>();
+            factory.Setup(f => f.GetPlateSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
+            factory.Setup(f => f.GetBlindSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
+            factory.Setup(f => f.GetCenteringSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(),
+                    It.IsAny<IPlateSolveCamera>(), It.IsAny<IPlateSolveMount>(), It.IsAny<IPlateSolveFilterWheel>(),
+                    It.IsAny<IPlateSolveDome>(), It.IsAny<IDomeFollower>()))
+                .Returns(centeringSolver.Object);
+            return (CreateSUT(profileService.Object, factory.Object, mountMotion), () => seen);
+        }
+
+        // #2067 — a stop while a picture is taken or solved, the mount standing still, holds the re-slew that follows it.
+        [Test]
+        public async Task A_stop_of_the_mount_since_the_centre_began_holds_its_next_re_slew([Values] bool forAPlan, [Values] bool byPerson) {
+            var mount = new Mock<IMountMotionControl>();
+            var stops = 3L; // from earlier: they hold nothing
+            mount.SetupGet(m => m.AbortEpoch).Returns(() => stops);
+            mount.Setup(m => m.AbortReasonsSince(3)).Returns([byPerson ? MountStopReasons.UserRequest : MountStopReasons.Park]);
+            var (sut, seen) = CentreWith(_ => { }, mount.Object);
+            using var _ = sut;
+
+            if (forAPlan) {
+                await sut.CenterAsync(Target, new Progress<ApplicationStatus>(), CancellationToken.None);
+            } else {
+                await sut.CenterOnTarget(Target, null, null, CancellationToken.None);
+            }
+
+            var beforeSlew = seen()!.BeforeSlew!;
+            Assert.That(() => beforeSlew(), Throws.Nothing);
+            stops++;
+            Assert.That(() => beforeSlew(), Throws.InstanceOf<MountStoppedException>().With.Property(nameof(MountStoppedException.ByPerson)).EqualTo(byPerson));
+        }
+
+        [Test]
+        public async Task CenterOnTarget_honours_the_blind_fallback_switch() {
+            // #1589 — the parameter defaults to blind fallback ON; with the user's switch off, centering must
+            // not fall back to slow whole-sky solves on a cloudy frame.
+            var (sut, seen) = CentreWith(s => s.SetupGet(x => x.BlindFailoverEnabled).Returns(false));
+            using var _ = sut;
+
+            await sut.CenterOnTarget(Target, null, null, CancellationToken.None);
+
+            Assert.That(seen()!.BlindFailoverEnabled, Is.False);
+        }
+
+        [Test]
+        public async Task CenterOnTarget_options_reach_the_solver_parameter() {
+            // #1589 — the post-flip recenter asks for 5 tries and a 2° bound, whatever the profile says.
+            var (sut, seen) = CentreWith(s => s.SetupGet(x => x.NumberOfAttempts).Returns(3));
+            using var _ = sut;
+
+            await sut.CenterOnTarget(Target, new CenterOptions(Attempts: 5, MaxSolveOffsetDeg: 2.0), null, null, CancellationToken.None);
+
+            Assert.That(seen()!.Attempts, Is.EqualTo(5));
+            Assert.That(seen()!.MaxSolveOffsetDeg, Is.EqualTo(2.0));
         }
 
         [Test]
@@ -152,8 +235,8 @@ namespace OpenAstroAra.Test {
             public Mock<IPlateSolverFactory> Factory { get; } = new();
             public Mock<ICaptureSolver> CaptureSolver { get; } = new();
             public Mock<ICenteringSolver> CenteringSolver { get; } = new();
-            public Mock<IRotatorMediator> Rotator { get; } = new();
-            public Mock<ITelescopeMediator> Telescope { get; } = new();
+            public Mock<IRotatorPort> Rotator { get; } = new();
+            public Mock<IPlateSolveMount> Telescope { get; } = new();
             public List<string> Calls { get; } = new();
 
             // solvedAngles yields each rotation solve's PositionAngle in turn (the last repeats).
@@ -168,7 +251,7 @@ namespace OpenAstroAra.Test {
                 ProfileService.SetupGet(p => p.ActiveProfile.TelescopeSettings.FocalLength).Returns(800);
                 ProfileService.SetupGet(p => p.ActiveProfile.CameraSettings.PixelSize).Returns(3.8);
 
-                Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()))
+                Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
                     .Callback(() => Calls.Add("slew"))
                     .ReturnsAsync(true);
 
@@ -190,17 +273,17 @@ namespace OpenAstroAra.Test {
                 Factory.Setup(f => f.GetPlateSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
                 Factory.Setup(f => f.GetBlindSolver(It.IsAny<IPlateSolveSettings>())).Returns(Mock.Of<IPlateSolver>());
                 Factory.Setup(f => f.GetCaptureSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(),
-                        It.IsAny<IImagingMediator>(), It.IsAny<IFilterWheelMediator>()))
+                        It.IsAny<IPlateSolveCamera>(), It.IsAny<IPlateSolveFilterWheel>()))
                     .Returns(CaptureSolver.Object);
                 Factory.Setup(f => f.GetCenteringSolver(It.IsAny<IPlateSolver>(), It.IsAny<IPlateSolver>(),
-                        It.IsAny<IImagingMediator>(), It.IsAny<ITelescopeMediator>(), It.IsAny<IFilterWheelMediator>(),
-                        It.IsAny<IDomeMediator>(), It.IsAny<IDomeFollower>()))
+                        It.IsAny<IPlateSolveCamera>(), It.IsAny<IPlateSolveMount>(), It.IsAny<IPlateSolveFilterWheel>(),
+                        It.IsAny<IPlateSolveDome>(), It.IsAny<IDomeFollower>()))
                     .Returns(CenteringSolver.Object);
             }
 
-            public CenteringService CreateSUT(IProfileStore? profileStore = null) =>
-                new(ProfileService.Object, Factory.Object, Mock.Of<IImagingMediator>(), Telescope.Object,
-                    Mock.Of<IFilterWheelMediator>(), Mock.Of<IDomeMediator>(), Mock.Of<IDomeFollower>(), Rotator.Object,
+            public CenteringService CreateSUT(IProfileStore? profileStore = null, IRotatorPort? rotator = null) =>
+                new(ProfileService.Object, Factory.Object, Mock.Of<IPlateSolveCamera>(), Telescope.Object, Mock.Of<IMountMotionControl>(),
+                    Mock.Of<IPlateSolveFilterWheel>(), Mock.Of<IPlateSolveDome>(), Mock.Of<IDomeFollower>(), rotator ?? Rotator.Object,
                     profileStore: profileStore);
         }
 
@@ -232,13 +315,33 @@ namespace OpenAstroAra.Test {
         }
 
         [Test]
+        public async Task CenterAndRotate_rotation_solve_honours_the_blind_fallback_switch() {
+            // #1589 — the rotation solve reads the same switch as the centre.
+            var h = new RotateHarness(rotationTolerance: 0.5, solvedAngles: 0.0);
+            Mock.Get(h.ProfileService.Object.ActiveProfile.PlateSolveSettings)
+                .SetupGet(s => s.BlindFailoverEnabled).Returns(false);
+            CaptureSolverParameter? seen = null;
+            h.CaptureSolver
+                .Setup(s => s.Solve(It.IsAny<CaptureSequence>(), It.IsAny<CaptureSolverParameter>(),
+                    It.IsAny<IProgress<PlateSolveProgress>>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
+                .Callback<CaptureSequence, CaptureSolverParameter, IProgress<PlateSolveProgress>?, IProgress<ApplicationStatus>?, CancellationToken>(
+                    (_, p, _, _, _) => seen = p)
+                .ReturnsAsync(new PlateSolveResult { Success = true, PositionAngle = 0.0 });
+            using var sut = h.CreateSUT();
+
+            await sut.CenterAndRotateAsync(Target, 0.0, NoProgress, CancellationToken.None);
+
+            Assert.That(seen!.BlindFailoverEnabled, Is.False);
+        }
+
+        [Test]
         public async Task CenterAndRotate_slews_to_the_target_before_the_first_solve() {
             // Rig night 2026-10-17: the rotation solve ran at the pole after unpark and the mount
             // never left it. The slew must come first, to the plan's own coordinates.
             var h = new RotateHarness(rotationTolerance: 0.5, 350.0, 10.0);
             Coordinates? slewedTo = null;
-            h.Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()))
-                .Callback<Coordinates, CancellationToken>((c, _) => { slewedTo = c; h.Calls.Add("slew"); })
+            h.Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
+                .Callback<Coordinates, MoveAsker, CancellationToken>((c, _, _) => { slewedTo = c; h.Calls.Add("slew"); })
                 .ReturnsAsync(true);
             using var sut = h.CreateSUT();
 
@@ -252,7 +355,7 @@ namespace OpenAstroAra.Test {
         [Test]
         public async Task CenterAndRotate_fails_without_solving_when_the_slew_fails() {
             var h = new RotateHarness(rotationTolerance: 0.5, solvedAngles: 0.0);
-            h.Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()))
+            h.Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(false);
             using var sut = h.CreateSUT();
 
@@ -270,14 +373,29 @@ namespace OpenAstroAra.Test {
 
             var ok = await sut.CenterAsync(Target, NoProgress, CancellationToken.None);
 
-            Assert.That(ok, Is.EqualTo(CenteringResult.Ok));
+            Assert.That(ok.Success, Is.True);
             Assert.That(h.Calls, Is.EqualTo(SlewCentre));
+        }
+
+        [Test]
+        public async Task A_centering_that_worked_says_how_the_camera_stands() {
+            // #2344 — the plan compares it with its own angle, so no second picture is needed.
+            var h = new RotateHarness(rotationTolerance: 1.5, solvedAngles: 0.0);
+            h.CenteringSolver
+                .Setup(s => s.Center(It.IsAny<CaptureSequence>(), It.IsAny<CenterSolveParameter>(),
+                    It.IsAny<IProgress<PlateSolveProgress>>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PlateSolveResult { Success = true, PositionAngle = 211.4 });
+            using var sut = h.CreateSUT();
+
+            var centred = await sut.CenterAsync(Target, NoProgress, CancellationToken.None);
+
+            Assert.That(centred.Camera, Is.EqualTo(new OpenAstroAra.Sequencer.Utility.CameraAngle(211.4, 1.5)), "as solved, with the profile's rotation tolerance");
         }
 
         [Test]
         public async Task Center_fails_without_solving_when_the_slew_fails() {
             var h = new RotateHarness(rotationTolerance: 0.5, solvedAngles: 0.0);
-            h.Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()))
+            h.Telescope.Setup(t => t.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<MoveAsker>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(false);
             using var sut = h.CreateSUT();
 
@@ -295,8 +413,8 @@ namespace OpenAstroAra.Test {
             var ok = await sut.CenterAndRotateAsync(Target, 137.5, NoProgress, CancellationToken.None);
 
             Assert.That(ok.Success, Is.True);
-            h.Rotator.Verify(r => r.Sync(137.6f), Times.Once, "the solved angle feeds the rotator's sky frame");
-            h.Rotator.Verify(r => r.MoveRelative(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Never);
+            h.Rotator.Verify(r => r.SyncSkyAsync(137.6f, It.IsAny<CancellationToken>()), Times.Once, "the solved angle feeds the rotator's sky frame");
+            h.Rotator.Verify(r => r.TurnToFramingAsync(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Never);
             h.CenteringSolver.Verify(s => s.Center(It.IsAny<CaptureSequence>(), It.IsAny<CenterSolveParameter>(),
                 It.IsAny<IProgress<PlateSolveProgress>>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()),
                 Times.Once, "the centre half still runs");
@@ -311,11 +429,52 @@ namespace OpenAstroAra.Test {
             var ok = await sut.CenterAndRotateAsync(Target, 10.0, NoProgress, CancellationToken.None);
 
             Assert.That(ok.Success, Is.True);
-            h.Rotator.Verify(r => r.MoveRelative(It.Is<float>(d => Math.Abs(d - 20f) < 1e-3), It.IsAny<CancellationToken>()),
+            h.Rotator.Verify(r => r.TurnToFramingAsync(It.Is<float>(d => Math.Abs(d - 20f) < 1e-3), It.IsAny<CancellationToken>()),
                 Times.Once);
             h.CaptureSolver.Verify(s => s.Solve(It.IsAny<CaptureSequence>(), It.IsAny<CaptureSolverParameter>(),
                 It.IsAny<IProgress<PlateSolveProgress>>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(2), "the move is verified by a fresh solve before centering");
+        }
+
+        // A connected rotator at mechanical 0 whose profile allows these angles, asked to turn the camera by +80.
+        private static async Task<(RotatorService Service, SimRotatorDevice Device)> LimitedRotatorAsync(double min, double max) {
+            var device = new SimRotatorDevice(0);
+            var store = new InMemoryProfileStore();
+            store.PutRigSetup(new RigSetupDto(RotatorMinAngleDeg: min, RotatorMaxAngleDeg: max));
+            return (await RotatorLimitsTest.ConnectAsync(device, store), device);
+        }
+
+        [Test]
+        public async Task CenterAndRotate_turns_to_the_same_framing_that_the_rotator_limits_allow() {
+            // +80 is past the limits; the frame turned by 180 (that is -100) is the same framing and is inside them.
+            var (rotator, device) = await LimitedRotatorAsync(-120, 60);
+            using (device)
+            using (rotator) {
+                var h = new RotateHarness(rotationTolerance: 0.5, 0.0, 260.0);
+                using var sut = h.CreateSUT(rotator: rotator);
+
+                var ok = await sut.CenterAndRotateAsync(Target, 80.0, NoProgress, CancellationToken.None);
+
+                Assert.That(ok.Success, Is.True);
+                Assert.That(device.Mechanical, Is.EqualTo(260).Within(0.01));
+            }
+        }
+
+        [Test]
+        public async Task CenterAndRotate_that_the_rotator_limits_do_not_allow_says_so_and_does_not_centre() {
+            var (rotator, device) = await LimitedRotatorAsync(-50, 50);
+            using (device)
+            using (rotator) {
+                var h = new RotateHarness(rotationTolerance: 0.5, solvedAngles: 0.0);
+                using var sut = h.CreateSUT(rotator: rotator);
+
+                var ex = await Assert.ThrowsAsync<OpenAstroAra.Equipment.Equipment.MyRotator.RotatorRangeException>(
+                    () => sut.CenterAndRotateAsync(Target, 80.0, NoProgress, CancellationToken.None));
+
+                Assert.That(ex!.Message, Does.Contain("80°").And.Contain("-50° to 50°"));
+                Assert.That(device.Calls, Is.Empty);
+                Assert.That(h.Calls, Does.Not.Contain("centre"));
+            }
         }
 
         [Test]
@@ -328,7 +487,7 @@ namespace OpenAstroAra.Test {
             var ok = await sut.CenterAndRotateAsync(Target, 0.0, NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.EqualTo(CenteringResult.Failed(CenteringStep.Rotate)));
-            h.Rotator.Verify(r => r.MoveRelative(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Exactly(10),
+            h.Rotator.Verify(r => r.TurnToFramingAsync(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Exactly(10),
                 "exactly MaxRotationMoves moves, the last solve verify-only");
             h.CenteringSolver.Verify(s => s.Center(It.IsAny<CaptureSequence>(), It.IsAny<CenterSolveParameter>(),
                 It.IsAny<IProgress<PlateSolveProgress>>(), It.IsAny<IProgress<ApplicationStatus>>(), It.IsAny<CancellationToken>()),
@@ -347,8 +506,33 @@ namespace OpenAstroAra.Test {
             var ok = await sut.CenterAndRotateAsync(Target, 0.0, NoProgress, CancellationToken.None);
 
             Assert.That(ok, Is.EqualTo(CenteringResult.Failed(CenteringStep.Rotate)));
-            h.Rotator.Verify(r => r.MoveRelative(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Never,
+            h.Rotator.Verify(r => r.TurnToFramingAsync(It.IsAny<float>(), It.IsAny<CancellationToken>()), Times.Never,
                 "an unverifiable position angle must never drive a move");
+        }
+
+        [Test]
+        public async Task CenterAndRotate_never_turns_by_an_angle_that_the_solve_did_not_give() {
+            var h = new RotateHarness(rotationTolerance: 0.5, solvedAngles: double.NaN);
+            using var sut = h.CreateSUT();
+
+            var ok = await sut.CenterAndRotateAsync(Target, 35.0, NoProgress, CancellationToken.None);
+
+            Assert.That(ok, Is.EqualTo(CenteringResult.Failed(CenteringStep.Rotate)));
+            h.Rotator.VerifyNoOtherCalls();
+            Assert.That(h.Calls, Does.Not.Contain("centre"));
+        }
+
+        [Test]
+        public async Task CenterAndRotate_reaches_the_angle_with_a_rotator_that_takes_no_sync() {
+            var h = new RotateHarness(rotationTolerance: 0.5, 350.0, 10.0);
+            h.Rotator.Setup(r => r.SyncSkyAsync(It.IsAny<float>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new EquipmentRefusedException(EquipmentRefusalCause.NotSupported, "it has no Sync"));
+            using var sut = h.CreateSUT();
+
+            var ok = await sut.CenterAndRotateAsync(Target, 10.0, NoProgress, CancellationToken.None);
+
+            Assert.That(ok.Success, Is.True);
+            h.Rotator.Verify(r => r.TurnToFramingAsync(It.Is<float>(d => Math.Abs(d - 20f) < 1e-3), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [Test]
@@ -384,6 +568,51 @@ namespace OpenAstroAra.Test {
             using var sut = CreateSUT(new Mock<IProfileService>().Object, new Mock<IPlateSolverFactory>().Object);
             await Assert.ThrowsAsync<PlateSolverConfigurationException>(
                 () => sut.CenterAndRotateAsync(Target, 0.0, NoProgress, CancellationToken.None));
+        }
+
+        // #2142 — Center's stop: the centering under way ends cancelled (its next attempt sends no slew), the call returns
+        // once none is under way, and a Center started afterwards runs.
+        [Test]
+        public async Task StopAsync_ends_the_centering_under_way_and_a_later_one_still_runs() {
+            using var center = await RunningCenter.StartAsync();
+
+            await center.Service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(center.Service.IsCentering, Is.False, "the stop returned while a centering was under way");
+            await center.ReleaseNextAttemptAsync();
+            Assert.That(center.Slewed(), Is.False);
+
+            var later = await center.Service.CenterOnTarget(new Coordinates(Angle.ByHours(5), Angle.ByDegree(20), Epoch.J2000),
+                null, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(later.Success, Is.True, "a Center after the stop is not stopped");
+        }
+
+        // #2142 — the meridian flip's recenter runs through the options overload: a stop ladder ends it too.
+        [Test]
+        public async Task StopAsync_ends_a_centering_started_with_options() {
+            using var center = await RunningCenter.StartAsync(new CenterOptions(Attempts: 5, MaxSolveOffsetDeg: 2.0));
+
+            await center.Service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(center.Service.IsCentering, Is.False, "the stop returned while a centering was under way");
+            await center.ReleaseNextAttemptAsync();
+
+            Assert.That(center.Slewed(), Is.False, "the stopped recenter sends no slew");
+        }
+
+        // The meridian flip must tell a stop ladder's stop (the mount is the ladder's) from a Stop of its own run.
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task A_centering_ended_by_StopAsync_says_so_and_one_its_caller_cancels_does_not(bool withOptions) {
+            var options = withOptions ? new CenterOptions(Attempts: 5, MaxSolveOffsetDeg: 2.0) : null;
+            using var stopped = await RunningCenter.StartAsync(options);
+            using var caller = new CancellationTokenSource();
+            using var cancelled = await RunningCenter.StartAsync(options, caller.Token);
+
+            await stopped.Service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            await caller.CancelAsync();
+
+            await Assert.ThrowsAsync<CenteringStoppedException>(() => stopped.Run.WaitAsync(TimeSpan.FromSeconds(10)));
+            var ownCancel = await Assert.CatchAsync<OperationCanceledException>(() => cancelled.Run.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.That(ownCancel, Is.Not.InstanceOf<CenteringStoppedException>());
         }
     }
 }

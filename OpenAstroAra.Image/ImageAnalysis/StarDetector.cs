@@ -80,7 +80,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
             double threshold = median + k * Math.Max(1.0, sigma);
 
             var stars = FindStars(work, width, height, threshold, background: median,
-                maxStars: parameters.MaxNumberOfStars, out var clippedStars, token);
+                maxStars: parameters.MaxNumberOfStars, measureShadow: parameters.IsAutoFocus, out var clippedStars, token);
 
             // Highest-quality stars first (a capped FindStars already returns brightest-first —
             // this sort is then a no-op — but the uncapped path measures in scan order). With a
@@ -144,7 +144,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
         // pays the full two-pass centroid/HFR/moments measurement for thousands of blobs it then
         // discards. Uncapped (≤ 0) measures inline exactly as before, so no candidate list accumulates.
         private static List<DetectedStar> FindStars(ReadOnlySpan<ushort> pixels, int width, int height,
-                double threshold, double background, int maxStars, out int clippedStars, CancellationToken token) {
+                double threshold, double background, int maxStars, bool measureShadow, out int clippedStars, CancellationToken token) {
             var stars = new List<DetectedStar>();
             var candidates = maxStars > 0 ? new List<(int[] Blob, ushort Peak)>() : null;
             // BitArray (1 bit/pixel) over bool[] (1 byte/pixel): ~6 MB vs ~50 MB for a 50 MP frame —
@@ -226,7 +226,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                 if (candidates != null) {
                     candidates.Add((blob.ToArray(), blobPeak));
                 } else {
-                    var star = Measure(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(blob), pixels, width, background, ref clippedStars);
+                    var star = Measure(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(blob), pixels, width, background, measureShadow, ref clippedStars);
                     if (star != null) {
                         stars.Add(star);
                     }
@@ -240,7 +240,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                 candidates.Sort((a, b) => b.Peak.CompareTo(a.Peak));
                 foreach (var (candidate, _) in candidates) {
                     token.ThrowIfCancellationRequested();
-                    var star = Measure(candidate, pixels, width, background, ref clippedStars);
+                    var star = Measure(candidate, pixels, width, background, measureShadow, ref clippedStars);
                     if (star != null) {
                         stars.Add(star);
                         if (stars.Count >= maxStars) {
@@ -257,7 +257,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
         // needed. HFR = Σ f·dist / Σ f, the radius that flux-weights to the star's spread. A saturated peak
         // is rejected — its clipped-flat core biases both centroid and HFR. The same second pass folds in
         // the flux-weighted second-moment tensor that yields the §59 Smart Focus shape features.
-        private static DetectedStar? Measure(ReadOnlySpan<int> blob, ReadOnlySpan<ushort> pixels, int width, double background, ref int clippedStars) {
+        private static DetectedStar? Measure(ReadOnlySpan<int> blob, ReadOnlySpan<ushort> pixels, int width, double background, bool measureShadow, ref int clippedStars) {
             double sumF = 0, sumX = 0, sumY = 0, sumV = 0;
             ushort peak = 0;
             foreach (int p in blob) {
@@ -292,8 +292,13 @@ namespace OpenAstroAra.Image.ImageAnalysis {
             // A single-pixel-tight star yields HFR 0; clamp to a small floor so it's a usable focus metric.
             double hfr = Math.Max(0.5, sumFR / sumF);
 
-            var (outerDiameter, innerDiameter, shadowDepth, centroidOffsetX, centroidOffsetY, radialSkew, rimCore) =
+            var (outerDiameter, innerDiameter, shadowDepth, radialSkew, rimCore) =
                 DonutGeometry(blob, pixels, width, cx, cy, background);
+            // Only the stars that the collimation verdict after an autofocus reads: it takes as long as all the rest of a big donut.
+            var (shadowOffsetX, shadowOffsetY, outlineDiameter, lopsidedX, lopsidedY) =
+                measureShadow && CollimationEvaluator.IsNearCentre(Math.Round(cx), Math.Round(cy), width, pixels.Length / width)
+                    ? DonutShadow.Measure(blob, pixels, width, background)
+                    : default;
 
             return new DetectedStar {
                 Position = Math.Round(cy) * width + Math.Round(cx),
@@ -303,6 +308,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                 Background = background,
                 FWHM = FwhmFromMoments(mxx / sumF, myy / sumF),
                 Roundness = RoundnessFromMoments(mxx / sumF, myy / sumF, mxy / sumF),
+                ElongationAngleDeg = ElongationAngleFromMoments(mxx / sumF, myy / sumF, mxy / sumF),
                 // Floor the denominator to 1 ADU (the sensor noise floor) rather than branching on
                 // background == 0: a real frame's median background is a non-negative integer that's
                 // essentially always ≥ bias, but flooring keeps this a bounded, continuous, scale-invariant
@@ -312,8 +318,11 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                 DonutOuterDiameter = outerDiameter,
                 DonutInnerDiameter = innerDiameter,
                 DonutShadowDepth = shadowDepth,
-                DonutCentroidOffsetX = centroidOffsetX,
-                DonutCentroidOffsetY = centroidOffsetY,
+                DonutCentroidOffsetX = shadowOffsetX,
+                DonutCentroidOffsetY = shadowOffsetY,
+                DonutOutlineDiameter = outlineDiameter,
+                DonutLopsidedX = lopsidedX,
+                DonutLopsidedY = lopsidedY,
                 RadialProfileSkew = radialSkew,
                 RimCoreAsymmetry = rimCore,
             };
@@ -334,14 +343,6 @@ namespace OpenAstroAra.Image.ImageAnalysis {
         // below the detection threshold, so they're absent from the blob — its brightness is sampled directly
         // from the frame over the inner-rim disk: ShadowDepth = clamp((ringPeak − holeMean) / ringPeak, 0, 1),
         // 1 for a background-dark hole, →0 as the hole fills in (and exactly 0 for a filled star with no hole).
-        //
-        // §59.10 collimation: over the OUTER disk, take the brightness-DEFICIT-weighted centroid of the dark
-        // (sub-half-max) pixels — the obstruction shadow — each weight clamped to (0, peakSb] so one dead/cold
-        // pixel can't dominate, and return its offset from the ring's flux centroid (cx, cy). Scanning the full
-        // outer disk (not just the inner-rim disk) keeps the shadow locatable once it has decentered off the flux
-        // centroid — the collimation case. A concentric shadow → offset ≈ 0; a decentered secondary → the offset
-        // points toward the displacement. 0 for a star with no hole. Raw image-frame pixels; the verdict slice
-        // vector-averages many stars and maps direction to a clock position.
         private const double DonutRingHalfMaxFraction = 0.5;
         private const int DonutProfileMaxStackBins = 96;
         // A real central-obstruction shadow spans many pixels; an inner rim of only a pixel or two is centre-bin
@@ -349,7 +350,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
         private const int DonutMinInnerRadiusBins = 2;
 
         private static (double OuterDiameter, double InnerDiameter, double ShadowDepth,
-                double CentroidOffsetX, double CentroidOffsetY, double RadialProfileSkew, double RimCoreAsymmetry) DonutGeometry(
+                double RadialProfileSkew, double RimCoreAsymmetry) DonutGeometry(
                 ReadOnlySpan<int> blob, ReadOnlySpan<ushort> pixels, int width, double cx, double cy, double background) {
             double maxR = 0;
             foreach (int p in blob) {
@@ -387,7 +388,7 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                 }
             }
             if (peakSb <= 0) {
-                return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                return (0.0, 0.0, 0.0, 0.0, 0.0);
             }
 
             // §59.3 — the radial-profile SKEW: the third standardized moment of the blob's radial flux
@@ -453,46 +454,23 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                 innerBin = 0;
             }
 
-            // Shadow depth + §59.10 centroid, in ONE pass over the outer disk (the inner-rim disk the shadow
-            // depth needs is contained in it, so a second scan would just re-read the same pixels). Only a
-            // genuine hole (innerBin > 0 after the floor) has either.
+            // Shadow depth: the mean brightness over the inner-rim disk, sampled straight from the frame (the hole's
+            // pixels are below the detection threshold, so absent from the blob). Only a genuine hole (innerBin > 0
+            // after the floor) has one.
             double shadowDepth = 0.0;
-            double offsetX = 0.0, offsetY = 0.0;
             if (innerBin > 0) {
                 int height = pixels.Length / width;
-                double innerR = innerBin, outerR = outerBin;
-                double innerR2 = innerR * innerR, outerR2 = outerR * outerR; // hoisted out of the pixel loop
-                double holeSum = 0;               // Σ flux over the inner-rim disk → shadow depth
+                double innerR = innerBin, innerR2 = innerR * innerR;
+                double holeSum = 0;
                 int holeCount = 0;
-                double wSum = 0, wX = 0, wY = 0;   // deficit-weighted centroid over the outer disk's dark pixels
-                int ox0 = Math.Max(0, (int)(cx - outerR)), ox1 = Math.Min(width - 1, (int)(cx + outerR));
-                int oy0 = Math.Max(0, (int)(cy - outerR)), oy1 = Math.Min(height - 1, (int)(cy + outerR));
-                for (int yy = oy0; yy <= oy1; yy++) {
-                    for (int xx = ox0; xx <= ox1; xx++) {
+                int ix0 = Math.Max(0, (int)(cx - innerR)), ix1 = Math.Min(width - 1, (int)(cx + innerR));
+                int iy0 = Math.Max(0, (int)(cy - innerR)), iy1 = Math.Min(height - 1, (int)(cy + innerR));
+                for (int yy = iy0; yy <= iy1; yy++) {
+                    for (int xx = ix0; xx <= ix1; xx++) {
                         double dx = xx - cx, dy = yy - cy;
-                        double r2 = (dx * dx) + (dy * dy);
-                        if (r2 >= outerR2) {
-                            continue;
-                        }
-                        double localFlux = pixels[(yy * width) + xx] - background;
-                        // Shadow depth: mean brightness over the inner-rim disk (sampled straight from the frame —
-                        // the hole's pixels are below the detection threshold, so absent from the blob).
-                        if (r2 < innerR2) {
-                            holeSum += localFlux;
+                        if ((dx * dx) + (dy * dy) < innerR2) {
+                            holeSum += pixels[(yy * width) + xx] - background;
                             holeCount++;
-                        }
-                        // §59.10 decentering: deficit-weight the DARK (sub-half-max) pixels — the obstruction
-                        // shadow plus the gap just inside the rim. Bright ring pixels (flux ≥ half-max) are
-                        // excluded so the ring can't wash out the signal. Clamp the flux to ≥ 0 before weighting
-                        // (as the shadow-depth mean does): a dead/cold pixel's large-negative flux would otherwise
-                        // carry an outsized weight and let one outlier dominate the centroid, defeating the
-                        // uncorrelated-per-star-noise-cancels assumption the verdict relies on. Clamped, the
-                        // darkest a pixel can weigh is peakSb, same as a background-dark shadow pixel.
-                        if (localFlux < half) {
-                            double w = peakSb - Math.Max(0.0, localFlux); // ∈ (0, peakSb]
-                            wSum += w;
-                            wX += w * xx;
-                            wY += w * yy;
                         }
                     }
                 }
@@ -500,18 +478,9 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                     double holeMean = Math.Max(0.0, holeSum / holeCount);
                     shadowDepth = Math.Clamp((peakSb - holeMean) / peakSb, 0.0, 1.0);
                 }
-                if (wSum > 0) {
-                    // Offset from the ring's FLUX centroid (cx, cy) — not the geometric ring centre. For a
-                    // symmetric ring they coincide, but an intrinsically asymmetric ring (coma / tilt / heavy
-                    // elongation) pulls (cx, cy) off centre and can read a nonzero offset even on a well-collimated
-                    // star. That per-star false signal is why the §59.10 verdict vector-averages many near-centre
-                    // stars: uncorrelated ring asymmetry cancels, a real secondary decentering adds coherently.
-                    offsetX = (wX / wSum) - cx;
-                    offsetY = (wY / wSum) - cy;
-                }
             }
             var rimCore = RimCoreAsymmetry(flux, pixels, width, cx, cy, background);
-            return (2.0 * outerBin, 2.0 * innerBin, shadowDepth, offsetX, offsetY, radialSkew, rimCore);
+            return (2.0 * outerBin, 2.0 * innerBin, shadowDepth, radialSkew, rimCore);
         }
 
         // §59.3 (#1139) — below this R90 (pixels) a star has no rim and core to compare: the coefficient reads 0.
@@ -598,6 +567,12 @@ namespace OpenAstroAra.Image.ImageAnalysis {
                 return 1.0;
             }
             return Math.Sqrt(Math.Max(0.0, lambdaMin) / lambdaMax);
+        }
+
+        // The major principal axis of the 2×2 flux covariance: θ = ½·atan2(2·cxy, cxx − cyy), folded into [0°, 180°).
+        public static double ElongationAngleFromMoments(double cxx, double cyy, double cxy) {
+            double deg = 0.5 * Math.Atan2(2.0 * cxy, cxx - cyy) * 180.0 / Math.PI;
+            return deg < 0 ? deg + 180.0 : deg;
         }
 
         private static StarDetectionResult Summarize(List<DetectedStar> stars) {

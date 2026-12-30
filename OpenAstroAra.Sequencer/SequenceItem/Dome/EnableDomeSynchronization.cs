@@ -16,6 +16,7 @@ using Newtonsoft.Json;
 using OpenAstroAra.Core.Locale;
 using OpenAstroAra.Core.Model;
 using OpenAstroAra.Equipment.Interfaces.Mediator;
+using OpenAstroAra.Sequencer.Connections;
 using OpenAstroAra.Sequencer.Validations;
 using System;
 using System.Collections.Generic;
@@ -30,12 +31,12 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Dome {
     [JsonObject(MemberSerialization.OptIn)]
     public class EnableDomeSynchronization : SequenceItem, IValidatable {
 
-        public EnableDomeSynchronization(IDomeMediator domeMediator, ITelescopeMediator telescopeMediator) {
-            this.domeMediator = domeMediator;
+        public EnableDomeSynchronization(IDomeRole dome, ITelescopeMediator telescopeMediator) {
+            this.dome = dome;
             this.telescopeMediator = telescopeMediator;
         }
 
-        private EnableDomeSynchronization(EnableDomeSynchronization cloneMe) : this(cloneMe.domeMediator, cloneMe.telescopeMediator) {
+        private EnableDomeSynchronization(EnableDomeSynchronization cloneMe) : this(cloneMe.dome, cloneMe.telescopeMediator) {
             CopyMetaData(cloneMe);
         }
 
@@ -43,7 +44,7 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Dome {
             return new EnableDomeSynchronization(this);
         }
 
-        private readonly IDomeMediator domeMediator;
+        private readonly IDomeRole dome;
         private readonly ITelescopeMediator telescopeMediator;
         private IList<string> issues = ImmutableList<string>.Empty;
 
@@ -55,9 +56,9 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Dome {
             }
         }
 
-        public override Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
+        public override async Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
             if (Validate()) {
-                return domeMediator.EnableFollowing(token);
+                await dome.EnableFollowingAsync(token);
             } else {
                 throw new SequenceItemSkippedException(string.Join(",", Issues));
             }
@@ -65,7 +66,7 @@ namespace OpenAstroAra.Sequencer.SequenceItem.Dome {
 
         public bool Validate() {
             var i = new List<string>();
-            if (!domeMediator.GetInfo().Connected) {
+            if (!dome.GetReading().Connected) {
                 i.Add(Loc.Instance["LblDomeNotConnected"]);
             }
             if (!telescopeMediator.GetInfo().Connected) {

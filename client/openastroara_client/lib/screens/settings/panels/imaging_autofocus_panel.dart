@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../../util/friendly_error.dart';
 import '../../../l10n/l10n.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,6 +12,7 @@ import '../../../state/settings/autofocus_settings_state.dart';
 import '../../../state/settings/panel_save_registry.dart';
 import '../../../state/settings/settings_nav.dart';
 import '../../../state/simple_mode_state.dart';
+import '../../../theme/ara_colors.dart';
 import '../../../widgets/settings/editable_field.dart';
 import '../../../widgets/settings/section_load_state.dart';
 import '../../../widgets/settings/section_panel.dart';
@@ -76,6 +77,10 @@ class _ImagingAutofocusPanelState extends ConsumerState<ImagingAutofocusPanel>
           ),
           FilledButton(
             key: const Key('af-reset-calibration-confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: AraColors.emergencyStop,
+              foregroundColor: AraColors.onEmergencyStop,
+            ),
             onPressed: () => Navigator.of(dialog).pop(true),
             child: Text(l10n.focusCalibrationResetConfirm),
           ),
@@ -292,7 +297,7 @@ class _ImagingAutofocusPanelState extends ConsumerState<ImagingAutofocusPanel>
               getCanonical: () =>
                   ref.read(autofocusSettingsProvider).value?.triggerTempDeltaC.toString() ?? '',
               parse: (str) {
-                final v = double.tryParse(str);
+                final v = context.l10n.readNumber(str);
                 if (v != null) n.setTriggerTempDeltaC(v);
               },
             ),
@@ -304,7 +309,7 @@ class _ImagingAutofocusPanelState extends ConsumerState<ImagingAutofocusPanel>
               getCanonical: () =>
                   ref.read(autofocusSettingsProvider).value?.triggerHfrDriftPct.toString() ?? '',
               parse: (str) {
-                final v = double.tryParse(str);
+                final v = context.l10n.readNumber(str);
                 if (v != null) n.setTriggerHfrDriftPct(v);
               },
             ),

@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/models/sequence/draft_sequence.dart';
 import 'package:openastroara/services/draft_sequence_service.dart';
@@ -14,6 +15,8 @@ import 'package:openastroara/models/sequence/instruction_catalog.dart';
 import 'package:openastroara/state/settings/loaded_section.dart';
 import 'package:openastroara/state/settings/phd2_settings_state.dart';
 import '../../support/imaging_sections.dart';
+import '../../support/settings_values.dart';
+import '../../support/sub_length_rig.dart';
 
 /// In-memory draft store — widget tests can't await real file IO.
 /// Captures the key a degraded create stamps into the draft.
@@ -65,7 +68,7 @@ class _ThrowingClient implements SequenceClient {
 class _GuiderPhd2 extends Phd2SettingsNotifier {
   @override
   LoadedSection<Phd2Settings> build() => LoadedSection(
-      value: const Phd2Settings(guiderCamera: 'Alpaca Camera [rc91.lan:6800/1]'),
+      value: const TestPhd2Settings(guiderCamera: 'Alpaca Camera [rc91.lan:6800/1]'),
       source: SectionSource.rig);
 }
 
@@ -84,6 +87,7 @@ void main() {
     WidgetTester tester, {
     required SequenceClient? api,
     ProviderContainer? container,
+    bool guiding = true,
   }) async {
     final owned = container == null;
     container ??= ProviderContainer(overrides: [
@@ -99,7 +103,7 @@ void main() {
         home: Consumer(
           builder: (context, ref, _) => ElevatedButton(
             onPressed: () => pending = createImagingRun(ref,
-                    raDeg: 10.7, decDeg: 41.3, targetName: 'M 31')
+                    raDeg: 10.7, decDeg: 41.3, targetName: 'M 31', guiding: guiding)
                 .then<({ImagingRunResult? result, Object? error})>(
                     (r) => (result: r, error: null),
                     onError: (Object e) => (result: null, error: e)),
@@ -126,6 +130,33 @@ void main() {
     expect(drafts.store.values.single.name, 'M 31');
     // The draft body is a real run body, not a placeholder.
     expect(drafts.store.values.single.body, isNotEmpty);
+  });
+
+  testWidgets('#1532 no server: a target nobody was asked about gets the recommended sub', (
+    tester,
+  ) async {
+    Future<String> draft(List<Override> rig) async {
+      drafts.store.clear();
+      final c = ProviderContainer(overrides: [
+        draftSequenceServiceProvider.overrideWithValue(drafts),
+        ...rig,
+        ...imagingSectionsFromRig(
+          defaults: const TestImagingDefaults(
+            defaultExposure: Duration(seconds: 300),
+          ),
+        ),
+        sequenceApiProvider.overrideWith((ref) => null),
+      ]);
+      addTearDown(c.dispose);
+      await run(tester, api: null, container: c);
+      await tester.pumpWidget(const SizedBox());
+      return drafts.store.values.single.body.toString();
+    }
+
+    // No filter set: a broadband frame, which needs 9 s here, and 30 s is the
+    // shortest Ara plans.
+    expect(await draft(subLengthRig()), contains('ExposureTime: 30.0'));
+    expect(await draft(const []), contains('ExposureTime: 300.0'));
   });
 
   testWidgets('no server: the draft is cooked from the rig the settings describe',
@@ -155,6 +186,52 @@ void main() {
     expect(drafts.store.values.single.body.toString(),
         contains(startGuidingType));
     // Drain the feedback SnackBar's timer before the tree goes away.
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('no server, no guider: a cache with no unguided section stops '
+      'the create, and no draft is saved', (tester) async {
+    final c = ProviderContainer(overrides: [
+      draftSequenceServiceProvider.overrideWithValue(drafts),
+      ...imagingSectionsFromRig(unguided: null),
+      sequenceApiProvider.overrideWith((ref) => null),
+    ]);
+    addTearDown(c.dispose);
+    final outcome = await run(tester, api: null, container: c);
+    expect(outcome.error, isA<SectionNotLoadedException>(),
+        reason: 'an unguided run needs the guard and probe settings');
+    expect(drafts.store, isEmpty);
+  });
+
+  testWidgets('no server, a guider named: the draft is built with no unguided '
+      'section, which a guided run never reads', (tester) async {
+    final c = ProviderContainer(overrides: [
+      draftSequenceServiceProvider.overrideWithValue(drafts),
+      ...imagingSectionsFromRig(unguided: null),
+      sequenceApiProvider.overrideWith((ref) => null),
+      phd2SettingsProvider.overrideWith(_GuiderPhd2.new),
+    ]);
+    addTearDown(c.dispose);
+    final outcome = await run(tester, api: null, container: c);
+    expect(outcome.error, isNull);
+    expect(drafts.store.values.single.body.toString(),
+        contains(startGuidingType));
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('no server: a target without guiding stops the guider first, in a new '
+      'draft and in an open one', (tester) async {
+    final c = ProviderContainer(overrides: [
+      draftSequenceServiceProvider.overrideWithValue(drafts),
+      ...imagingSectionsFromRig(),
+      sequenceApiProvider.overrideWith((ref) => null),
+      phd2SettingsProvider.overrideWith(_GuiderPhd2.new),
+    ]);
+    addTearDown(c.dispose);
+    await run(tester, api: null, container: c, guiding: false);
+    expect(stopGuidingType.allMatches(drafts.store.values.single.body.toString()), hasLength(1));
+    await run(tester, api: null, container: c, guiding: false);
+    expect(stopGuidingType.allMatches(drafts.store.values.single.body.toString()), hasLength(2));
     await tester.pump(const Duration(seconds: 5));
   });
 

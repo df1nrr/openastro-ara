@@ -14,7 +14,6 @@
 
 using NUnit.Framework;
 using OpenAstroAra.Core.Model;
-using OpenAstroAra.Equipment.Interfaces.Mediator;
 using OpenAstroAra.Server.Contracts;
 using OpenAstroAra.Server.Services;
 using System;
@@ -47,7 +46,9 @@ namespace OpenAstroAra.Test {
 
         // Built from the production declaration, so the device type and the optional-flag rule under test
         // are Rotator's own; only the timings shrink to milliseconds.
-        private static DeviceCommandPolicy Policy(int maxPolls = 40, double hardTimeoutMs = 100) =>
+        // A test about a call that never returns sets a short hard timeout. The others make calls that return at once, and a
+        // short one can run out on a busy machine before such a call has even started.
+        private static DeviceCommandPolicy Policy(int maxPolls = 40, double hardTimeoutMs = 10_000) =>
             RotatorService.MovePolicy with {
                 HardTimeout = TimeSpan.FromMilliseconds(hardTimeoutMs),
                 PollInterval = TimeSpan.FromMilliseconds(1),
@@ -72,14 +73,13 @@ namespace OpenAstroAra.Test {
             return svc;
         }
 
-        private static Task<float> Move(RotatorService svc, CancellationToken ct = default) =>
-            ((IRotatorMediator)svc).MoveMechanical(90f, ct);
+        private static Task Move(RotatorService svc, CancellationToken ct = default) => svc.MoveToMechanicalAsync(90f, ct);
 
         [Test]
         public async Task A_move_that_never_returns_fails_with_one_StallTimeout() {
             using var release = new ManualResetEventSlim(false);
             using var rotator = new FakeRotatorDevice { OnMove = _ => release.Wait(TimeSpan.FromSeconds(10)) };
-            using var svc = await ConnectedAsync(rotator, Policy());
+            using var svc = await ConnectedAsync(rotator, Policy(hardTimeoutMs: 100));
             try {
                 await Assert.ThrowsAsync<SequenceEntityFailedException>(() => Move(svc));
                 Assert.That(_faults.Faults.Single().Kind, Is.EqualTo(EquipmentFaultKind.StallTimeout));
@@ -102,11 +102,10 @@ namespace OpenAstroAra.Test {
             var reads = 0;
             using var rotator = new FakeRotatorDevice { IsMovingScript = () => { Interlocked.Increment(ref reads); throw new InvalidOperationException("no IsMoving"); } };
             using var svc = await ConnectedAsync(rotator, Policy());
-            var angle = await Move(svc);
+            await Move(svc);
             // The exact count of 5 is pinned in DeviceCommandTest; here the lifecycle's own refresh also reads
             // IsMoving, so only the ceiling is asserted: a required flag would poll all 40 times (and stall).
             Assert.That(reads, Is.LessThan(40));
-            Assert.That(angle, Is.EqualTo(10f));
             Assert.That(_faults.Faults, Is.Empty);
         }
 

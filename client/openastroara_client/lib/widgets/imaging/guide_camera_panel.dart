@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/guider_live.dart';
 import '../../state/guider/guider_live_state.dart';
+import '../../state/guider/guiding_tune_state.dart';
+import '../../state/imaging/main_camera_state.dart';
 import '../../state/sequencer/sequence_list_state.dart';
 import '../../theme/ara_colors.dart';
 import '../focus/bahtinov_focus_card.dart' show BahtinovFrameView;
+import '../guider/paused_run_notice.dart';
+import '../sequencer/sequencer_toolbar.dart' show promptAndResumeSequence;
 import 'guide_calibration_panel.dart';
 import 'guider_advanced_dialog.dart';
 import 'guiding_assistant_dialog.dart';
@@ -55,6 +59,20 @@ class GuideCameraPanel extends ConsumerWidget {
     final live = state.live;
     final text = Theme.of(context).textTheme;
     final multiStar = live.multiStarEnabled;
+    // Calibration turns the mount: no start under a main-camera frame.
+    final canGuide =
+        live.connected &&
+        !state.busy &&
+        (!live.isGuidingPhase || live.appState == 'LostLock');
+    // #1871 — the guide camera is away and the live view starts again with it:
+    // it is on, so Stop ends it.
+    final waits = live.liveViewWaits;
+    final guideWaits = canGuide && ref.watch(rigCameraTakingFramesProvider);
+    // The Guiding step makes a calibration of its own and guides on it; the
+    // rig refuses to clear it under the step.
+    final stepRuns = ref.watch(
+      guidingTuneProvider.select((s) => s.tune.isRunning),
+    );
     // The guider takes the flag only with its equipment disconnected, which
     // would end a guide session: no toggle while one runs, nor while a
     // sequence does (the guider sits stopped between targets).
@@ -135,6 +153,10 @@ class GuideCameraPanel extends ConsumerWidget {
               ),
             ],
           ),
+          PausedRunNotice(
+            padding: const EdgeInsets.only(top: 8),
+            onResume: () => promptAndResumeSequence(context, ref.read),
+          ),
           const SizedBox(height: 8),
           Expanded(
             child: Row(
@@ -156,9 +178,15 @@ class GuideCameraPanel extends ConsumerWidget {
                   width: 260,
                   child: GuideCalibrationPanel(
                     view: state.calibration,
+                    clearWaits: stepRuns
+                        ? context.l10n.refusalAnotherRoutineRunning(
+                            'guiding_step',
+                          )
+                        : null,
                     onClear:
                         live.connected &&
                             !state.busy &&
+                            !stepRuns &&
                             !state.calibration.isRunning
                         ? () => unawaited(notifier.clearCalibration())
                         : null,
@@ -168,10 +196,30 @@ class GuideCameraPanel extends ConsumerWidget {
             ),
           ),
           const SizedBox(height: 8),
+          // A line of its own, which wraps: beside the buttons a reason was cut.
+          Text(
+            (state.error == null ? null : failureReason(context.l10n, state.error!)) ??
+                (waits ? context.l10n.guideCameraLostLiveViewWaits : null) ??
+                (guideWaits ? context.l10n.shellMainCameraBusy : null) ??
+                (live.connected
+                    ? (live.hasFrame
+                          ? 'Tap a star to guide on it.'
+                          : live.isLooping
+                          ? context.l10n.guideFocusStarting
+                          : 'Press Loop to see the guide camera.')
+                    : 'Connect the guider first.'),
+            key: const Key('guide-camera-hint'),
+            style: text.bodySmall?.copyWith(
+              color: state.error != null
+                  ? AraColors.accentError
+                  : AraColors.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
           Row(
             children: [
               FilledButton.tonalIcon(
-                onPressed: !live.connected || state.busy || live.isBusy
+                onPressed: !live.connected || state.busy || live.isBusy || waits
                     ? null
                     : () => unawaited(notifier.loop()),
                 icon: const Icon(Icons.loop, size: 16),
@@ -180,9 +228,7 @@ class GuideCameraPanel extends ConsumerWidget {
               const SizedBox(width: 8),
               FilledButton.tonalIcon(
                 key: const Key('guide-camera-guide'),
-                onPressed: !live.connected ||
-                        state.busy ||
-                        (live.isGuidingPhase && live.appState != 'LostLock')
+                onPressed: !canGuide || guideWaits
                     ? null
                     : () => unawaited(notifier.guide()),
                 icon: const Icon(Icons.play_arrow, size: 16),
@@ -193,7 +239,7 @@ class GuideCameraPanel extends ConsumerWidget {
               // read "Stop" and quietly ended a run's guiding).
               FilledButton.tonalIcon(
                 key: const Key('guide-camera-stop'),
-                onPressed: !live.connected || state.busy || !live.isBusy
+                onPressed: !live.connected || state.busy || !(live.isBusy || waits)
                     ? null
                     : () => unawaited(notifier.stop()),
                 icon: const Icon(Icons.stop, size: 16),
@@ -206,25 +252,6 @@ class GuideCameraPanel extends ConsumerWidget {
                     : () => unawaited(notifier.deselectStar()),
                 icon: const Icon(Icons.highlight_off, size: 16),
                 label: const Text('Deselect star'),
-              ),
-              const Spacer(),
-              Flexible(
-                child: Text(
-                  (state.error == null ? null : failureReason(context.l10n, state.error!)) ??
-                      (live.connected
-                          ? (live.hasFrame
-                                ? 'Tap a star to guide on it.'
-                                : 'Press Loop to see the guide camera.')
-                          : 'Connect the guider first.'),
-                  key: const Key('guide-camera-hint'),
-                  textAlign: TextAlign.right,
-                  overflow: TextOverflow.ellipsis,
-                  style: text.bodySmall?.copyWith(
-                    color: state.error != null
-                        ? AraColors.accentError
-                        : AraColors.textSecondary,
-                  ),
-                ),
               ),
             ],
           ),

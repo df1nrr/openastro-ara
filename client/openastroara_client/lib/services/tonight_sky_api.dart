@@ -1,5 +1,6 @@
 import '../models/stats/stats_time.dart';
 import '../util/integration_budget.dart';
+import '../util/sky_tonight.dart' show TargetTrack;
 
 /// NEXTGEN §1 — the daemon's recommended filter approach for a target. Wire
 /// tokens are the §60.6 all-lowercase enum values; an unknown/absent token
@@ -56,6 +57,10 @@ enum TonightFraming {
 /// surface-brightness measurements, [scoreReasons]) are optional on the wire —
 /// older servers omit them, so they are nullable / defaulted, never required.
 class TonightSkyObject {
+  /// The local ranker's retained samples across dark, including below-horizon
+  /// samples. Legacy wire rows carry no track.
+  final TargetTrack? track;
+
   final String id;
   final String name;
   final String type;
@@ -116,6 +121,10 @@ class TonightSkyObject {
   /// or null until the camera electronics + aperture are configured server-side.
   final double? optimalSubS;
 
+  /// [optimalSubS] as a plan takes it, inside Ara's limits (`plannedSub`); null
+  /// alongside it. Worked out by the ranker here, never on the wire.
+  final double? plannedSubS;
+
   /// §36.8 slice-4 moon advisory (all three null on a pre-slice-4 daemon).
   /// Great-circle distance (degrees) from the target to the moon at the
   /// object's window midpoint. Display context only — never a gate or a score
@@ -160,6 +169,7 @@ class TonightSkyObject {
     required this.altitudeDeg,
     required this.maxAltitudeDeg,
     this.aliases = const [],
+    this.track,
     this.sizeMajArcmin,
     this.sizeMinArcmin,
     this.posAngleDeg,
@@ -176,6 +186,7 @@ class TonightSkyObject {
     this.filterAdvice,
     this.adviceReason,
     this.optimalSubS,
+    this.plannedSubS,
     this.moonSeparationDeg,
     this.moonIlluminationPct,
     this.moonUpFraction,
@@ -260,3 +271,20 @@ class TonightSkyObject {
   }
 }
 
+/// §36.8 slice-4 — where "now" falls against an object's dark window, driving
+/// the timing line's at-a-glance treatment: **open** (shoot it now — green),
+/// **upcoming** (neutral, the default look), **passed** (dimmed — tonight's
+/// chance is gone), **none** (no window on the wire). Pure and
+/// instant-parameterised so it unit-tests without a clock seam. Boundary
+/// instants count as open (isBefore/isAfter are strict) — an exposure started
+/// in the window's last minute is still in the window.
+enum TonightWindowState { none, upcoming, open, passed }
+
+TonightWindowState windowStateFor(TonightSkyObject o, DateTime nowUtc) {
+  final start = o.windowStartUtc;
+  final end = o.windowEndUtc;
+  if (start == null || end == null) return TonightWindowState.none;
+  if (nowUtc.isBefore(start)) return TonightWindowState.upcoming;
+  if (nowUtc.isAfter(end)) return TonightWindowState.passed;
+  return TonightWindowState.open;
+}

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openastroara/state/ws/ws_providers.dart';
@@ -127,7 +127,7 @@ void main() {
     expect(find.text('-9.8 °C'), findsOneWidget);
     expect(find.text('42 %'), findsOneWidget);
     expect(find.text('6248 × 4176'), findsOneWidget);
-    expect(find.text('Colour (RGGB)'), findsOneWidget);
+    expect(find.text('Color (RGGB)'), findsOneWidget);
     expect(find.text('0–500'), findsOneWidget); // gain range
     expect(find.byType(Switch), findsNWidgets(2)); // cooler + auto-connect
   });

@@ -1,24 +1,34 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../services/dso_catalog_service.dart' show designationKey;
 import '../../services/tonight_sky_api.dart';
-import '../../widgets/sky_atlas/tonight_sky_panel.dart'
-    show TonightWindowState, windowStateFor;
 import '../../models/stats/stats_target.dart';
+import '../../util/sky_tonight.dart'
+    show
+        CompassPoint,
+        TargetTrack,
+        darkSpan,
+        isDarkNow,
+        skySampleStepMinutes,
+        targetTrack;
+import '../../util/tonight_sky_local.dart' show isSameTarget;
+import '../settings/site_settings_state.dart';
 import '../simple_run_state.dart';
 import '../stats/stats_targets_state.dart';
 import 'tonight_sky_state.dart';
 
-/// Tonight's Best screen (#1900): the ranker's list as the person sorts and
-/// filters it. The screen renders this module and holds no sort, filter or
-/// marker logic.
+/// Tonight's Best (#1900): the ranker's list as the person sorts and filters
+/// it, one list for both looks (Simple Mode's page, the full UI's Planning
+/// panel). Both render this module and hold no sort, filter or marker logic.
 
-enum BestSort { score, transit, altitudeNow }
+/// [score] is the ranking itself.
+enum BestSort { score, hoursLeft, transit, altitudeNow }
 
 /// Show: the whole ranked night, or the Targets whose dark window is open now.
 enum BestShow { allNight, upNow }
@@ -28,18 +38,20 @@ enum BestType { galaxy, nebula, cluster, planetary, other }
 /// Peak altitude choices (degrees); 0 is Any.
 const kBestPeakAlts = [0, 30, 45, 60];
 
-/// The Type chip of an OpenNGC type code. Own switch, not `typeClass`: that
+/// The Type chip of an OpenNGC type code, or of the starter list's plain
+/// words. Own switch, not `typeClass`: that
 /// one keeps dark nebulae apart and passes an unknown code through.
 BestType bestTypeOf(String openNgcCode) => switch (openNgcCode) {
-  'G' || 'GGroup' || 'GPair' || 'GTrpl' => BestType.galaxy,
+  'G' || 'GGroup' || 'GPair' || 'GTrpl' || 'galaxy' => BestType.galaxy,
   'HII' ||
   'EmN' ||
   'RfN' ||
   'Neb' ||
   'SNR' ||
   'Cl+N' ||
-  'DrkN' => BestType.nebula,
-  'OCl' || 'GCl' || '*Ass' => BestType.cluster,
+  'DrkN' ||
+  'nebula' => BestType.nebula,
+  'OCl' || 'GCl' || '*Ass' || 'cluster' => BestType.cluster,
   'PN' => BestType.planetary,
   _ => BestType.other,
 };
@@ -49,7 +61,8 @@ class BestChoices {
   const BestChoices({
     this.sort = BestSort.score,
     this.types = const {},
-    this.show = BestShow.allNight,
+    this.directions = const {},
+    this.show,
     this.minPeakAltDeg = 0,
     this.fitsField = false,
     this.windowFromMin,
@@ -60,7 +73,13 @@ class BestChoices {
 
   /// Empty = All.
   final Set<BestType> types;
-  final BestShow show;
+
+  /// The sides of the sky a Target stands on ([standsIn]). Empty = any.
+  final Set<CompassPoint> directions;
+
+  /// Null until the person picks one: [tonightsBestShowProvider] then follows
+  /// the sky.
+  final BestShow? show;
   final int minPeakAltDeg;
   final bool fitsField;
 
@@ -72,6 +91,7 @@ class BestChoices {
   BestChoices copyWith({
     BestSort? sort,
     Set<BestType>? types,
+    Set<CompassPoint>? directions,
     BestShow? show,
     int? minPeakAltDeg,
     bool? fitsField,
@@ -81,6 +101,7 @@ class BestChoices {
   }) => BestChoices(
     sort: sort ?? this.sort,
     types: types ?? this.types,
+    directions: directions ?? this.directions,
     show: show ?? this.show,
     minPeakAltDeg: minPeakAltDeg ?? this.minPeakAltDeg,
     fitsField: fitsField ?? this.fitsField,
@@ -91,7 +112,8 @@ class BestChoices {
   /// Whether a filter (not Sort) is set.
   bool get filtered =>
       types.isNotEmpty ||
-      show != BestShow.allNight ||
+      directions.isNotEmpty ||
+      show == BestShow.upNow ||
       minPeakAltDeg != 0 ||
       fitsField ||
       windowFromMin != null;
@@ -99,7 +121,8 @@ class BestChoices {
   Map<String, Object> toJson() => {
     'sort': sort.name,
     'types': [for (final t in types) t.name],
-    'show': show.name,
+    'directions': [for (final d in directions) d.name],
+    'showPicked': ?show?.name,
     'minPeakAltDeg': minPeakAltDeg,
     'fitsField': fitsField,
     'windowFromMin': ?windowFromMin,
@@ -111,6 +134,7 @@ class BestChoices {
   factory BestChoices.fromJson(Object? raw) {
     if (raw is! Map) return const BestChoices();
     final types = raw['types'];
+    final directions = raw['directions'];
     final peak = raw['minPeakAltDeg'];
     final from = raw['windowFromMin'];
     final to = raw['windowToMin'];
@@ -124,7 +148,15 @@ class BestChoices {
         if (types is List)
           for (final t in types) ?BestType.values.asNameMap()[t],
       },
-      show: BestShow.values.asNameMap()[raw['show']] ?? BestShow.allNight,
+      directions: {
+        if (directions is List)
+          for (final d in directions) ?CompassPoint.values.asNameMap()[d],
+      },
+      // The version before wrote 'show' with every change of another choice, so
+      // its 'allNight' says nothing; its 'upNow' was picked.
+      show:
+          BestShow.values.asNameMap()[raw['showPicked']] ??
+          (raw['show'] == BestShow.upNow.name ? BestShow.upNow : null),
       // A hand-edited 30.0 equals 30 but is a double, not an int.
       minPeakAltDeg: kBestPeakAlts.contains(peak) ? (peak as num).toInt() : 0,
       fitsField: raw['fitsField'] is bool ? raw['fitsField'] as bool : false,
@@ -165,6 +197,44 @@ bool windowOverlapsRange(
   return false;
 }
 
+/// Whether [o] stands on the chosen sides of the sky long enough to image it
+/// there: an hour of the time that counts, or all of a shorter one. What counts
+/// is its dark window, from [nowUtc] on with Up now, and only the imaging hours
+/// where they are set. No window or no track: no.
+///
+/// Not the azimuth at transit: a transit is always due north or due south.
+bool standsIn(TonightSkyObject o, BestChoices choices, DateTime nowUtc) {
+  var start = o.windowStartUtc;
+  final end = o.windowEndUtc;
+  final track = o.track;
+  if (track == null || start == null || end == null) return false;
+  if (choices.show == BestShow.upNow && start.isBefore(nowUtc)) start = nowUtc;
+  final from = choices.windowFromMin;
+  final to = choices.windowToMin;
+  var counted = 0;
+  var there = 0;
+  for (final s in track.samples) {
+    if (s.utc.isBefore(start) || !s.utc.isBefore(end)) continue;
+    if (from != null && to != null && !_inDailyRange(s.utc, from, to)) continue;
+    counted++;
+    if (choices.directions.contains(CompassPoint.at(s.azimuthDeg))) there++;
+  }
+  return counted > 0 && there >= math.min(counted, 60 ~/ skySampleStepMinutes);
+}
+
+/// Whether [utc] falls in the daily range [fromMin]..[toMin], as
+/// [windowOverlapsRange] reads one.
+bool _inDailyRange(DateTime utc, int fromMin, int toMin) {
+  final t = utc.toLocal();
+  final m = t.hour * 60 + t.minute;
+  return fromMin < toMin
+      ? m >= fromMin && m < toMin
+      : m >= fromMin || m < toMin;
+}
+
+/// What the rows' height curves run over: the site, and its dark tonight.
+typedef BestNight = ({SiteSettings site, DateTime dusk, DateTime dawn});
+
 /// One listed Target with what the screen shows beside the ranker's row.
 class BestRow {
   const BestRow({
@@ -175,6 +245,7 @@ class BestRow {
     required this.inQueue,
     required this.collected,
     required this.moonSeparationDeg,
+    this.night,
   });
 
   final TonightSkyObject object;
@@ -190,7 +261,15 @@ class BestRow {
 
   /// Set only on a Target the Moon affects; null draws nothing.
   final double? moonSeparationDeg;
+
+  /// Its height from dusk to dawn, for the curve on its row; null with no site
+  /// or no dark.
+  final TargetTrack? night;
 }
+
+/// The parts of a height curve: about a quarter of an hour each, finer than a
+/// row can show.
+const _curveIntervals = 48;
 
 /// The ranker's moon-full separation: past it the Moon does not hurt.
 const _moonAffectsBelowDeg = 60;
@@ -210,6 +289,7 @@ List<BestRow> bestRows(
   required DateTime nowUtc,
   Iterable<String> queued = const [],
   Iterable<String> collected = const [],
+  BestNight? night,
 }) {
   final queuedKeys = {for (final n in queued) designationKey(n)};
   final collectedKeys = {for (final n in collected) designationKey(n)};
@@ -225,6 +305,9 @@ List<BestRow> bestRows(
     if (choices.types.isNotEmpty && !choices.types.contains(type)) continue;
     if (choices.show == BestShow.upNow && !up) continue;
     if (o.maxAltitudeDeg < choices.minPeakAltDeg) continue;
+    if (choices.directions.isNotEmpty && !standsIn(o, choices, nowUtc)) {
+      continue;
+    }
     final from = choices.windowFromMin;
     final to = choices.windowToMin;
     if (from != null &&
@@ -237,6 +320,10 @@ List<BestRow> bestRows(
         o.framing != TonightFraming.good) {
       continue;
     }
+    // One row per target, after the filters: the row that passes them stands
+    // for the target, and carries the marks of its other rows.
+    if (rows.any((r) => isSameTarget(r.object, o))) continue;
+    final same = [for (final t in ranked) if (isSameTarget(t, o)) t];
     final sep = o.moonSeparationDeg;
     final moonHurts =
         sep != null &&
@@ -252,9 +339,19 @@ List<BestRow> bestRows(
         // flat defaultHorizonAltitudeDeg nor the custom skyline: the row
         // carries no azimuth to test a skyline against.
         belowHorizon: o.altitudeDeg < 0,
-        inQueue: any(queuedKeys, o),
-        collected: any(collectedKeys, o),
+        inQueue: same.any((t) => any(queuedKeys, t)),
+        collected: same.any((t) => any(collectedKeys, t)),
         moonSeparationDeg: moonHurts ? sep : null,
+        night: night == null
+            ? null
+            : targetTrack(
+                night.site,
+                o.raDeg,
+                o.decDeg,
+                from: night.dusk,
+                to: night.dawn,
+                intervals: _curveIntervals,
+              ),
       ),
     );
   }
@@ -263,6 +360,11 @@ List<BestRow> bestRows(
   int cmp((int, BestRow) a, (int, BestRow) b) {
     final c = switch (choices.sort) {
       BestSort.score => 0,
+      // Quarter hours, so near-equal ones keep the ranking's order.
+      BestSort.hoursLeft =>
+        (b.$2.object.hoursLeft * 4).round().compareTo(
+          (a.$2.object.hoursLeft * 4).round(),
+        ),
       BestSort.transit => switch ((
         a.$2.object.transitUtc,
         b.$2.object.transitUtc,
@@ -281,6 +383,36 @@ List<BestRow> bestRows(
 
   order.sort(cmp);
   return [for (final e in order) e.$2];
+}
+
+/// Whether only "Up now" hides every row of [ranked], and when the first of
+/// them opens (null: none opens later). Null when something else hides them.
+({DateTime? opensUtc})? onlyNotUpYet(
+  List<TonightSkyObject> ranked,
+  BestChoices choices, {
+  required DateTime nowUtc,
+}) {
+  if (choices.show != BestShow.upNow) return null;
+  final night = bestRows(
+    // The directions as Up now counts them, or a Target that has left them
+    // would stand for one that is still to come.
+    choices.directions.isEmpty
+        ? ranked
+        : [for (final o in ranked) if (standsIn(o, choices, nowUtc)) o],
+    choices.copyWith(show: BestShow.allNight, directions: const {}),
+    nowUtc: nowUtc,
+  );
+  if (night.isEmpty) return null;
+  DateTime? next;
+  for (final r in night) {
+    final start = r.object.windowStartUtc;
+    if (start != null &&
+        start.isAfter(nowUtc) &&
+        (next == null || start.isBefore(next))) {
+      next = start;
+    }
+  }
+  return (opensUtc: next);
 }
 
 /// Saves [BestChoices] to `tonights_best.json` in app support: this device
@@ -371,21 +503,25 @@ class TonightsBestChoicesNotifier extends Notifier<BestChoices> {
   void clearWindow() => _set(state.copyWith(clearWindow: true));
   void clearTypes() => _set(state.copyWith(types: const {}));
 
+  void toggleDirection(CompassPoint d) {
+    final next = {...state.directions};
+    if (!next.remove(d)) next.add(d);
+    _set(state.copyWith(directions: next));
+  }
+
   void toggleType(BestType t) {
     final next = {...state.types};
     if (!next.remove(t)) next.add(t);
     _set(state.copyWith(types: next));
   }
 
-  /// Resets the five filters (types, Show, Peak altitude, Fits my field,
-  /// Imaging hours); Sort stays.
+  /// Resets the six filters (types, directions, Show, Peak altitude, Fits my
+  /// field, Imaging hours); Sort stays, and so does a picked All night, which
+  /// filters nothing. Show goes back to following the sky.
   void clearFilters() => _set(
-    state.copyWith(
-      types: const {},
-      show: BestShow.allNight,
-      minPeakAltDeg: 0,
-      fitsField: false,
-      clearWindow: true,
+    BestChoices(
+      sort: state.sort,
+      show: state.show == BestShow.allNight ? BestShow.allNight : null,
     ),
   );
 }
@@ -395,11 +531,110 @@ final tonightsBestChoicesProvider =
       TonightsBestChoicesNotifier.new,
     );
 
-/// The list the screen shows. It follows [tonightsBestProvider], which
+/// Show, as picked, else by the sky: "Up now" once the sun is below the site's
+/// own twilight line, where the dark windows open; the whole night before that
+/// (a plan made in the afternoon needs the Targets that rise later). A site
+/// not loaded, or an unset one, is never dark.
+final tonightsBestShowProvider = Provider<BestShow>((ref) {
+  final picked = ref.watch(tonightsBestChoicesProvider.select((c) => c.show));
+  if (picked != null) return picked;
+  // A session opened at dusk turns over when it gets dark (#1105).
+  ref.watch(skyClockProvider);
+  final site = ref.watch(siteSettingsProvider).value;
+  final dark = isDarkNow(site, nowUtc: ref.read(clockProvider)());
+  return dark ? BestShow.upNow : BestShow.allNight;
+});
+
+/// The choices the list is made with: [tonightsBestChoicesProvider] with Show
+/// filled in.
+final tonightsBestShownChoicesProvider = Provider<BestChoices>(
+  (ref) => ref
+      .watch(tonightsBestChoicesProvider)
+      .copyWith(show: ref.watch(tonightsBestShowProvider)),
+);
+
+/// Tonight's dark for the rows' height curves, looked up again when the sky
+/// clock ticks and not with every filter: it scans the sun minute by minute.
+final tonightsBestNightProvider = Provider<BestNight?>((ref) {
+  ref.watch(skyClockProvider);
+  final site = ref.watch(siteSettingsProvider).value;
+  final dark = darkSpan(site, ref.read(clockProvider)());
+  final dusk = dark.start;
+  final dawn = dark.end;
+  return site == null || dusk == null || dawn == null
+      ? null
+      : (site: site, dusk: dusk, dawn: dawn);
+});
+
+/// The best of [ranked], the whole ranking, on the chosen sides of the sky.
+/// With Up now those that are up, or the ones still to come when none is
+/// ([onlyNotUpYet] says so then).
+List<TonightSkyObject> bestInDirections(
+  List<TonightSkyObject> ranked,
+  BestChoices choices,
+  DateTime nowUtc,
+) {
+  final there = ranked.where((o) => standsIn(o, choices, nowUtc));
+  final up = [
+    if (choices.show == BestShow.upNow)
+      ...there
+          .where((o) => windowStateFor(o, nowUtc) == TonightWindowState.open)
+          .take(kRankedTargets),
+  ];
+  return up.isNotEmpty ? up : there.take(kRankedTargets).toList();
+}
+
+/// Apart from its caller, so that it holds no [Ref] on its way to the isolate.
+List<TonightSkyObject> Function(List<TonightSkyObject>) _pickBest(
+  BestChoices choices,
+  DateTime nowUtc,
+) =>
+    (ranked) => bestInDirections(ranked, choices, nowUtc);
+
+/// [bestInDirections], ranked apart: a filter over the whole sky's best would
+/// leave few or none. Some nights nothing in the south is among those, with
+/// hundreds of Targets standing there.
+final tonightsBestInDirectionsProvider =
+    FutureProvider.autoDispose<List<TonightSkyObject>>((ref) async {
+      // Only what [standsIn] reads: no other choice ranks again.
+      final (directions, show, from, to) = ref.watch(
+        tonightsBestShownChoicesProvider.select(
+          (c) => (c.directions, c.show, c.windowFromMin, c.windowToMin),
+        ),
+      );
+      // With it, a refresh and the sky clock rank these again too.
+      await ref.watch(tonightsBestProvider.future);
+      final nowUtc = ref.read(clockProvider)().toUtc();
+      return rankTonightsBest(
+        ref,
+        nowUtc,
+        pick: _pickBest(
+          BestChoices(
+            directions: directions,
+            show: show,
+            windowFromMin: from,
+            windowToMin: to,
+          ),
+          nowUtc,
+        ),
+      );
+    });
+
+/// The ranking the rows are picked from.
+final tonightsBestRankedProvider = Provider<AsyncValue<List<TonightSkyObject>>>(
+  (ref) =>
+      ref.watch(
+        tonightsBestShownChoicesProvider.select((c) => c.directions.isEmpty),
+      )
+      ? ref.watch(tonightsBestProvider)
+      : ref.watch(tonightsBestInDirectionsProvider),
+);
+
+/// The list both looks show. It follows [tonightsBestRankedProvider], which
 /// re-ranks on each sky clock tick by itself, so no listener of its own.
 final tonightsBestListProvider = Provider<AsyncValue<List<BestRow>>>((ref) {
-  final choices = ref.watch(tonightsBestChoicesProvider);
-  final ranked = ref.watch(tonightsBestProvider);
+  final choices = ref.watch(tonightsBestShownChoicesProvider);
+  final ranked = ref.watch(tonightsBestRankedProvider);
   final queued = ref.watch(
     simpleRunProvider.select((r) => [for (final t in r.targets) t.name]),
   );
@@ -409,14 +644,27 @@ final tonightsBestListProvider = Provider<AsyncValue<List<BestRow>>>((ref) {
         data: (l) => [for (final t in l ?? <StatsTarget>[]) t.targetName],
         orElse: () => const <String>[],
       );
+  final night = ref.watch(tonightsBestNightProvider);
   final nowUtc = ref.read(clockProvider)().toUtc();
-  return ranked.whenData(
-    (list) => bestRows(
-      list,
-      choices,
-      nowUtc: nowUtc,
-      queued: queued,
-      collected: collected,
-    ),
+  List<BestRow> rows(List<TonightSkyObject> list) => bestRows(
+    list,
+    choices,
+    nowUtc: nowUtc,
+    queued: queued,
+    collected: collected,
+    night: night,
   );
+  if (choices.directions.isNotEmpty && ranked.isLoading && !ranked.hasError) {
+    // A direction was picked: what is known of it stays in sight while its best
+    // are ranked, and only the ranking says that there are none.
+    for (final known in [
+      ranked.value,
+      ref.watch(tonightsBestProvider).value,
+    ]) {
+      final shown = rows(known ?? const []);
+      if (shown.isNotEmpty) return AsyncData(shown);
+    }
+    return const AsyncLoading();
+  }
+  return ranked.whenData(rows);
 });

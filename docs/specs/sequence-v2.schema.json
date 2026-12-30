@@ -1065,6 +1065,12 @@
         "kind": {
           "const": "center-and-rotate"
         },
+        "angleChosen": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "attempts": {
           "type": "integer"
         },
@@ -1487,6 +1493,32 @@
         },
         "seconds": {
           "type": "integer"
+        }
+      }
+    },
+    "loop-while-safe": {
+      "type": "object",
+      "x-ara-engine-class": "SafetyMonitorCondition",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "loop-while-safe"
+        }
+      }
+    },
+    "loop-while-unsafe": {
+      "type": "object",
+      "x-ara-engine-class": "LoopWhileUnsafe",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "loop-while-unsafe"
         }
       }
     },
